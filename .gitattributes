@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.pes binary
+*.pec binary
+*.dst binary
+*.jef binary
+*.exp binary
+*.vp3 binary
+*.hus binary
+*.vip binary
+*.zhs binary
+*.png binary
+*.woff2 binary

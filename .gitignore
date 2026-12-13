@@ -1,0 +1,8 @@
+/target/
+/dist/
+**/target/
+.env
+.env.*
+*.local.json
+.claude/settings.local.json
+.task-spec.md
