@@ -1,0 +1,61 @@
+# Ricuci Studio
+
+Programma di ricamo completo, semplice come PE-Design e potente come Wilcom:
+disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
+[Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
+dallo stesso codice.
+
+> **Stato:** P0 «Decisioni su carta» completata il 2026-12-13: ADR 0001–0008
+> accettati. Prossima fase: P1, scheletro e gate verde (vedi
+> [ROADMAP](docs/ROADMAP.md)). Ancora nessun codice applicativo.
+
+## Come funziona, in breve
+
+- Un disegno è fatto di **oggetti**: geometria vettoriale più parametri. I punti
+  si generano dagli oggetti, sempre uguali per lo stesso input (ADR 0006).
+- Il **motore di punti** e i **formati** sono librerie Rust senza UI, testate sui
+  campioni di `samples/` (ADR 0004, 0005).
+- L'**interfaccia** è egui: lo stesso codice gira sul desktop e nel browser via
+  wasm (ADR 0003).
+- Il repository è la **stanza pulita**: i comportamenti arrivano da spec in
+  parole nostre, mai da codice altrui (ADR 0002).
+
+## Struttura del repository
+
+```text
+crates/              (dalla P1)
+  ricuci-geom/       geometria
+  ricuci-stitch/     motore di punti
+  ricuci-formats/    formati macchina
+  ricuci-doc/        modello del documento e comandi
+  ricuci-app/        interfaccia egui, nativa e web
+xtask/               gate e strumenti di sviluppo (dalla P1)
+spec/                spec comportamentali: punti, formati, direttive del motore
+samples/pe11/        campioni PE-DESIGN 11 creati da noi, con note e misure
+docs/                visione, architettura, UI, ADR, roadmap, piani
+docs/ricerca/        studio dei 10 flussi di lavoro
+docs/ui/mockup/      mockup UI v2 e token (sola lettura)
+```
+
+## Documentazione
+
+| Documento | Argomento |
+|---|---|
+| [00-VISIONE](docs/00-VISIONE.md) | Problema, obiettivi, non-obiettivi, persone, principi |
+| [01-ARCHITETTURA](docs/01-ARCHITETTURA.md) | Crate, confini, flusso, dati, deploy |
+| [02-UI](docs/02-UI.md) | Schermate, principi dell'interfaccia, token |
+| [ROADMAP](docs/ROADMAP.md) | Fasi con deliverable e Definition of Done |
+| [CONVENTIONS](docs/CONVENTIONS.md) | Convenzioni di codice, test, git, licenze, segreti |
+| [ORCHESTRAZIONE](docs/ORCHESTRAZIONE.md) | Divisione del lavoro fra coordinatore, subagenti e worker |
+| [adr/](docs/adr/README.md) | Registro delle decisioni architetturali |
+| [plans/](docs/plans/README.md) | Piani approvati delle fasi |
+| [spec/DIRETTIVE-MOTORE](spec/DIRETTIVE-MOTORE.md) | Direttive per il motore di punti |
+| [ricerca/flussi-pe-design](docs/ricerca/flussi-pe-design.md) | I 10 flussi studiati e le idee per Ricuci |
+
+## Regole per chi lavora qui
+
+Vedi [AGENTS.md](AGENTS.md).
+
+## Licenza
+
+[AGPL-3.0-or-later](LICENSE) (ADR 0007). I font inclusi sono OFL.

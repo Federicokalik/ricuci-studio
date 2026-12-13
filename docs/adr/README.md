@@ -1,0 +1,31 @@
+# Registro delle decisioni (ADR)
+
+Ogni decisione architetturale ha un file numerato. Una decisione accettata non si
+modifica: la si sostituisce con un nuovo ADR che la cita. Del vecchio ADR cambia
+solo la riga di stato: «Sostituito da ADR NNNN». Modello:
+[0000-template.md](0000-template.md). Procedura: `.claude/commands/nuovo-adr.md`.
+
+## Quando serve un ADR
+
+- La decisione costerebbe cambiare dopo: struttura, dati, sicurezza, hosting,
+  contratti pubblici, dipendenze portanti.
+- Più agenti o persone devono rispettarla senza ridiscuterla.
+- Ci sono alternative serie scartate, e il motivo va ricordato.
+
+Una scelta locale e reversibile non serve un ADR: basta il piano della fase.
+
+## Stati
+
+`Proposto` → `Accettato` → (eventualmente) `Sostituito da ADR NNNN`.
+Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
+
+| ADR | Titolo | Stato |
+|---|---|---|
+| [0001](0001-metodo-di-lavoro.md) | Metodo di lavoro: ADR, roadmap a fasi, orchestrazione per livelli | Accettato |
+| [0002](0002-stanza-pulita.md) | Il repository è la stanza pulita | Accettato |
+| [0003](0003-ui-rust-egui.md) | UI in Rust con egui ed eframe, desktop e web dallo stesso codice | Accettato |
+| [0004](0004-workspace-e-confini.md) | Workspace cargo e confini fra crate | Accettato |
+| [0005](0005-formati-in-rust.md) | Formati in Rust, con il convertitore TS come oracolo | Accettato |
+| [0006](0006-modello-e-punti.md) | L'oggetto è la fonte di verità; i punti sono derivati e deterministici | Accettato |
+| [0007](0007-licenza-agpl.md) | Licenza AGPL-3.0, Plus fuori dal repository | Accettato |
+| [0008](0008-ia-e-mcp.md) | IA: provider intercambiabili, MCP solo sul desktop, rete solo su scelta | Accettato |
