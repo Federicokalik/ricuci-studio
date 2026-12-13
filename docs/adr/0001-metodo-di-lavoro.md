@@ -1,6 +1,6 @@
 # ADR 0001 — Metodo di lavoro: ADR, roadmap a fasi, orchestrazione per livelli
 
-- **Stato**: Proposto
+- **Stato**: Accettato (2026-12-13)
 - **Data**: 2026-12-13
 
 ## Contesto

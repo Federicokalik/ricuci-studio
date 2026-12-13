@@ -1,6 +1,6 @@
 # ADR 0006 — L'oggetto è la fonte di verità; i punti sono derivati e deterministici
 
-- **Stato**: Proposto
+- **Stato**: Accettato (2026-12-13)
 - **Data**: 2026-12-13
 
 ## Contesto

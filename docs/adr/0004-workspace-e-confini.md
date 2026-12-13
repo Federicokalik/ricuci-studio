@@ -1,6 +1,6 @@
 # ADR 0004 — Workspace cargo e confini fra crate
 
-- **Stato**: Proposto
+- **Stato**: Accettato (2026-12-13)
 - **Data**: 2026-12-13
 
 ## Contesto

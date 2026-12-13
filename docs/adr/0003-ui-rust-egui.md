@@ -1,6 +1,6 @@
 # ADR 0003 — UI in Rust con egui ed eframe, desktop e web dallo stesso codice
 
-- **Stato**: Proposto
+- **Stato**: Accettato (2026-12-13)
 - **Data**: 2026-12-13
 
 ## Contesto

@@ -1,6 +1,6 @@
 # ADR 0008 — IA: provider intercambiabili, MCP solo sul desktop, rete solo su scelta
 
-- **Stato**: Proposto
+- **Stato**: Accettato (2026-12-13)
 - **Data**: 2026-12-13
 
 ## Contesto

@@ -1,6 +1,6 @@
 # ADR 0002 — Il repository è la stanza pulita
 
-- **Stato**: Proposto
+- **Stato**: Accettato (2026-12-13)
 - **Data**: 2026-12-13
 
 ## Contesto

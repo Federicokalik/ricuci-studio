@@ -1,6 +1,6 @@
 # ADR 0007 — Licenza AGPL-3.0, Plus fuori dal repository
 
-- **Stato**: Proposto
+- **Stato**: Accettato (2026-12-13)
 - **Data**: 2026-12-13
 
 ## Contesto

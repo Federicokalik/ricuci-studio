@@ -1,6 +1,6 @@
 # ADR 0005 — Formati in Rust, con il convertitore TS come oracolo
 
-- **Stato**: Proposto
+- **Stato**: Accettato (2026-12-13)
 - **Data**: 2026-12-13
 
 ## Contesto
