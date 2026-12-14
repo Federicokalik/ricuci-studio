@@ -9,7 +9,11 @@
 //! Every user-facing text goes through [`i18n::tr`].
 
 pub mod app;
+pub mod camera;
+pub mod canvas;
 pub mod fonts;
+pub mod format;
 pub mod i18n;
+pub mod theme;
 
 pub use app::{RicuciApp, StartOptions};
