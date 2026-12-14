@@ -64,6 +64,43 @@ ADR 0004).
 - `ricuci-app` non contiene algoritmi di punti o di formato.
 - Nessun file del repository proviene dalla stanza sporca (ADR 0002).
 
+## Motore di punti (P2)
+
+- **API** (`crates/ricuci-stitch/src/lib.rs`):
+  - funzioni: `running`, `satin_line` e `fill`;
+  - parametri: `RunningParams`, `SatinParams` e `FillParams`, con i default
+    del profilo tessuto 0;
+  - risultato: `Result<Vec<StitchPoint>, StitchError>`.
+- **Sequenza di ogni oggetto**: salto all'ingresso, punto di ingresso,
+  fermatura iniziale, punti, fermatura finale.
+- **Geometria** (`crates/ricuci-geom/`):
+  - tipi: `Vec2`, `Path`, `Seg` e `Region`;
+  - appiattimento delle Bézier con riduzione greedy (scarto ≤ 1,1 ×
+    tolleranza);
+  - polilinee, offset dei poligoni convessi, intersezioni;
+  - `sin_cos_deg`.
+- **Unità**:
+  - nel modello mm `f64`, y verso l'alto;
+  - in uscita decimi di mm interi, y verso il basso;
+  - la conversione avviene solo in `StitchPoint::from_mm`.
+- **Determinismo**: solo operazioni IEEE esatte (ADR 0010).
+  - Hash di riferimento per i 15 casi in `tests/determinism.rs`.
+  - Gli hash sono uguali su Windows nativo e su wasm.
+- **Limiti degli input**, controllati prima di generare (errore
+  `TooLarge` o `InvalidParameter`):
+  - passo minimo `MIN_STEP_MM` (0,1);
+  - tolleranza minima `MIN_TOLERANCE_MM` (0,01);
+  - coordinate entro `MAX_COORDINATE_MM` (2000);
+  - al massimo `MAX_STITCHES` punti stimati (1 000 000).
+- **Prove**:
+  - test di integrazione sui campioni `samples/pe11/` (lettore del blocco
+    punti in `tests/common/`);
+  - `cargo xtask preview` mette i punti di Ricuci accanto a quelli dei
+    campioni.
+- **Primo rilascio**:
+  - regioni convesse senza buchi; le concave danno `ConcaveRegion` (P6);
+  - satin solo lungo una linea.
+
 ## Flusso di un oggetto
 
 1. L'utente disegna o modifica un oggetto. `ricuci-app` crea un comando.

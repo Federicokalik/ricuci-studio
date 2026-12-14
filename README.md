@@ -5,9 +5,10 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P1 «Scheletro e gate verde» completata il 2026-12-14: workspace,
-> gate, CI pronta, app nativa e web con il telaio vuoto. Prossima fase: P2,
-> motore di punti v1 (vedi [ROADMAP](docs/ROADMAP.md)).
+> **Stato:** P2 «Motore di punti v1» completata il 2026-12-14: filza, colonna
+> satin e riempimento a righe, entro le tolleranze misurate sui campioni, con
+> punti uguali al bit su desktop e wasm. Prossima fase: P3, formati in Rust
+> (vedi [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
 
@@ -52,6 +53,7 @@ gitleaks.
 | `cargo xtask smoke` | Apre l'app nativa e la chiude dopo pochi frame |
 | `cargo xtask boundaries` | Solo il test dei confini fra crate |
 | `cargo xtask clean-room` | Solo il controllo della stanza pulita |
+| `cargo xtask preview` | Punti del motore accanto ai campioni, in `target/preview/` |
 
 ## Documentazione
 
