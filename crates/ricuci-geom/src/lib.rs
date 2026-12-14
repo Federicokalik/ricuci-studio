@@ -20,8 +20,14 @@
 
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
+mod polyline;
 mod trig;
 
+pub use polyline::{
+    Vertex, bounds, divide_segment, flatten, horizontal_intersections, inset_polygon, is_convex,
+    point_at_distance, polyline_length, reduce_vertices, rotate_closed, segment_intersection,
+    signed_area,
+};
 pub use trig::sin_cos_deg;
 
 /// Ellipse approximation constant for one quarter arc: `4/3 · (√2 − 1)`.
