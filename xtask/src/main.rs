@@ -9,10 +9,12 @@
 //! - `spdx`: licence header in every Rust source file;
 //! - `wasm`: web bundle with trunk, in `dist/`;
 //! - `smoke`: starts the native app, which closes itself after a few frames.
+//! - `preview`: SVG of the stitch engine cases next to the PE-DESIGN samples, in `target/preview/`.
 
 mod boundaries;
 mod clean_room;
 mod gate;
+mod preview;
 mod run;
 mod smoke;
 mod spdx;
@@ -21,7 +23,8 @@ mod wasm;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke>";
+const USAGE: &str =
+    "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | preview>";
 
 fn main() -> ExitCode {
     let root = workspace_root();
@@ -33,6 +36,7 @@ fn main() -> ExitCode {
         "spdx" => spdx::run(&root),
         "wasm" => wasm::run(&root),
         "smoke" => smoke::run(&root),
+        "preview" => preview::run(&root),
         "" | "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;

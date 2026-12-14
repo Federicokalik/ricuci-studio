@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Developer tooling for Ricuci Studio: gate, boundaries, clean room, wasm and smoke."
+description = "Developer tooling for Ricuci Studio: gate, boundaries, clean room, wasm, smoke and stitch preview."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 cargo_metadata.workspace = true
+ricuci-geom.workspace = true
+ricuci-stitch.workspace = true
 
 [lints]
 workspace = true
