@@ -1,23 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Entry selection and ties.
 use crate::Vec2;
-use ricuci_geom::bounds;
-/// Select the midpoint of the lowest horizontal edge, or the lowest vertex.
+use ricuci_geom::{bounds, signed_area};
+/// Entry point of a closed contour (`spec/stitches/00-comune.md`): the
+/// midpoint of the lower side with the widest horizontal span. A lower side
+/// faces down: its outward normal points to negative y (user view). Among
+/// equal spans the lowest midpoint wins, then the one nearest the horizontal
+/// centre. Without a lower side, the lowest vertex nearest the centre.
+///
+/// The horizontal span favours long sides that face down: the bottom side
+/// of a rectangle, the long lower side of a rotated rectangle (sample 17),
+/// the flat bottom of an ellipse (sample 21).
 pub(crate) fn entry(points: &[Vec2]) -> Option<(usize, Vec2)> {
     let (min, max) = bounds(points)?;
     let center = (min.x + max.x) / 2.0;
-    let mut best = None;
-    let mut length = 0.0;
+    // Outward normal: right of the direction for a counter-clockwise contour,
+    // left for a clockwise one.
+    let clockwise = signed_area(points) < 0.0;
+    let mut best: Option<(usize, Vec2, f64)> = None;
     for (i, w) in points.windows(2).enumerate() {
-        if w[0].y == min.y && w[1].y == min.y {
-            let len = w[0].distance(w[1]);
-            if len > length {
-                length = len;
-                best = Some((i, w[0].lerp(w[1], 0.5)));
-            }
+        let d = w[1] - w[0];
+        let outward_y = if clockwise { d.x } else { -d.x };
+        if outward_y >= 0.0 {
+            continue;
+        }
+        let span = d.x.abs();
+        let mid = w[0].lerp(w[1], 0.5);
+        let key = |span: f64, mid: Vec2| (span, -mid.y, -(mid.x - center).abs());
+        let better = best.is_none_or(|(_, m, l)| key(span, mid) > key(l, m));
+        if better {
+            best = Some((i, mid, span));
         }
     }
-    best.or_else(|| {
+    best.map(|(i, mid, _)| (i, mid)).or_else(|| {
         points
             .iter()
             .enumerate()
@@ -128,6 +143,23 @@ mod tests {
         }
         assert_eq!(prev, p[2]);
     }
+    #[test]
+    fn rotated_rectangle_enters_on_its_long_lower_side() {
+        // 30 × 20 rotated by 30°, clockwise: the long lower side runs from
+        // the bottom corner up to the right.
+        let (sin, cos) = ricuci_geom::sin_cos_deg(30.0);
+        let corners: Vec<Vec2> = [(-15.0, -10.0), (-15.0, 10.0), (15.0, 10.0), (15.0, -10.0)]
+            .into_iter()
+            .map(|(x, y)| Vec2::new(x, y).rotated(sin, cos))
+            .collect();
+        let mut poly = corners.clone();
+        poly.push(corners[0]);
+        let (edge, point) = entry(&poly).unwrap();
+        assert_eq!(edge, 3);
+        let expected = Vec2::new(0.0, -10.0).rotated(sin, cos);
+        assert!(point.distance(expected) < 1e-12, "{point:?}");
+    }
+
     #[test]
     fn ties_and_entry() {
         let p = Vec2::ZERO;

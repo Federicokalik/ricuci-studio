@@ -48,7 +48,7 @@ const CASES: [(&str, Generate, u64); 15] = [
     (
         "20",
         || satin_line(&rect_30x20(), &SatinParams::default()),
-        0x7eaa_ae34_4449_5482,
+        0x61d0_ed28_12a8_3a5a,
     ),
     (
         "20b",
@@ -61,7 +61,7 @@ const CASES: [(&str, Generate, u64); 15] = [
                 },
             )
         },
-        0xb253_2704_7739_0a6d,
+        0x92db_a082_b13f_22a5,
     ),
     (
         "20c",
@@ -74,7 +74,7 @@ const CASES: [(&str, Generate, u64); 15] = [
                 },
             )
         },
-        0xec2b_09fe_c58c_9358,
+        0x8901_2a5b_891c_aa18,
     ),
     (
         "20d",
@@ -87,7 +87,7 @@ const CASES: [(&str, Generate, u64); 15] = [
                 },
             )
         },
-        0x5f97_a3af_ae25_d127,
+        0xb58d_af56_aceb_bf7e,
     ),
     (
         "10",
@@ -157,7 +157,7 @@ const CASES: [(&str, Generate, u64); 15] = [
                 },
             )
         },
-        0xf02b_4ead_2d64_108e,
+        0x4922_a865_a46d_4bad,
     ),
     (
         "18",
@@ -167,7 +167,7 @@ const CASES: [(&str, Generate, u64); 15] = [
     (
         "21",
         || fill(&region(ellipse_30x20()), &FillParams::default()),
-        0xbefd_d390_a7e5_deaa,
+        0x9d57_820c_e6e3_53ee,
     ),
 ];
 

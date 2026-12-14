@@ -161,22 +161,18 @@ pub(crate) fn generate(path: &Path, params: &SatinParams) -> Result<Vec<StitchPo
         } else {
             0.0
         };
-        let center = points[edge].lerp(points[edge + 1], t);
-        let normal = if t == 0.0 {
-            normals[edge]
-        } else if t == 1.0 {
-            normals[edge + 1]
-        } else {
-            (points[edge + 1] - points[edge])
-                .normalized()
-                .ok_or(StitchError::EmptyGeometry)?
-                .perp()
-        };
         let inner = index % 2 == 1;
         let near_corner = corners.iter().any(|c| (s - c).abs() <= 2.0);
         let half = inner && params.half_stitch && near_corner && index % 4 == 1;
         let side = if inner { inside } else { -inside };
-        let p = center + normal * (side * params.width / 2.0 * if half { 0.5 } else { 1.0 });
+        let offset = side * params.width / 2.0 * if half { 0.5 } else { 1.0 };
+        // Both edges of the column are sampled at the same fraction of the
+        // segment as the centre line, between the mitred vertex offsets: near
+        // a corner the outer edge is longer and the inner one shorter, so the
+        // crossings fan out and cover the outer corner (sample 20).
+        let a = points[edge] + normals[edge] * offset;
+        let b = points[edge + 1] + normals[edge + 1] * offset;
+        let p = a.lerp(b, t);
         if !inner || half || previous_inner.is_none_or(|last| last.distance(p) >= 0.3) {
             push(&mut model, p, false);
             if inner && !half {
