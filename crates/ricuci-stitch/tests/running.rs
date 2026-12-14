@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! P2 cases for running stitch (`spec/DIRETTIVE-MOTORE.md` Â§8.3).
+//! P2 cases for running stitch (`spec/DIRETTIVE-MOTORE.md` §8.3).
 //! The expected values change only with the coordinator's agreement.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
