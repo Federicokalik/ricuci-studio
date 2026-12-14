@@ -12,7 +12,6 @@ use common::metrics::{metrics, within_ratio};
 use ricuci_stitch::{Kind, SatinParams, satin_line};
 
 #[test]
-#[ignore = "P2 slice C: satin column not implemented yet"]
 fn case_20_satin_base() {
     let points = satin_line(&rect_30x20(), &SatinParams::default()).unwrap();
     let m = metrics(&points);
@@ -35,7 +34,6 @@ fn case_20_satin_base() {
 }
 
 #[test]
-#[ignore = "P2 slice C: satin column not implemented yet"]
 fn case_20c_satin_no_underlay() {
     let params = SatinParams {
         underlay: false,
@@ -52,7 +50,6 @@ fn case_20c_satin_no_underlay() {
 }
 
 #[test]
-#[ignore = "P2 slice C: satin column not implemented yet"]
 fn case_20b_satin_width_4() {
     let params = SatinParams {
         width: 4.0,
@@ -79,7 +76,6 @@ fn case_20b_satin_width_4() {
 }
 
 #[test]
-#[ignore = "P2 slice C: satin column not implemented yet"]
 fn case_20d_satin_density_6() {
     let params = SatinParams {
         density: 6.0,
@@ -96,7 +92,6 @@ fn case_20d_satin_density_6() {
 }
 
 #[test]
-#[ignore = "P2 slice C: satin column not implemented yet"]
 fn relation_satin_underlay() {
     let with_underlay = satin_line(&rect_30x20(), &SatinParams::default()).unwrap();
     let without_underlay = satin_line(
