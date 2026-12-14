@@ -14,7 +14,6 @@ use common::metrics::{fnv1a, metrics, row_pitch, row_spacing, within_ratio};
 use ricuci_stitch::{FillParams, Kind, StitchPoint, fill};
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn case_10_fill_base() {
     let points = fill(&region(rect_30x20()), &FillParams::default()).unwrap();
     let m = metrics(&points);
@@ -37,7 +36,6 @@ fn case_10_fill_base() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn case_11_fill_density_6() {
     let params = FillParams {
         density: 6.0,
@@ -59,7 +57,6 @@ fn case_11_fill_density_6() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn case_12_fill_direction_90() {
     let params = FillParams {
         angle_deg: 90.0,
@@ -86,7 +83,6 @@ fn case_12_fill_direction_90() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn case_13_fill_no_underlay() {
     let params = FillParams {
         underlay: false,
@@ -103,7 +99,6 @@ fn case_13_fill_no_underlay() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn case_14_fill_pull_comp() {
     let params = FillParams {
         pull_comp: 0.4,
@@ -130,7 +125,6 @@ fn case_14_fill_pull_comp() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn case_17_fill_rotated() {
     let params = FillParams {
         angle_deg: ROTATED_FILL_ANGLE,
@@ -157,7 +151,6 @@ fn case_17_fill_rotated() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn case_18_fill_scaled() {
     let points = fill(&region(rect_60x40()), &FillParams::default()).unwrap();
     let m = metrics(&points);
@@ -170,7 +163,6 @@ fn case_18_fill_scaled() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn case_21_fill_ellipse() {
     let points = fill(&region(ellipse_30x20()), &FillParams::default()).unwrap();
     let m = metrics(&points);
@@ -183,7 +175,6 @@ fn case_21_fill_ellipse() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn relation_fill_underlay() {
     let with_underlay = fill(&region(rect_30x20()), &FillParams::default()).unwrap();
     let without_underlay = fill(
@@ -203,7 +194,6 @@ fn relation_fill_underlay() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn relation_fill_density() {
     let base = fill(&region(rect_30x20()), &FillParams::default()).unwrap();
     let dense = fill(
@@ -223,7 +213,6 @@ fn relation_fill_density() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn relation_fill_scale() {
     let base = fill(&region(rect_30x20()), &FillParams::default()).unwrap();
     let scaled = fill(&region(rect_60x40()), &FillParams::default()).unwrap();
@@ -236,7 +225,6 @@ fn relation_fill_scale() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn invariance_15_colour() {
     let a = fill(&region(rect_30x20()), &FillParams::default()).unwrap();
     let b = fill(&region(rect_30x20()), &FillParams::default()).unwrap();
@@ -245,7 +233,6 @@ fn invariance_15_colour() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn invariance_16_moved() {
     let a = fill(&region(rect_30x20()), &FillParams::default()).unwrap();
     let moved = region(translated(&rect_30x20(), 10.1, 0.0));
@@ -267,7 +254,6 @@ fn invariance_16_moved() {
 }
 
 #[test]
-#[ignore = "P2 slice B: row fill not implemented yet"]
 fn invariance_23_frozen() {
     let points = fill(&region(rect_30x20()), &FillParams::default()).unwrap();
     for p in &points {
