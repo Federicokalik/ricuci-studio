@@ -224,7 +224,7 @@ impl RicuciApp {
             return;
         }
         self.camera
-            .fit(canvas::hoop_rect(), self.viewport, canvas::FIT_MARGIN_PT);
+            .fit(canvas::fit_rect(), self.viewport, canvas::FIT_MARGIN_PT);
     }
 
     /// Zooms by `factor` around the centre of the canvas.

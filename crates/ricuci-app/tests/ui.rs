@@ -145,6 +145,91 @@ fn zoom_shortcuts_move_the_hoop_not_the_whole_interface() {
     assert!(harness.state().zoom_percent() > initial);
 }
 
+/// The text of the pointer position in the status bar.
+fn cursor_label(harness: &Harness<'static, RicuciApp>) -> String {
+    let marker = tr_args("status.cursor", &[("x", ""), ("y", "")]);
+    // «X  mm · Y  mm»: the part between the two numbers is always there.
+    let middle = marker.split("  ").nth(1).unwrap_or(&marker).to_owned();
+    let node = harness.get_by_label_contains(middle.trim_end_matches(" mm").trim());
+    // AccessKit keeps the text of a `Role::Label` in `value`, not in `label`.
+    let accessible = node.accesskit_node();
+    let text = accessible
+        .value()
+        .or_else(|| accessible.label())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!text.is_empty(), "the pointer position is shown");
+    text
+}
+
+#[test]
+fn ctrl_wheel_zooms_about_the_pointer() {
+    let mut harness = harness();
+    let canvas = harness.get_by_label(tr("hoop.canvas_label")).rect();
+    let pointer = canvas.center() + egui::vec2(120.0, -80.0);
+    let zoom = harness.state().zoom_percent();
+
+    harness.hover_at(pointer);
+    harness.run();
+    let before = cursor_label(&harness);
+
+    harness.event_modifiers(
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 60.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::COMMAND,
+        },
+        Modifiers::COMMAND,
+    );
+    harness.run();
+
+    assert!(harness.state().zoom_percent() > zoom, "the zoom grows");
+    assert_eq!(
+        cursor_label(&harness),
+        before,
+        "the point under the pointer stays"
+    );
+}
+
+#[test]
+fn middle_drag_pans_the_hoop() {
+    let mut harness = harness();
+    let centre = harness
+        .get_by_label(tr("hoop.canvas_label"))
+        .rect()
+        .center();
+
+    harness.hover_at(centre);
+    harness.run();
+    let origin = tr_args("status.cursor", &[("x", "0,0"), ("y", "0,0")]);
+    assert_eq!(cursor_label(&harness), origin);
+
+    let press = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Middle,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    harness.event(press(true, centre));
+    harness.run();
+    for step in 1..=10 {
+        harness.hover_at(centre + egui::vec2(10.0 * step as f32, 0.0));
+        harness.run();
+    }
+    harness.event(press(false, centre + egui::vec2(100.0, 0.0)));
+    harness.run();
+
+    // The hoop moved right: the centre of the canvas now shows a point on the
+    // left of the origin, at the same height.
+    harness.hover_at(centre);
+    harness.run();
+    let label = cursor_label(&harness);
+    assert!(label.starts_with("X \u{2212}"), "{label}");
+    assert!(label.ends_with("Y 0,0 mm"), "{label}");
+}
+
 #[test]
 fn the_switch_changes_the_theme_of_the_context() {
     let mut harness = harness();

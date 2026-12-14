@@ -38,6 +38,12 @@ pub fn hoop_rect() -> Rect {
     Rect::from_center_size(Pos2::ZERO, Vec2::splat(HOOP_MM))
 }
 
+/// What «Adatta» frames: the field plus the rounded frame around it.
+#[must_use]
+pub fn fit_rect() -> Rect {
+    hoop_rect().expand(FRAME_MM)
+}
+
 /// What the canvas did this frame.
 pub struct CanvasOutput {
     /// The rectangle the canvas filled, in screen points.
@@ -58,7 +64,7 @@ pub fn show(ui: &mut egui::Ui, camera: &mut Camera, fit: bool) -> CanvasOutput {
     let (viewport, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
 
     if fit {
-        camera.fit(hoop_rect(), viewport, FIT_MARGIN_PT);
+        camera.fit(fit_rect(), viewport, FIT_MARGIN_PT);
     }
 
     // Before painting, so that the frame shows the view the input just asked for.
@@ -223,6 +229,24 @@ mod tests {
         assert_eq!(hoop.center(), Pos2::ZERO);
         assert_eq!(hoop.min, Pos2::new(-50.0, -50.0));
         assert_eq!(hoop.max, Pos2::new(50.0, 50.0));
+    }
+
+    #[test]
+    fn fit_keeps_the_frame_inside_the_viewport() {
+        let viewport = Rect::from_min_size(Pos2::new(0.0, 60.0), Vec2::new(1280.0, 700.0));
+        let mut camera = Camera::new();
+        camera.fit(fit_rect(), viewport, FIT_MARGIN_PT);
+
+        let hoop = hoop_rect();
+        let field = Rect::from_two_pos(
+            camera.to_screen(hoop.min.to_vec2(), viewport),
+            camera.to_screen(hoop.max.to_vec2(), viewport),
+        );
+        let frame = field.expand(FRAME_MM * camera.points_per_mm());
+        assert!(
+            viewport.shrink(FIT_MARGIN_PT - 0.01).contains_rect(frame),
+            "frame {frame:?} outside {viewport:?}"
+        );
     }
 
     #[test]
