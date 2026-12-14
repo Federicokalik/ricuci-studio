@@ -47,6 +47,9 @@ impl RicuciApp {
     pub fn install(ctx: &egui::Context) {
         fonts::install_fonts(ctx);
         theme::install(ctx);
+        // Ctrl + «+», Ctrl + «−» and Ctrl + 0 zoom the hoop, not the whole
+        // interface: egui's own keyboard zoom would take the same keys.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         // The first theme is the one of the system; the top bar switches it.
         ctx.set_theme(egui::ThemePreference::System);
     }

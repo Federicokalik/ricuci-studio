@@ -126,6 +126,26 @@ fn ctrl_zero_frames_the_hoop_again() {
 }
 
 #[test]
+fn zoom_shortcuts_move_the_hoop_not_the_whole_interface() {
+    let mut harness = harness();
+    let initial = harness.state().zoom_percent();
+
+    for key in [Key::Plus, Key::Minus, Key::Plus, Key::Num0] {
+        harness.key_press_modifiers(Modifiers::COMMAND, key);
+        harness.run();
+        // egui scales the whole interface on these keys unless told not to.
+        assert!(
+            (harness.ctx.zoom_factor() - 1.0).abs() < f32::EPSILON,
+            "interface zoom after {key:?}: {}",
+            harness.ctx.zoom_factor()
+        );
+    }
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Plus);
+    harness.run();
+    assert!(harness.state().zoom_percent() > initial);
+}
+
+#[test]
 fn the_switch_changes_the_theme_of_the_context() {
     let mut harness = harness();
     let ctx = harness.ctx.clone();
