@@ -270,11 +270,39 @@ impl eframe::App for RicuciApp {
         self.smoke_tick(ui.ctx());
         self.show(ui);
     }
+
+    /// The token `bg` of the current theme. eframe's default is a dark grey
+    /// that shows through the translucent borders of the bars.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        background(visuals).to_normalized_gamma_f32()
+    }
+}
+
+/// The background token of the theme of `visuals`.
+fn background(visuals: &egui::Visuals) -> egui::Color32 {
+    let theme = if visuals.dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    theme::palette(theme).bg
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_background_is_the_bg_token() {
+        assert_eq!(
+            background(&theme::visuals(egui::Theme::Light)),
+            theme::LIGHT.bg
+        );
+        assert_eq!(
+            background(&theme::visuals(egui::Theme::Dark)),
+            theme::DARK.bg
+        );
+    }
 
     #[test]
     fn the_hoop_size_is_written_with_its_unit() {

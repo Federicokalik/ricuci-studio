@@ -185,7 +185,13 @@ fn ctrl_wheel_zooms_about_the_pointer() {
     );
     harness.run();
 
-    assert!(harness.state().zoom_percent() > zoom, "the zoom grows");
+    // egui turns Ctrl + wheel into exp(delta / 200): applied once per event.
+    let ratio = harness.state().zoom_percent() / zoom;
+    let expected = (60.0f32 / 200.0).exp();
+    assert!(
+        (ratio - expected).abs() < 1e-3,
+        "zoom ratio {ratio}, expected {expected}"
+    );
     assert_eq!(
         cursor_label(&harness),
         before,
