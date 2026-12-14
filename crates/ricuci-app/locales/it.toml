@@ -1,0 +1,9 @@
+# Italian texts of Ricuci Studio (docs/CONVENTIONS.md, «Lingua»).
+# Each table gives the first part of the key: `title` under `[app]` is `app.title`.
+# Placeholders: `{name}`, filled by `tr_args`.
+
+[app]
+title = "Ricuci Studio"
+
+[web]
+start_failed = "Ricuci Studio non è partito: guarda la console del browser."

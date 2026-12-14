@@ -1,0 +1,15 @@
+[package]
+name = "ricuci-doc"
+description = "Document model for Ricuci Studio: objects, parameters, threads, hoop and undoable commands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ricuci-geom.workspace = true
+ricuci-stitch.workspace = true
+
+[lints]
+workspace = true

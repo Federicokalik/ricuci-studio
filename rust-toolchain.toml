@@ -1,0 +1,6 @@
+# Pinned toolchain (ADR 0009). Change only with a coordinator task and a green gate.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

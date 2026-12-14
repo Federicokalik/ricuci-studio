@@ -1,0 +1,13 @@
+[package]
+name = "ricuci-geom"
+description = "Geometry for Ricuci Studio: vectors, polylines, Bézier curves, flattening, offsets and intersections."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
