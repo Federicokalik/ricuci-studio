@@ -253,46 +253,4 @@ mod tests {
             assert_eq!(with.len() - without.len(), runs * 5 + runs - 1);
         }
     }
-
-    #[test]
-    fn report_sample_metrics() {
-        let path = Path::rect(Vec2::new(-15.0, -10.0), Vec2::new(15.0, 10.0));
-        for (name, p) in [
-            ("20", SatinParams::default()),
-            (
-                "20b",
-                SatinParams {
-                    width: 4.0,
-                    ..SatinParams::default()
-                },
-            ),
-            (
-                "20c",
-                SatinParams {
-                    underlay: false,
-                    ..SatinParams::default()
-                },
-            ),
-            (
-                "20d",
-                SatinParams {
-                    density: 6.0,
-                    ..SatinParams::default()
-                },
-            ),
-        ] {
-            let points = generate(&path, &p).unwrap();
-            let stitches: Vec<_> = points.iter().filter(|p| p.kind == Kind::Stitch).collect();
-            let min_x = stitches.iter().map(|p| p.x).min().unwrap();
-            let max_x = stitches.iter().map(|p| p.x).max().unwrap();
-            let min_y = stitches.iter().map(|p| p.y).min().unwrap();
-            let max_y = stitches.iter().map(|p| p.y).max().unwrap();
-            println!(
-                "{name}: {} stitches, extent {} x {} tenths",
-                stitches.len(),
-                max_x - min_x,
-                max_y - min_y
-            );
-        }
-    }
 }
