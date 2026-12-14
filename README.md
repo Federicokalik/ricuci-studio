@@ -5,9 +5,9 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P0 «Decisioni su carta» completata il 2026-12-13: ADR 0001–0008
-> accettati. Prossima fase: P1, scheletro e gate verde (vedi
-> [ROADMAP](docs/ROADMAP.md)). Ancora nessun codice applicativo.
+> **Stato:** P1 «Scheletro e gate verde» completata il 2026-12-14: workspace,
+> gate, CI pronta, app nativa e web con il telaio vuoto. Prossima fase: P2,
+> motore di punti v1 (vedi [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
 
