@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Interface tests of the shell of P1 (`docs/CONVENTIONS.md`, «Test»).
+//!
+//! The controls are found by their accessible name, which is the same text a
+//! screen reader reads: no snapshots, only what the interface does.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use eframe::egui::{self, Key, Modifiers};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use ricuci_app::i18n::{tr, tr_args};
+use ricuci_app::{RicuciApp, StartOptions};
+
+/// The app in a window of 1000 × 700 points, after the first frame.
+fn harness() -> Harness<'static, RicuciApp> {
+    // The harness owns the context the app draws in, and it only exists once the
+    // builder runs: install fonts and colours there before the first frame.
+    let bootstrap = egui::Context::default();
+    let app = RicuciApp::new(&bootstrap, StartOptions::default());
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .with_max_steps(16)
+        .with_context_setup(RicuciApp::install)
+        .build_ui_state(|ui, app: &mut RicuciApp| app.show(ui), app);
+    harness.run();
+    harness
+}
+
+/// «Telaio 100 × 100 mm», from the catalogue and the size of the hoop.
+fn hoop_size_label() -> String {
+    tr_args("status.hoop_size", &[("width", "100"), ("height", "100")])
+}
+
+#[test]
+fn the_controls_have_accessible_names() {
+    let harness = harness();
+
+    for name in [
+        tr("header.document_name"),
+        tr("header.theme_light"),
+        tr("header.theme_dark"),
+        tr("view.zoom_out"),
+        tr("view.zoom_in"),
+        tr("view.fit"),
+        tr("hoop.canvas_label"),
+    ] {
+        let node = harness.get_by_label(name);
+        let accessible = node.accesskit_node();
+        assert_eq!(
+            accessible.label().as_deref(),
+            Some(name),
+            "label of `{name}`"
+        );
+    }
+}
+
+#[test]
+fn the_status_bar_shows_the_hoop_and_the_zoom() {
+    let harness = harness();
+    let size = hoop_size_label();
+    harness.get_by_label(&size);
+
+    let percent = ricuci_app::format::percent(harness.state().zoom_percent());
+    let zoom = tr_args("status.zoom", &[("value", &percent)]);
+    harness.get_by_label(&zoom);
+}
+
+#[test]
+fn the_hoop_is_framed_when_the_app_opens() {
+    let harness = harness();
+    // A 100 mm hoop in a window of this size is larger than the real size.
+    assert!(
+        harness.state().zoom_percent() > 100.0,
+        "zoom {}",
+        harness.state().zoom_percent()
+    );
+}
+
+#[test]
+fn zoom_in_zoom_out_and_fit_move_the_zoom() {
+    let mut harness = harness();
+    let initial = harness.state().zoom_percent();
+
+    harness.get_by_label(tr("view.zoom_in")).click();
+    harness.run();
+    let zoomed = harness.state().zoom_percent();
+    assert!(zoomed > initial, "{zoomed} > {initial}");
+
+    harness.get_by_label(tr("view.zoom_out")).click();
+    harness.run();
+    assert!(
+        harness.state().zoom_percent() < zoomed,
+        "{} < {zoomed}",
+        harness.state().zoom_percent()
+    );
+
+    harness.get_by_label(tr("view.zoom_in")).click();
+    harness.run();
+    harness.get_by_label(tr("view.fit")).click();
+    harness.run();
+    assert!(
+        (harness.state().zoom_percent() - initial).abs() < 0.01,
+        "{} = {initial}",
+        harness.state().zoom_percent()
+    );
+}
+
+#[test]
+fn ctrl_zero_frames_the_hoop_again() {
+    let mut harness = harness();
+    let initial = harness.state().zoom_percent();
+
+    harness.get_by_label(tr("view.zoom_in")).click();
+    harness.run();
+    assert!(harness.state().zoom_percent() > initial);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Num0);
+    harness.run();
+    assert!(
+        (harness.state().zoom_percent() - initial).abs() < 0.01,
+        "{} = {initial}",
+        harness.state().zoom_percent()
+    );
+}
+
+#[test]
+fn the_switch_changes_the_theme_of_the_context() {
+    let mut harness = harness();
+    let ctx = harness.ctx.clone();
+
+    harness.get_by_label(tr("header.theme_dark")).click();
+    harness.run();
+    assert_eq!(ctx.theme(), egui::Theme::Dark);
+
+    harness.get_by_label(tr("header.theme_light")).click();
+    harness.run();
+    assert_eq!(ctx.theme(), egui::Theme::Light);
+}
+
+#[test]
+fn the_canvas_fills_the_space_between_the_two_bars() {
+    let harness = harness();
+    let field = harness.get_by_label(tr("header.document_name")).rect();
+    let canvas = harness.get_by_label(tr("hoop.canvas_label")).rect();
+    let fit = harness.get_by_label(tr("view.fit")).rect();
+
+    assert!(
+        field.bottom() <= canvas.top(),
+        "the top bar sits above the canvas: {field:?} {canvas:?}"
+    );
+    assert!(
+        canvas.bottom() <= fit.top(),
+        "the status bar sits below the canvas: {canvas:?} {fit:?}"
+    );
+    assert!(
+        canvas.width() > 600.0 && canvas.height() > 400.0,
+        "the canvas has room: {canvas:?}"
+    );
+}
+
+#[test]
+fn the_pointer_position_is_shown_in_millimetres() {
+    let mut harness = harness();
+    let canvas = harness.get_by_label(tr("hoop.canvas_label")).rect();
+
+    harness.hover_at(canvas.center());
+    harness.run();
+
+    let text = tr_args("status.cursor", &[("x", "0,0"), ("y", "0,0")]);
+    harness.get_by_label(&text);
+}
+
+#[test]
+fn typing_in_the_name_field_reaches_the_document() {
+    let mut harness = harness();
+    assert_eq!(harness.state().document_name(), tr("header.untitled"));
+
+    harness.get_by_label(tr("header.document_name")).click();
+    harness.run();
+    // Replace the placeholder, so that accents and composed text are what
+    // arrives in full.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.run();
+    harness
+        .get_by_label(tr("header.document_name"))
+        .type_text("Ricamo è à");
+    harness.run();
+
+    assert_eq!(harness.state().document_name(), "Ricamo è à");
+}
