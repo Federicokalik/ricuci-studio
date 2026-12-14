@@ -1,6 +1,6 @@
 # 01 — Architettura
 
-Bozza di P0. Si completa in P1 con il primo scheletro. Ogni scelta strutturale
+Scritto in P0, completato in P1 con il primo scheletro. Ogni scelta strutturale
 rimanda al suo ADR.
 
 ## Panoramica
@@ -35,11 +35,26 @@ Lo stesso codice gira in due modi (ADR 0003):
 | `ricuci-app` | `crates/ricuci-app/` | Interfaccia: telaio, strumenti, pannelli, viste, i18n, impostazioni | tutti i crate core, egui, eframe, egui_dock |
 | `xtask` | `xtask/` | Gate, build wasm, smoke, rigenerazione dei golden, controllo della stanza pulita | solo strumenti di sviluppo |
 
-Le versioni delle dipendenze si fissano in P1, dopo averle verificate.
+## Versioni (ADR 0009)
+
+Fissate in P1 nel `Cargo.toml` di radice e in `Cargo.lock`.
+
+| Componente | Versione |
+|---|---|
+| Rust (`rust-toolchain.toml`) | 1.99.1, con il target `wasm32-unknown-unknown` |
+| eframe, egui, egui-wgpu, egui_kittest | 0.38.0 |
+| wgpu (da egui-wgpu) | 30.0.2 |
+| accesskit | 0.25.2 |
+| wasm-bindgen (scaricato da trunk) | 0.2.130 |
+| egui_dock | 0.23.0, da aggiungere in P5 |
+| trunk, cargo-deny, gitleaks (strumenti) | 0.22.2, 0.20.2, 8.30.1 |
 
 ## Confini
 
-Controllati da un test in `xtask` dalla P1 (ADR 0004):
+Il gate (`cargo xtask gate`) controlla le dipendenze (`boundaries`), la build
+wasm dei crate core e la stanza pulita (`clean-room`). Due regole passano in
+review: niente I/O nei crate core, niente algoritmi in `ricuci-app` (ADR 0002,
+ADR 0004).
 
 - `ricuci-geom` e `ricuci-stitch` non hanno dipendenze esterne.
 - Nessun crate core dipende da egui, eframe, wgpu o winit.

@@ -1,0 +1,14 @@
+# gitleaks configuration (docs/CONVENTIONS.md, «Segreti»). Run through
+# `cargo xtask gate` and in CI on the whole history.
+title = "Ricuci Studio"
+
+[extend]
+useDefault = true
+
+# Every allowlist entry gives its reason in `description` or a comment.
+[allowlist]
+description = "Binary samples and fonts carry no secrets"
+paths = [
+    '''^samples/.*\.(pes|pec|dst|jef|exp|vp3|hus|vip|zhs)$''',
+    '''\.(ttf|otf|woff2)$''',
+]

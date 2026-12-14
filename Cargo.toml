@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# Versions are pinned (ADR 0009). Only the coordinator changes them.
+[workspace.dependencies]
+ricuci-geom = { path = "crates/ricuci-geom" }
+ricuci-stitch = { path = "crates/ricuci-stitch" }
+ricuci-formats = { path = "crates/ricuci-formats" }
+ricuci-doc = { path = "crates/ricuci-doc" }
+
+# UI stack (ADR 0003). No `default_fonts` (Ubuntu Font Licence) and no
+# `system_fonts`: the app ships only its own OFL fonts (ADR 0007, ADR 0009).
+eframe = { version = "=0.38.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "links",
+    "wayland",
+    "web_screen_reader",
+    "wgpu",
+    "x11",
+] }
+egui_kittest = { version = "=0.38.0", default-features = false }
+log = "=0.4.35"
+env_logger = { version = "=0.11.13", default-features = false, features = ["auto-color"] }
+toml = "=1.2.3"
+wasm-bindgen-futures = "=0.4.80"
+
+# Developer tooling (xtask only).
+cargo_metadata = "=0.23.1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

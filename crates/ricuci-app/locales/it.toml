@@ -1,0 +1,34 @@
+# Italian texts of Ricuci Studio (docs/CONVENTIONS.md, «Lingua»).
+# Each table gives the first part of the key: `title` under `[app]` is `app.title`.
+# Placeholders: `{name}`, filled by `tr_args`.
+
+[app]
+title = "Ricuci Studio"
+
+[web]
+start_failed = "Ricuci Studio non è partito: guarda la console del browser."
+
+[header]
+# Name of a document whose owner has not chosen a name yet.
+untitled = "Senza titolo"
+document_name = "Nome del disegno"
+theme_light = "Chiaro"
+theme_dark = "Scuro"
+
+[hoop]
+# Accessible name of the canvas with the empty hoop.
+canvas_label = "Telaio vuoto, 100 × 100 mm"
+
+[status]
+hoop_size = "Telaio {width} × {height} mm"
+cursor = "X {x} mm · Y {y} mm"
+zoom = "{value} %"
+
+[view]
+zoom_out = "Riduci"
+zoom_in = "Ingrandisci"
+fit = "Adatta al telaio"
+# Visible labels of the three buttons of the status bar.
+zoom_out_label = "−"
+zoom_in_label = "+"
+fit_label = "Adatta"

@@ -29,3 +29,4 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0006](0006-modello-e-punti.md) | L'oggetto è la fonte di verità; i punti sono derivati e deterministici | Accettato |
 | [0007](0007-licenza-agpl.md) | Licenza AGPL-3.0, Plus fuori dal repository | Accettato |
 | [0008](0008-ia-e-mcp.md) | IA: provider intercambiabili, MCP solo sul desktop, rete solo su scelta | Accettato |
+| [0009](0009-toolchain-e-dipendenze.md) | Toolchain e dipendenze fissate | Accettato |

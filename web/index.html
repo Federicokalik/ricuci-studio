@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Ricuci Studio</title>
+    <!-- No favicon yet (icons come in P4): an empty one avoids a 404. -->
+    <link rel="icon" href="data:," />
+    <link data-trunk rel="rust" href="../crates/ricuci-app/Cargo.toml" data-bin="ricuci-app" data-wasm-opt="z" />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #F3F1EC; }
+      @media (prefers-color-scheme: dark) { html, body { background: #121210; } }
+      canvas { display: block; width: 100%; height: 100%; outline: none; }
+      /* Shown until the app starts; text only on failure, set by the app. */
+      #ricuci_loading {
+        position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+        font: 13px/1.4 system-ui, sans-serif; color: #5A574F;
+      }
+      #ricuci_loading:empty::after {
+        content: ""; width: 28px; height: 28px; border-radius: 50%;
+        border: 3px solid rgba(23, 21, 15, .12); border-top-color: #E5482D;
+        animation: spin .9s linear infinite;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+  </head>
+  <body>
+    <canvas id="ricuci_canvas"></canvas>
+    <div id="ricuci_loading"></div>
+  </body>
+</html>

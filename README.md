@@ -5,9 +5,9 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P0 «Decisioni su carta» completata il 2026-12-13: ADR 0001–0008
-> accettati. Prossima fase: P1, scheletro e gate verde (vedi
-> [ROADMAP](docs/ROADMAP.md)). Ancora nessun codice applicativo.
+> **Stato:** P1 «Scheletro e gate verde» completata il 2026-12-14: workspace,
+> gate, CI pronta, app nativa e web con il telaio vuoto. Prossima fase: P2,
+> motore di punti v1 (vedi [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
 
@@ -23,19 +23,35 @@ dallo stesso codice.
 ## Struttura del repository
 
 ```text
-crates/              (dalla P1)
+crates/              crate del workspace cargo
   ricuci-geom/       geometria
   ricuci-stitch/     motore di punti
   ricuci-formats/    formati macchina
   ricuci-doc/        modello del documento e comandi
-  ricuci-app/        interfaccia egui, nativa e web
-xtask/               gate e strumenti di sviluppo (dalla P1)
+  ricuci-app/        interfaccia egui, nativa e web (font OFL in assets/fonts/)
+xtask/               gate, confini, stanza pulita, build web, smoke
+web/                 pagina e configurazione di trunk per la build web
+.github/workflows/   CI: gate su Windows e Linux, bundle web
 spec/                spec comportamentali: punti, formati, direttive del motore
 samples/pe11/        campioni PE-DESIGN 11 creati da noi, con note e misure
 docs/                visione, architettura, UI, ADR, roadmap, piani
 docs/ricerca/        studio dei 10 flussi di lavoro
 docs/ui/mockup/      mockup UI v2 e token (sola lettura)
 ```
+
+## Comandi
+
+Servono Rust (la versione è in `rust-toolchain.toml`), trunk, cargo-deny e
+gitleaks.
+
+| Comando | Che cosa fa |
+|---|---|
+| `cargo run -p ricuci-app` | Apre l'app nativa |
+| `cargo xtask gate` | Tutti i controlli prima di una consegna |
+| `cargo xtask wasm` | Bundle web in `dist/` con trunk |
+| `cargo xtask smoke` | Apre l'app nativa e la chiude dopo pochi frame |
+| `cargo xtask boundaries` | Solo il test dei confini fra crate |
+| `cargo xtask clean-room` | Solo il controllo della stanza pulita |
 
 ## Documentazione
 
