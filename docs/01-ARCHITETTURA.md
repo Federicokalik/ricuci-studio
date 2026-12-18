@@ -136,6 +136,34 @@ ADR 0004).
 - **Strumenti**: `cargo xtask convert <in> <out>` e `cargo xtask
   preview-formats`.
 
+## Anteprima e file (P4)
+
+- **Mesh dei punti** (`crates/ricuci-app/src/mesh.rs`, ADR 0012): un
+  `SegmentInstance` di 24 byte per segmento, in mm `f32` con y in su. È l'unico
+  punto in cui l'anteprima converte i record macchina. Si costruisce una volta
+  per disegno; un hash FNV nei test la tiene deterministica.
+- **Renderer** (`src/render/`): un callback wgpu dentro il render pass di egui.
+  - Il vertex shader espande ogni istanza in 12 vertici: segmento e pallino
+    nella vista Punti, ombra e filo nella Realistica.
+  - Il buffer delle istanze va sulla GPU solo a ogni nuova generazione del
+    disegno; a ogni frame cambia un uniform di 64 byte.
+  - Solo funzioni di WebGL2: stesso shader su desktop, WebGPU e WebGL.
+- **Viste** (`src/view.rs`): Realistica (filo da 0,40 mm con volume, torsione,
+  estremità ed ombra), Punti (linea, punti ago, salti tratteggiati), Contorni
+  (percorso sottile; dalla P5 i contorni degli oggetti). Tasti 1, 2, 3.
+- **Disegno aperto** (`src/document.rs`): `LoadedDesign` con il disegno
+  letto, la mesh, il telaio e lo scostamento che lo centra. `open` e `save`
+  lavorano su byte; il formato viene dall'estensione, poi dalla firma.
+- **File** (`src/files.rs`): dialoghi `rfd` (thread sul desktop,
+  `spawn_local` nel browser), trascinamento, download diretto nel browser,
+  scrittura atomica sul desktop. Gli eventi arrivano all'app su un canale.
+- **Camera** (`src/camera.rs`): zoom da 10 % a 6400 %. Gli scatti di zoom e
+  «Adatta» si animano in 0,18 s, con il punto sotto il puntatore fermo; con
+  `animation_time` di egui a zero lo zoom è immediato.
+- **Misura** (`src/frame_stats.rs`, `src/bench.rs`): contatore in modalità
+  sviluppo (`--dev`, `?dev`, build debug) e misura automatica (`--bench
+  [file]`, `?bench`, `cargo xtask bench`).
+
 ## Flusso di un oggetto
 
 1. L'utente disegna o modifica un oggetto. `ricuci-app` crea un comando.

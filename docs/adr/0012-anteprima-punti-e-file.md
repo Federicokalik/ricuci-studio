@@ -2,6 +2,8 @@
 
 - **Stato**: Accettato (2026-12-18)
 - **Data**: 2026-12-18
+- **Aggiornato**: 2026-12-18, nella stessa fase, dopo il run live, due
+  richieste dell'utente e la review di sicurezza: punti 2, 4, 5, 6 e 7.
 
 ## Contesto
 
@@ -37,8 +39,12 @@ salvarlo in un altro formato (`docs/ROADMAP.md`, P4). La DoD chiede, con
    - Prima del caricamento si controlla `max_buffer_size` del dispositivo.
 2. **Unità.** La conversione dei record per l'anteprima sta in un solo punto,
    `crates/ricuci-app/src/mesh.rs`: `x / 10` e `−y / 10`, da 0,1 mm con y in giù
-   a mm con y in su. La GPU riceve `f32`. L'origine dei record è il centro del
-   telaio.
+   a mm con y in su. La GPU riceve `f32`.
+   - Il disegno si mostra **centrato nel telaio**: lo scostamento
+     (`LoadedDesign::offset_mm`) è il centro del suo ingombro e muove solo
+     l'anteprima. I byte salvati tengono le coordinate del file.
+   - Prima l'origine dei record era il centro del telaio: un PES con l'origine
+     in un angolo finiva in un telaio di 170 × 360 mm (run live).
 3. **Segmenti.**
    - Punto: un record `Stitch` preceduto da un record `Stitch`.
    - Salto: un record `Jump`, dalla posizione precedente.
@@ -51,6 +57,14 @@ salvarlo in un altro formato (`docs/ROADMAP.md`, P4). La DoD chiede, con
 4. **Viste**, con un solo shader e il modo nell'uniform:
    - **Realistica**: filo largo 0,40 mm, almeno 1 px; estremi arrotondati;
      ombreggiatura cilindrica sulla sezione e bordo più scuro; salti nascosti.
+     Su richiesta dell'utente, durante la fase:
+     - torsione dei capi come bande diagonali leggere, che spariscono quando
+       il filo è troppo sottile sullo schermo;
+     - il filo si stringe e si scurisce negli ultimi 0,3 mm, dove l'ago lo
+       porta nel tessuto;
+     - ombra morbida verso il basso a destra, disegnata prima del filo con i
+       sei vertici che nella vista Punti servono ai pallini: cade sui punti
+       precedenti e sul tessuto, mai sul proprio filo.
    - **Punti**: linea di 1 px nel colore del filo; punti ago come pallini se il
      segmento sullo schermo supera 4 px; salti tratteggiati.
    - **Contorni**: sui file macchina, il percorso dei punti come linea di 1 px
@@ -58,17 +72,28 @@ salvarlo in un altro formato (`docs/ROADMAP.md`, P4). La DoD chiede, con
      2026-12-18). Dalla P5, sugli oggetti, mostra i loro contorni.
    - Antialias con l'alfa sul bordo. Tasti 1, 2 e 3.
 5. **Telaio.**
-   - Il telaio del file, se il disegno ci sta.
-   - Altrimenti, per asse: due volte la distanza massima dal centro, più
-     10 mm, arrotondato ai 10 mm in su, minimo 100 mm.
+   - Il telaio del file, se l'ingombro del disegno non lo supera.
+   - Altrimenti, per asse: l'ingombro del disegno più 10 mm, arrotondato ai
+     10 mm in su, minimo 100 mm.
+   - La griglia disegna solo le linee visibili, al massimo 2000 per asse: il
+     lavoro dipende dallo schermo, non dal telaio.
 6. **File.**
    - Dialoghi con `rfd` (MIT): sul desktop `FileDialog` in un thread, con il
-     risultato su un canale; nel browser `AsyncFileDialog`, con il download per
-     il salvataggio.
+     risultato su un canale; nel browser `AsyncFileDialog` per aprire.
+   - Nel browser il salvataggio è un **download diretto** dal clic sul formato
+     (Blob, link con `download`). Il dialogo di `rfd` scriveva quando il clic
+     aveva già perso l'attivazione dell'utente e mostrava un suo riquadro in
+     inglese (run live). `js-sys` e `web-sys` entrano fra le dipendenze wasm,
+     alle versioni che eframe già blocca.
+   - Un dialogo alla volta.
    - Trascinamento dei file sul desktop e nel browser.
    - Formato dall'estensione, poi dalla firma (`ricuci_formats::detect`).
    - Un file oltre `ricuci_formats::MAX_INPUT_LEN` si rifiuta prima di
-     leggerlo, quando la piattaforma ne dà la dimensione.
+     leggerlo: sul desktop dal file aperto (solo file regolari), nel browser
+     dalla dimensione del `File`.
+   - Un disegno con più di `MAX_RECORDS` record o con un lato oltre 10 m non
+     si apre (`OpenError::DesignTooLarge`).
+   - Sul desktop il salvataggio scrive un file temporaneo e lo rinomina.
    - «Salva come…» offre i 10 formati scrivibili. La data JEF è l'ora UTC
      corrente, passata dall'app (ADR 0011, punto 5).
    - Avvisi ed errori dei formati si mostrano tradotti, dalle chiavi i18n dei
@@ -83,6 +108,7 @@ salvarlo in un altro formato (`docs/ROADMAP.md`, P4). La DoD chiede, con
    - Misura automatica (`--bench [file]`, `?bench`): disegno sintetico
      deterministico da 50.000 punti o il file dato, percorso di camera fisso,
      una riga `RICUCI_BENCH` per vista. Sul desktop senza vsync.
+   - Un errore della GPU si registra nel log invece di chiudere l'app.
 
 ## Conseguenze
 

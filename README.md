@@ -5,10 +5,12 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P3 «Formati in Rust» completata il 2026-12-18: 13 formati letti e
-> 10 scritti con gli stessi risultati del convertitore TS v0.4.0, PES v11
-> compreso, uguali su desktop e wasm. Prossima fase: P4, telaio e anteprima
-> (vedi [ROADMAP](docs/ROADMAP.md)).
+> **Stato:** P4 «Telaio e anteprima» completata il 2026-12-18: l'app apre un
+> ricamo (dialogo, file picker o trascinamento), lo mostra nelle viste
+> Realistica, Punti e Contorni e lo salva in 10 formati, sul desktop e nel
+> browser. 50.000 punti scorrono a più di 1.000 fps sul desktop e al refresh
+> dello schermo nel browser. Prossima fase: P5, editor di base (vedi
+> [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
 
@@ -47,9 +49,11 @@ gitleaks.
 
 | Comando | Che cosa fa |
 |---|---|
-| `cargo run -p ricuci-app` | Apre l'app nativa |
+| `cargo run -p ricuci-app [-- file]` | Apre l'app nativa, con un ricamo se indicato |
+| `cargo run -p ricuci-app -- --dev` | App con il contatore dei frame (`Ctrl+Shift+F` lo nasconde) |
+| `cargo xtask bench [--runs N] [file]` | Misura gli fps (release, senza vsync) e stampa una tabella |
 | `cargo xtask gate` | Tutti i controlli prima di una consegna |
-| `cargo xtask wasm` | Bundle web in `dist/` con trunk |
+| `cargo xtask wasm` | Bundle web in `dist/` con trunk; nella pagina `?dev`, `?bench` e `?gl` (solo WebGL) |
 | `cargo xtask smoke` | Apre l'app nativa e la chiude dopo pochi frame |
 | `cargo xtask boundaries` | Solo il test dei confini fra crate |
 | `cargo xtask clean-room` | Solo il controllo della stanza pulita |
