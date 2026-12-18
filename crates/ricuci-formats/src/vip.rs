@@ -35,6 +35,9 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
             what: "VIP header offsets",
         });
     }
+    if count as usize > crate::MAX_RECORDS {
+        return Err(ReadError::TooLarge);
+    }
     let (a, b, c) = (a as usize, b as usize, c as usize);
     let commands = embcompress::expand(&data[a..b], Some(count as usize))?;
     let xs = embcompress::expand(&data[b..c], Some(count as usize))?;

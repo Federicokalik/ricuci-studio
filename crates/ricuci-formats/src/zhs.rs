@@ -80,6 +80,11 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
                 yy = 0.0;
             }
             4 => {
+                if indices.len() > 65_535 {
+                    return Err(ReadError::Corrupt {
+                        what: "ZHS colour changes",
+                    });
+                }
                 indices.push(usize::try_from(dx).unwrap_or(usize::MAX));
                 design.records.push(Record::new(x, y, Command::ColorChange));
                 xx = 0.0;
@@ -147,6 +152,16 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
         return Err(fail(Reason::Empty));
     }
     let mut warnings = Vec::new();
+    // For each record, the first later command that is not a jump or a trim,
+    // computed once from the end.
+    let mut following: Vec<Option<Command>> = vec![None; raw.len()];
+    let mut seen = None;
+    for (i, r) in raw.iter().enumerate().rev() {
+        following[i] = seen;
+        if !matches!(r.command, Command::Jump | Command::Trim) {
+            seen = Some(r.command);
+        }
+    }
     let mut stitches = Vec::new();
     let mut dropped = 0;
     for (i, r) in raw.iter().enumerate() {
@@ -154,11 +169,8 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
             stitches.push(*r);
             continue;
         }
-        let next = raw[i + 1..]
-            .iter()
-            .find(|r| !matches!(r.command, Command::Jump | Command::Trim));
         if options.trims == TrimMode::Pause
-            && next.is_some_and(|r| !matches!(r.command, Command::Stop | Command::ColorChange))
+            && following[i].is_some_and(|c| !matches!(c, Command::Stop | Command::ColorChange))
         {
             stitches.push(Record::new(r.x, r.y, Command::Stop));
         } else {
@@ -239,6 +251,9 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
             n => n,
         }
     }
+    /// More data records than a ZHS file can count (65 535 plus the
+    /// markers): the design fails with `TooManyRecords` in any case.
+    const STREAM_LIMIT: usize = 65_537;
     #[derive(Default)]
     struct Stream {
         records: Vec<(u8, i32, i32)>,
@@ -246,10 +261,16 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
         y: i32,
         sx: i32,
         sy: i32,
+        overflow: bool,
     }
     impl Stream {
         fn emit(&mut self, ctrl: u8, dx: i32, dy: i32) {
-            self.records.push((ctrl, dx, dy));
+            if self.records.len() > STREAM_LIMIT {
+                // Keep the position exact so the move loops still end.
+                self.overflow = true;
+            } else {
+                self.records.push((ctrl, dx, dy));
+            }
             self.x += dx;
             self.y += dy;
             self.sx += adjust(dx);
@@ -315,7 +336,7 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
                 _ => {}
             }
         }
-        if count > 65535 {
+        if count > 65535 || stream.overflow {
             return Err(fail(Reason::TooManyRecords));
         }
         infos.push((indices[b], count, land_x, land_y, tie));

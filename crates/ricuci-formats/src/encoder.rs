@@ -9,7 +9,7 @@
 //! Skeleton of the P3 contract: slice A ports the converter here. The types
 //! and the signature of [`normalize`] are fixed; the body is A's.
 
-use crate::{MachineDesign, Record, Thread, Warning};
+use crate::{MAX_RECORDS, MachineDesign, Record, Thread, UnsupportedReason, Warning, WriteError};
 
 /// Settings of the normalizer, like `EncoderSettings` of the converter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,7 +51,15 @@ pub(crate) struct Normalized {
 }
 
 /// Normalizes `design` for a writer with `settings`.
-pub(crate) fn normalize(design: &MachineDesign, settings: &EncoderSettings) -> Normalized {
+///
+/// # Errors
+///
+/// `TooManyRecords` when the output would pass [`MAX_RECORDS`] (long moves
+/// split into many steps).
+pub(crate) fn normalize(
+    design: &MachineDesign,
+    settings: &EncoderSettings,
+) -> Result<Normalized, WriteError> {
     use crate::{Command, WarningCode};
     struct Encoder<'a> {
         out: Normalized,
@@ -61,9 +69,14 @@ pub(crate) fn normalize(design: &MachineDesign, settings: &EncoderSettings) -> N
         y: f64,
         trimmed: bool,
         order: usize,
+        overflow: bool,
     }
     impl Encoder<'_> {
         fn add(&mut self, command: Command, x: f64, y: f64) {
+            if self.out.records.len() >= MAX_RECORDS {
+                self.overflow = true;
+                return;
+            }
             self.out.records.push(Record::new(x, y, command));
         }
         fn here(&mut self, command: Command) {
@@ -86,7 +99,7 @@ pub(crate) fn normalize(design: &MachineDesign, settings: &EncoderSettings) -> N
                 let sx = dx / steps;
                 let sy = dy / steps;
                 let mut q = 1.0;
-                while q < steps {
+                while q < steps && !self.overflow {
                     self.move_to(Command::Jump, self.x + sx, self.y + sy);
                     q += 1.0;
                 }
@@ -132,6 +145,7 @@ pub(crate) fn normalize(design: &MachineDesign, settings: &EncoderSettings) -> N
         y: 0.0,
         trimmed: true,
         order: 0,
+        overflow: false,
     };
     let mut ended = false;
     for r in &design.records {
@@ -186,7 +200,10 @@ pub(crate) fn normalize(design: &MachineDesign, settings: &EncoderSettings) -> N
     if !ended {
         e.here(Command::End);
     }
-    e.out
+    if e.overflow {
+        return Err(WriteError::Unsupported(UnsupportedReason::TooManyRecords));
+    }
+    Ok(e.out)
 }
 
 #[cfg(test)]
@@ -208,7 +225,7 @@ mod tests {
             round: true,
             ..EncoderSettings::default()
         };
-        let out = normalize(&design, &settings);
+        let out = normalize(&design, &settings).unwrap();
         assert_eq!(
             out.records,
             vec![
@@ -230,7 +247,7 @@ mod tests {
             ],
             ..MachineDesign::default()
         };
-        let out = normalize(&d, &EncoderSettings::default());
+        let out = normalize(&d, &EncoderSettings::default()).unwrap();
         assert_eq!(out.threads.len(), 2);
         assert_eq!(out.warnings.len(), 1);
     }

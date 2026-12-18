@@ -66,7 +66,7 @@ pub(crate) fn write(
     design: &MachineDesign,
     _options: &WriteOptions,
 ) -> Result<Written, WriteError> {
-    let n = crate::encoder::normalize(design, &crate::settings::XXX);
+    let n = crate::encoder::normalize(design, &crate::settings::XXX)?;
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;

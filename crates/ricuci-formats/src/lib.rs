@@ -64,7 +64,15 @@ mod oracle_tests;
 
 /// Largest input a reader accepts, in bytes. Real machine files are far
 /// smaller; the limit only stops absurd inputs.
-pub const MAX_INPUT_LEN: usize = 64 * 1024 * 1024;
+pub const MAX_INPUT_LEN: usize = 16 * 1024 * 1024;
+
+/// Most records a reader builds or a writer handles. Real designs have well
+/// under a million; the limit keeps memory bounded, in the browser too.
+pub const MAX_RECORDS: usize = 2_000_000;
+
+/// Largest coordinate a writer accepts, in 0.1 mm (100 m). Beyond it a
+/// writer would split one move into millions of steps.
+pub const MAX_COORDINATE: f64 = 1_000_000.0;
 
 /// A machine format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -235,6 +243,16 @@ pub fn write(
         .any(|r| !r.x.is_finite() || !r.y.is_finite())
     {
         return Err(WriteError::NonFinite);
+    }
+    if design
+        .records
+        .iter()
+        .any(|r| r.x.abs() > MAX_COORDINATE || r.y.abs() > MAX_COORDINATE)
+    {
+        return Err(WriteError::Unsupported(UnsupportedReason::TooLarge));
+    }
+    if design.records.len() > MAX_RECORDS {
+        return Err(WriteError::Unsupported(UnsupportedReason::TooManyRecords));
     }
     if let Some(date) = &options.date
         && !(date.len() == 14 && date.bytes().all(|b| b.is_ascii_digit()))

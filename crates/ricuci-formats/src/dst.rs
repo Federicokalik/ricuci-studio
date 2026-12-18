@@ -124,7 +124,7 @@ fn encode(mut x: i32, mut y: i32, command: Command) -> Result<[u8; 3], WriteErro
 }
 
 pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Written, WriteError> {
-    let n = crate::encoder::normalize(design, &crate::settings::DST);
+    let n = crate::encoder::normalize(design, &crate::settings::DST)?;
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (
         f64::INFINITY,
         f64::INFINITY,
@@ -141,12 +141,13 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
             colors += 1;
         }
     }
-    let label = options.label.as_deref().unwrap_or("Untitled");
-    let padded = format!(
-        "{}{}",
-        label,
-        " ".repeat(16usize.saturating_sub(label.encode_utf16().count()))
-    );
+    // ASCII only and at most 16 characters: the header is 512 bytes and its
+    // fields have fixed widths.
+    let label: String = crate::binary::ascii_text(options.label.as_deref().unwrap_or("Untitled"))
+        .chars()
+        .take(16)
+        .collect();
+    let padded = format!("{label:<16}");
     let last = n
         .records
         .last()

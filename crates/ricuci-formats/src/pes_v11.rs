@@ -27,6 +27,9 @@ use crate::{DesignInfo, ReadError, Thread};
 /// Signature of a PES v11 file.
 const SIGNATURE: &[u8; 8] = b"#PES0110";
 
+/// Longest archive string accepted in the palette, in UTF-16 units.
+const MAX_STRING_UNITS: usize = 1024;
+
 /// Thread kinds of spec §2.
 const KIND_BROTHER_CHART: u32 = 10;
 const KIND_APPLIQUE: u32 = 2;
@@ -74,21 +77,25 @@ fn short_string(r: &mut ByteReader<'_>) -> Result<Option<String>, ReadError> {
 /// Archive string (primitives §1): `u8 0xFF`, `u16 0xFFFE`, a length with
 /// escapes (`0xFF` → `u16`, `0xFFFF` → `u32`), then UTF-16LE code units.
 fn archive_string(r: &mut ByteReader<'_>) -> Result<Option<String>, ReadError> {
-    let corrupt = ReadError::Corrupt {
+    let corrupt = || ReadError::Corrupt {
         what: "PES v11 string",
     };
     if r.u8().ok_or_else(truncated)? != 0xff {
-        return Err(corrupt);
+        return Err(corrupt());
     }
     if r.u16le().ok_or_else(truncated)? != 0xfffe {
-        return Err(corrupt);
+        return Err(corrupt());
     }
     let mut len = usize::from(r.u8().ok_or_else(truncated)?);
     if len == 0xff {
         len = usize::from(r.u16le().ok_or_else(truncated)?);
         if len == 0xffff {
-            len = usize::try_from(r.u32le().ok_or_else(truncated)?).map_err(|_| corrupt)?;
+            len = usize::try_from(r.u32le().ok_or_else(truncated)?).map_err(|_| corrupt())?;
         }
+    }
+    // Thread texts are short; a longer string is not a thread record.
+    if len > MAX_STRING_UNITS {
+        return Err(corrupt());
     }
     let bytes = len.checked_mul(2).ok_or(ReadError::TooLarge)?;
     if r.remaining() < bytes {

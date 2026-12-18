@@ -8,18 +8,23 @@
 
 use crate::{Command, Record, Thread};
 
-/// Insert trims before sufficiently long jump runs and optionally clip zero-displacement runs.
+/// Insert trims before sufficiently long jump runs and optionally clip
+/// zero-displacement runs (pyembroidery `interpolate_trims`).
+///
+/// One pass over the input: the trim goes in front of the current jump run
+/// and a clipped run is cut off the end, so each record moves at most once.
 pub(crate) fn interpolate_trims(
     records: &mut Vec<Record>,
     count: Option<usize>,
     distance: Option<f64>,
     clipping: bool,
 ) {
-    let (mut i, mut x, mut y) = (0, 0.0, 0.0);
+    let input = std::mem::take(records);
+    let mut out: Vec<Record> = Vec::with_capacity(input.len());
+    let (mut x, mut y) = (0.0, 0.0);
     let (mut jumps, mut start, mut dx, mut dy) = (0, 0, 0.0, 0.0);
     let (mut jumping, mut trimmed) = (false, true);
-    while i < records.len() {
-        let r = records[i];
+    for r in input {
         let (vx, vy) = (r.x - x, r.y - y);
         x = r.x;
         y = r.y;
@@ -34,88 +39,102 @@ pub(crate) fn interpolate_trims(
             }
             _ => {}
         }
-        if r.command == Command::Jump {
-            if !jumping {
-                dx = 0.0;
-                dy = 0.0;
-                jumps = 0;
-                start = i;
-                jumping = true;
-            }
-            jumps += 1;
-            dx += vx;
-            dy += vy;
-            if !trimmed
-                && (count == Some(jumps) || distance.is_some_and(|d| dx.abs() > d || dy.abs() > d))
-            {
-                let (px, py) = if start == 0 {
-                    (0.0, 0.0)
-                } else {
-                    (records[start - 1].x, records[start - 1].y)
-                };
-                records.insert(start, Record::new(px, py, Command::Trim));
-                start += 1;
-                i += 1;
-                trimmed = true;
-            }
-            if clipping && dx == 0.0 && dy == 0.0 {
-                records.drain(start..=i);
-                i = start;
-                continue;
-            }
+        out.push(r);
+        if r.command != Command::Jump {
+            continue;
         }
-        i += 1;
+        if !jumping {
+            dx = 0.0;
+            dy = 0.0;
+            jumps = 0;
+            start = out.len() - 1;
+            jumping = true;
+        }
+        jumps += 1;
+        dx += vx;
+        dy += vy;
+        if !trimmed
+            && (count == Some(jumps) || distance.is_some_and(|d| dx.abs() > d || dy.abs() > d))
+        {
+            let (px, py) = match start.checked_sub(1).and_then(|i| out.get(i)) {
+                Some(p) => (p.x, p.y),
+                None => (0.0, 0.0),
+            };
+            // Only the current jump run follows `start`: the shift is short
+            // and happens once per run, because the run is now trimmed.
+            out.insert(start, Record::new(px, py, Command::Trim));
+            start += 1;
+            trimmed = true;
+        }
+        if clipping && dx == 0.0 && dy == 0.0 {
+            out.truncate(start);
+        }
     }
+    *records = out;
 }
 
 /// Convert stops into colour changes, duplicating the current thread.
-/// Missing threads stop processing.
+/// Missing threads stop processing (pyembroidery's `IndexError`).
 pub(crate) fn interpolate_stop_as_duplicate_color(
     records: &mut [Record],
     threads: &mut Vec<Thread>,
 ) {
-    let mut index = 0;
-    for r in records {
+    let original = std::mem::take(threads);
+    let mut out = Vec::with_capacity(original.len());
+    // `next` is the original thread at the current position of the list.
+    let mut next = 0;
+    for r in records.iter_mut() {
         match r.command {
-            Command::ColorChange => index += 1,
+            Command::ColorChange => {
+                if let Some(t) = original.get(next) {
+                    out.push(t.clone());
+                }
+                next += 1;
+            }
             Command::Stop => {
-                let Some(t) = threads.get(index).cloned() else {
-                    return;
+                let Some(t) = original.get(next) else {
+                    break;
                 };
-                threads.insert(index, t);
+                out.push(t.clone());
                 r.command = Command::ColorChange;
-                index += 1;
             }
             _ => {}
         }
     }
+    out.extend(original.into_iter().skip(next));
+    *threads = out;
 }
 
-/// Convert changes to equal RGB threads into stops. Missing threads stop processing.
+/// Convert changes to equal RGB threads into stops. Missing threads stop
+/// processing (pyembroidery's `IndexError`).
 pub(crate) fn interpolate_duplicate_color_as_stop(
     records: &mut [Record],
     threads: &mut Vec<Thread>,
 ) {
-    let (mut index, mut init, mut last) = (0, true, None::<usize>);
+    let original = std::mem::take(threads);
+    let mut kept: Vec<Thread> = Vec::with_capacity(original.len());
+    // `next` is the original thread at the current position of the list.
+    let (mut next, mut init, mut last) = (0, true, None::<usize>);
     for position in 0..records.len() {
         match records[position].command {
             Command::Stitch if init => {
-                let duplicate = if last.is_some() && index != 0 {
-                    let Some(t) = threads.get(index) else {
-                        return;
+                let mut duplicate = false;
+                if last.is_some() && next != 0 {
+                    let Some(t) = original.get(next) else {
+                        break;
                     };
-                    threads[index - 1].rgb & 0xffffff == t.rgb & 0xffffff
-                } else {
-                    false
-                };
+                    duplicate = kept
+                        .last()
+                        .is_some_and(|p| p.rgb & 0xffffff == t.rgb & 0xffffff);
+                }
                 if duplicate {
-                    threads.remove(index);
                     if let Some(n) = last {
                         records[n].command = Command::Stop;
                     }
-                } else {
-                    index += 1;
+                } else if let Some(t) = original.get(next) {
+                    kept.push(t.clone());
                 }
+                next += 1;
                 init = false;
             }
             Command::ColorChange => {
@@ -125,6 +144,8 @@ pub(crate) fn interpolate_duplicate_color_as_stop(
             _ => {}
         }
     }
+    kept.extend(original.into_iter().skip(next));
+    *threads = kept;
 }
 
 #[cfg(test)]

@@ -60,7 +60,7 @@ pub(crate) fn write(
     design: &MachineDesign,
     _options: &WriteOptions,
 ) -> Result<Written, WriteError> {
-    let normalized = crate::encoder::normalize(design, &crate::settings::EXP);
+    let normalized = crate::encoder::normalize(design, &crate::settings::EXP)?;
     let mut bytes = Vec::new();
     let (mut x, mut y) = (0.0, 0.0);
     for r in normalized.records {

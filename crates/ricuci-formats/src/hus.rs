@@ -30,8 +30,13 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
         });
     }
     r.skip(10);
-    if colors as usize > r.remaining() / 2 {
-        return Err(ReadError::Truncated);
+    if count as usize > crate::MAX_RECORDS {
+        return Err(ReadError::TooLarge);
+    }
+    if colors as usize > r.remaining() / 2 || colors > 65_535 {
+        return Err(ReadError::Corrupt {
+            what: "HUS colour count",
+        });
     }
     let mut design = MachineDesign::default();
     for _ in 0..colors {

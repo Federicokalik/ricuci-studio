@@ -22,7 +22,7 @@ pub(crate) struct Body {
 }
 
 pub(crate) fn build(design: &MachineDesign) -> Result<Body, WriteError> {
-    let mut normalized = encoder::normalize(design, &settings::HUS);
+    let mut normalized = encoder::normalize(design, &settings::HUS)?;
     transforms::interpolate_stop_as_duplicate_color(
         &mut normalized.records,
         &mut normalized.threads,

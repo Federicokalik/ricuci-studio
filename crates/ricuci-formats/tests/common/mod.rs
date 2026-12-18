@@ -27,12 +27,17 @@ pub enum What {
     /// Records of a read: a colour change may be a stop and the reverse;
     /// positions and every other command must match.
     StopForColorChange,
+    /// Bytes of a write with a non-ASCII label: Ricuci writes the label as
+    /// ASCII. The file must read back to the records the oracle reads from
+    /// its own default-variant file (the label changes no stitch).
+    Label,
 }
 
 /// A known, wanted difference from the oracle (ADR 0011, point 8).
 #[derive(Debug, Clone, Copy)]
 pub struct Exception {
-    /// Prefix of the corpus id (reads) or of the golden stem (writes).
+    /// Prefix of the corpus id (reads) or of the golden stem (writes); with a
+    /// leading `*`, a suffix.
     pub source: &'static str,
     /// What is not compared.
     pub what: What,
@@ -57,13 +62,36 @@ pub const EXCEPTIONS: &[Exception] = &[
                  them into stops; with PEC chart threads (TS) they stay colour changes. \
                  Both stop the machine",
     },
+    Exception {
+        source: "*.custom.pec",
+        what: What::Label,
+        reason: "TS bug: the label `Ricuci-è` goes out as UTF-8 and shifts the PEC header \
+                 by one byte, so the oracle cannot read its own file back. Ricuci writes \
+                 the label as ASCII (`Ricuci-e`)",
+    },
+    Exception {
+        source: "*.custom.pes",
+        what: What::Label,
+        reason: "TS bug: same label shift as PEC, in the PEC block of the PES file",
+    },
+    Exception {
+        source: "*.custom.dst",
+        what: What::Label,
+        reason: "the converter writes the label as UTF-8 and does not cut it at 16 \
+                 characters, so long labels overflow the 512-byte header. Ricuci writes \
+                 ASCII, at most 16 characters",
+    },
 ];
 
 /// Whether `id` has an exception for `what`.
 pub fn excepted(id: &str, what: What) -> bool {
-    EXCEPTIONS
-        .iter()
-        .any(|e| e.what == what && id.starts_with(e.source))
+    EXCEPTIONS.iter().any(|e| {
+        e.what == what
+            && match e.source.strip_prefix('*') {
+                Some(suffix) => id.ends_with(suffix),
+                None => id.starts_with(e.source),
+            }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +348,9 @@ pub fn check_write(corpus: &Corpus, format: Format) {
                 if written.bytes != expected_bytes {
                     if excepted(&stem, What::Bytes) {
                         failures.extend(compare_reread(corpus, &stem, format, &written.bytes));
+                    } else if excepted(&stem, What::Label) {
+                        let default = stem.replace(".custom.", ".default.");
+                        failures.extend(compare_reread(corpus, &default, format, &written.bytes));
                     } else {
                         let at = written
                             .bytes

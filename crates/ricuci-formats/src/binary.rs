@@ -51,6 +51,38 @@ pub fn pyround(v: f64) -> f64 {
     }
 }
 
+/// `s` with one ASCII character per character, for the fixed-width text
+/// fields of machine headers: printable ASCII stays, accented Latin letters
+/// lose the accent, anything else becomes `_`.
+///
+/// The converter writes these fields as UTF-8 and counts characters, so a
+/// non-ASCII label shifts the header and the file no longer reads back.
+#[must_use]
+pub fn ascii_text(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ' '..='~' => c,
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'È' | 'É' | 'Ê' | 'Ë' => 'E',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'O',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
+            'ç' => 'c',
+            'Ç' => 'C',
+            'ñ' => 'n',
+            'Ñ' => 'N',
+            'ý' | 'ÿ' => 'y',
+            'Ý' => 'Y',
+            _ => '_',
+        })
+        .collect()
+}
+
 /// Cursor over the bytes of a file.
 #[derive(Debug, Clone)]
 pub struct ByteReader<'a> {
@@ -335,6 +367,14 @@ mod tests {
         for (v, expected) in cases {
             assert_eq!(pyround(v), expected, "pyround({v})");
         }
+    }
+
+    #[test]
+    fn ascii_text_keeps_fields_one_byte_per_character() {
+        assert_eq!(ascii_text("Ricuci-è"), "Ricuci-e");
+        assert_eq!(ascii_text("Città Ò"), "Citta O");
+        assert_eq!(ascii_text("a😀\tb"), "a__b");
+        assert!(ascii_text("ééééé😀").is_ascii());
     }
 
     #[test]

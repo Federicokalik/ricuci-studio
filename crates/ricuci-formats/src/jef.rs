@@ -11,6 +11,9 @@ use crate::binary::ByteReader;
 use crate::{Command, MachineDesign, ReadError, Record, WriteError, WriteOptions, Written};
 
 /// Reads a JEF file.
+/// Most thread slots a JEF header may declare (real files have a few dozen).
+const MAX_THREADS: usize = 65_535;
+
 pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
     if data.len() < 116 {
         return Err(ReadError::Truncated);
@@ -22,7 +25,7 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
     r.skip(4);
     let hoop = r.u32le().ok_or(ReadError::Truncated)? as usize;
     r.skip(80);
-    if offset > data.len() || count > r.remaining() / 4 {
+    if offset > data.len() || count > r.remaining() / 4 || count > MAX_THREADS {
         return Err(ReadError::Corrupt { what: "JEF header" });
     }
     let mut threads = Vec::new();
@@ -38,7 +41,12 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
         hoop: crate::hoops::JEF_HOOPS.get(hoop).map(|h| h.to_hoop()),
         ..MachineDesign::default()
     };
-    let (mut x, mut y, mut color) = (0.0, 0.0, 1);
+    // The converter removes a slot with no thread at the current colour and
+    // writes a stop. `threads[next]` is the slot at the current colour; the
+    // slots before it are final in `kept`, so nothing shifts in the loop.
+    let mut kept: Vec<Option<crate::Thread>> = threads.first().cloned().into_iter().collect();
+    let mut next = 1;
+    let (mut x, mut y) = (0.0, 0.0);
     while let Some(b0) = r.u8() {
         let Some(b1) = r.u8() else {
             break;
@@ -59,20 +67,23 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
                 design.records.push(Record::new(x, y, Command::Jump));
             }
             1 => {
-                let command = if matches!(threads.get(color), Some(None)) {
-                    threads.remove(color);
+                let command = if matches!(threads.get(next), Some(None)) {
                     Command::Stop
                 } else {
-                    color += 1;
+                    if let Some(t) = threads.get(next) {
+                        kept.push(t.clone());
+                    }
                     Command::ColorChange
                 };
+                next += 1;
                 design.records.push(Record::new(x, y, command));
             }
             _ => break,
         }
     }
     crate::transforms::interpolate_trims(&mut design.records, None, Some(30.0), true);
-    design.threads = threads.into_iter().flatten().collect();
+    kept.extend(threads.into_iter().skip(next));
+    design.threads = kept.into_iter().flatten().collect();
     Ok(design)
 }
 
@@ -80,7 +91,7 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
 pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Written, WriteError> {
     use crate::binary::{ByteWriter, pyround};
     use crate::{Extents, Warning, WarningCode};
-    let n = crate::encoder::normalize(design, &crate::settings::JEF);
+    let n = crate::encoder::normalize(design, &crate::settings::JEF)?;
     let mut warnings = n.warnings;
     if n.records.iter().any(|r| r.command == Command::Trim) {
         warnings.push(Warning {

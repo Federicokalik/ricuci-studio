@@ -24,7 +24,7 @@ fn check(settings_name: &str) {
         let source = g.value("source");
         let input = Golden::load(&golden_dir().join(g.value("input")));
         assert_eq!(g.outcome(), Outcome::Ok, "{source}: the oracle failed");
-        let out = normalize(&input.design(), &settings_of(settings_name));
+        let out = normalize(&input.design(), &settings_of(settings_name)).expect("normalize");
         let expected = g.design();
         if out.records != expected.records {
             let at = out

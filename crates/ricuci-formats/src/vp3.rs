@@ -138,9 +138,11 @@ fn string16(w: &mut ByteWriter, s: &str) {
         w.u16be(i64::from(c));
     }
 }
+/// One-byte text with its length: ASCII, so the length counts the bytes.
 fn string8(w: &mut ByteWriter, s: &str) {
-    w.u16be(s.encode_utf16().count() as i64);
-    w.utf8(s);
+    let s = crate::binary::ascii_text(s);
+    w.u16be(s.len() as i64);
+    w.utf8(&s);
 }
 fn patch(w: &mut ByteWriter, p: usize) {
     w.patch_u32be(p, (w.len() - p - 4) as i64);
@@ -217,7 +219,7 @@ pub(crate) fn write(
     design: &MachineDesign,
     _options: &WriteOptions,
 ) -> Result<Written, WriteError> {
-    let normalized = encoder::normalize(design, &settings::VP3);
+    let normalized = encoder::normalize(design, &settings::VP3)?;
     let records = &normalized.records;
     let mut blocks = Vec::new();
     let mut start = 0;

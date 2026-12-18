@@ -113,10 +113,10 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
     })
 }
 
-pub(crate) fn prepare(design: &MachineDesign) -> crate::encoder::Normalized {
-    let mut n = crate::encoder::normalize(design, &crate::settings::PEC);
+pub(crate) fn prepare(design: &MachineDesign) -> Result<crate::encoder::Normalized, WriteError> {
+    let mut n = crate::encoder::normalize(design, &crate::settings::PEC)?;
     crate::transforms::interpolate_stop_as_duplicate_color(&mut n.records, &mut n.threads);
-    n
+    Ok(n)
 }
 
 pub(crate) fn bounds(records: &[Record]) -> (f64, f64, f64, f64) {
@@ -152,12 +152,9 @@ pub(crate) fn write_body(
     threads: &[Thread],
     label: &str,
 ) {
-    let label = String::from_utf16_lossy(&label.encode_utf16().take(8).collect::<Vec<_>>());
-    w.utf8(&format!(
-        "LA:{}{}\r",
-        label,
-        " ".repeat(16usize.saturating_sub(label.encode_utf16().count()))
-    ));
+    // ASCII only, 8 characters, padded to 16: a fixed-width field.
+    let label: String = crate::binary::ascii_text(label).chars().take(8).collect();
+    w.utf8(&format!("LA:{label:<16}\r"));
     w.fill(0x20, 12);
     w.bytes(&[0xff, 0, 6, 38]);
     let mut available = crate::charts::pec::PEC_THREADS;
@@ -274,7 +271,7 @@ pub(crate) fn write_body(
 }
 
 pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Written, WriteError> {
-    let n = prepare(design);
+    let n = prepare(design)?;
     let mut w = crate::binary::ByteWriter::new();
     w.utf8("#PEC0001");
     write_body(

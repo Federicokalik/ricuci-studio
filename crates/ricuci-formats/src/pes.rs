@@ -213,7 +213,7 @@ fn u16(w: &mut crate::binary::ByteWriter, v: f64) {
 
 pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Written, WriteError> {
     use crate::{Command, Warning, WarningCode};
-    let mut n = crate::pec::prepare(design);
+    let mut n = crate::pec::prepare(design)?;
     let records = &n.records;
     let threads = &n.threads;
     let (min_x, min_y, max_x, max_y) = crate::pec::bounds(records);
