@@ -79,6 +79,8 @@ pub struct Scene<'a> {
     pub design: Option<&'a LoadedDesign>,
     /// Development mode: frame counter and continuous repaint.
     pub dev: bool,
+    /// CPU time of the previous frame in seconds, from eframe, if known.
+    pub cpu_s: Option<f32>,
 }
 
 impl Scene<'_> {
@@ -89,6 +91,7 @@ impl Scene<'_> {
             hoop_mm: DEFAULT_HOOP_MM,
             design: None,
             dev: false,
+            cpu_s: None,
         }
     }
 }

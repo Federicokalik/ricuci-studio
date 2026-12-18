@@ -45,6 +45,8 @@ pub struct RicuciApp {
     canvas: CanvasState,
     design: Option<LoadedDesign>,
     dev: bool,
+    /// CPU time of the previous frame, from eframe (`None` in the tests).
+    cpu_s: Option<f32>,
     document_name: String,
     cursor_mm: Option<Vec2>,
     /// The last rectangle of the canvas, for the shortcuts of the status bar.
@@ -98,6 +100,7 @@ impl RicuciApp {
             canvas,
             design,
             dev: options.dev || cfg!(debug_assertions),
+            cpu_s: None,
             document_name: tr("header.untitled").to_owned(),
             cursor_mm: None,
             viewport: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
@@ -184,6 +187,7 @@ impl RicuciApp {
                     hoop_mm: self.hoop_mm(),
                     design: self.design.as_ref(),
                     dev: self.dev,
+                    cpu_s: self.cpu_s,
                 };
                 let output = canvas::show(ui, &mut self.canvas, &scene);
                 self.viewport = output.viewport;
@@ -362,7 +366,8 @@ fn cursor_text(cursor: Vec2) -> String {
 }
 
 impl eframe::App for RicuciApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.cpu_s = frame.info().cpu_usage;
         self.smoke_tick(ui.ctx());
         self.show(ui);
     }
