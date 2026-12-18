@@ -32,6 +32,9 @@ log = "=0.4.35"
 env_logger = { version = "=0.11.13", default-features = false, features = ["auto-color"] }
 toml = "=1.2.3"
 wasm-bindgen-futures = "=0.4.80"
+# Native and browser file dialogs (ADR 0012). On Linux it loads libdbus at
+# runtime for the XDG portal: no system library at build time.
+rfd = "=0.18.0"
 
 # Developer tooling (xtask only).
 cargo_metadata = "=0.23.1"
