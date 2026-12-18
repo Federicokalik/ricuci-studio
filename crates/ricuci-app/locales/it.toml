@@ -17,7 +17,7 @@ theme_dark = "Scuro"
 
 [hoop]
 # Accessible name of the canvas with the empty hoop.
-canvas_label = "Telaio vuoto, 100 × 100 mm"
+canvas_label = "Telaio vuoto, {width} × {height} mm"
 
 [status]
 hoop_size = "Telaio {width} × {height} mm"
@@ -32,3 +32,14 @@ fit = "Adatta al telaio"
 zoom_out_label = "−"
 zoom_in_label = "+"
 fit_label = "Adatta"
+# The three views of the stitches (ADR 0012): visible label and accessible name.
+realistic = "Realistica"
+stitches = "Punti"
+outlines = "Contorni"
+realistic_name = "Vista realistica"
+stitches_name = "Vista punti"
+outlines_name = "Vista contorni"
+
+[dev]
+# Name of the synthetic design of the frame-rate measurement.
+synthetic_name = "Prova da {count} punti"

@@ -2,34 +2,49 @@
 
 //! The application state and the root of the interface.
 //!
-//! The shell of P1: a top bar with the document name and the theme switch, the
-//! empty hoop in the middle with zoom and pan, and a status bar with the size of
-//! the hoop, the pointer position and the zoom.
+//! A top bar with the document name and the theme switch, the hoop in the
+//! middle with zoom and pan and the open design, and a status bar with the size
+//! of the hoop, the pointer position and the zoom.
+
+use std::path::PathBuf;
 
 use eframe::egui::{self, Align, FontFamily, FontId, Layout, Margin, Pos2, Rect, RichText, Vec2};
+use eframe::egui_wgpu::RenderState;
 
-use crate::camera::{Camera, ZOOM_STEP};
-use crate::canvas;
+use crate::bench::{BenchOptions, BenchRun};
+use crate::bench_design;
+use crate::camera::ZOOM_STEP;
+use crate::canvas::{self, CanvasState, Scene};
+use crate::document::{self, LoadedDesign, OpenError};
 use crate::fonts;
 use crate::format;
 use crate::i18n::{tr, tr_args};
+use crate::render;
 use crate::theme::{self, Palette};
+use crate::view::ViewMode;
 
 /// Options read once at start-up.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StartOptions {
     /// Close the window after this many frames. Used by `cargo xtask smoke`.
     /// `None` runs normally.
     pub smoke_frames: Option<u32>,
+    /// Development mode: frame counter and continuous repaint (`--dev`,
+    /// `?dev`, or a debug build).
+    pub dev: bool,
+    /// Measure the frame rate and report it (`--bench`, `?bench`).
+    pub bench: Option<BenchOptions>,
+    /// File to open at start-up (desktop: the first free argument).
+    pub open_path: Option<PathBuf>,
 }
 
 /// The whole application.
 #[derive(Debug)]
 pub struct RicuciApp {
     smoke_frames_left: Option<u32>,
-    camera: Camera,
-    /// Set until the hoop is framed in the viewport for the first time.
-    fit_pending: bool,
+    canvas: CanvasState,
+    design: Option<LoadedDesign>,
+    dev: bool,
     document_name: String,
     cursor_mm: Option<Vec2>,
     /// The last rectangle of the canvas, for the shortcuts of the status bar.
@@ -55,23 +70,92 @@ impl RicuciApp {
     }
 
     /// Creates the application and installs fonts and style on `ctx`.
+    ///
+    /// `render` is the wgpu state of eframe; the stitch renderer installs its
+    /// pipeline there. Interface tests pass `None`: the canvas then draws the
+    /// hoop without stitches.
     #[must_use]
-    pub fn new(ctx: &egui::Context, options: StartOptions) -> Self {
+    pub fn new(ctx: &egui::Context, options: StartOptions, render: Option<&RenderState>) -> Self {
         Self::install(ctx);
+        if let Some(render) = render {
+            render::install(render);
+        }
+        let mut canvas = CanvasState::default();
+        // The measurement draws the synthetic design unless a file is given.
+        let design = options.bench.as_ref().and_then(|bench| {
+            options.open_path.is_none().then(|| {
+                let count = format::count(bench.stitches);
+                LoadedDesign::from_design(
+                    &tr_args("dev.synthetic_name", &[("count", &count)]),
+                    None,
+                    bench_design::synthetic(bench.stitches),
+                )
+            })
+        });
+        canvas.bench = options.bench.clone().map(BenchRun::new);
         Self {
             smoke_frames_left: options.smoke_frames,
-            camera: Camera::new(),
-            fit_pending: true,
+            canvas,
+            design,
+            dev: options.dev || cfg!(debug_assertions),
             document_name: tr("header.untitled").to_owned(),
             cursor_mm: None,
             viewport: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
         }
     }
 
+    /// The open design, if any.
+    #[must_use]
+    pub fn design(&self) -> Option<&LoadedDesign> {
+        self.design.as_ref()
+    }
+
+    /// The view of the stitches.
+    #[must_use]
+    pub fn view(&self) -> ViewMode {
+        self.canvas.view
+    }
+
+    /// Opens a machine file from its bytes, as the dialog and the drag and drop
+    /// do.
+    ///
+    /// # Errors
+    ///
+    /// The [`OpenError`] of [`document::open`]; the open design stays.
+    pub fn open_bytes(&mut self, file_name: &str, bytes: &[u8]) -> Result<(), OpenError> {
+        let loaded = document::open(file_name, bytes)?;
+        self.set_design(loaded);
+        Ok(())
+    }
+
+    /// Shows `loaded`: the document takes the name of the file without its
+    /// extension, and the view frames the new hoop.
+    fn set_design(&mut self, loaded: LoadedDesign) {
+        let stem = loaded
+            .file_name
+            .rsplit_once('.')
+            .map_or(loaded.file_name.as_str(), |(stem, _)| stem);
+        if !stem.is_empty() {
+            stem.clone_into(&mut self.document_name);
+        }
+        self.canvas.fit_pending = true;
+        self.canvas.frame_stats.clear();
+        self.design = Some(loaded);
+    }
+
+    /// Width and height of the hoop in millimetres: the one of the open design,
+    /// or the default.
+    #[must_use]
+    pub fn hoop_mm(&self) -> [f64; 2] {
+        self.design
+            .as_ref()
+            .map_or(canvas::DEFAULT_HOOP_MM, |d| d.hoop_mm)
+    }
+
     /// The zoom in percent of the real size.
     #[must_use]
     pub fn zoom_percent(&self) -> f32 {
-        self.camera.zoom_percent()
+        self.canvas.camera.zoom_percent()
     }
 
     /// The name of the document, as typed in the top bar.
@@ -96,8 +180,12 @@ impl RicuciApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.stage))
             .show(ui, |ui| {
-                let fit = std::mem::take(&mut self.fit_pending);
-                let output = canvas::show(ui, &mut self.camera, fit);
+                let scene = Scene {
+                    hoop_mm: self.hoop_mm(),
+                    design: self.design.as_ref(),
+                    dev: self.dev,
+                };
+                let output = canvas::show(ui, &mut self.canvas, &scene);
                 self.viewport = output.viewport;
                 self.cursor_mm = output.cursor_mm;
                 self.handle_shortcuts(ui.ctx());
@@ -153,7 +241,7 @@ impl RicuciApp {
         let mono = FontId::new(11.0, FontFamily::Monospace);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(hoop_size_text())
+                RichText::new(hoop_size_text(self.hoop_mm()))
                     .font(mono.clone())
                     .color(p.ink2),
             );
@@ -183,7 +271,7 @@ impl RicuciApp {
 
                 let percent = tr_args(
                     "status.zoom",
-                    &[("value", &format::percent(self.camera.zoom_percent()))],
+                    &[("value", &format::percent(self.canvas.camera.zoom_percent()))],
                 );
                 ui.label(RichText::new(percent).font(mono.clone()).color(p.ink2));
 
@@ -220,11 +308,13 @@ impl RicuciApp {
     /// Frames the hoop in the canvas, as «Adatta» and Ctrl + 0 do.
     fn fit(&mut self) {
         if self.viewport.width() < 1.0 || self.viewport.height() < 1.0 {
-            self.fit_pending = true;
+            self.canvas.fit_pending = true;
             return;
         }
-        self.camera
-            .fit(canvas::fit_rect(), self.viewport, canvas::FIT_MARGIN_PT);
+        let hoop = canvas::fit_rect(self.hoop_mm());
+        self.canvas
+            .camera
+            .fit(hoop, self.viewport, canvas::FIT_MARGIN_PT);
     }
 
     /// Zooms by `factor` around the centre of the canvas.
@@ -232,7 +322,8 @@ impl RicuciApp {
         if self.viewport.width() < 1.0 || self.viewport.height() < 1.0 {
             return;
         }
-        self.camera
+        self.canvas
+            .camera
             .zoom_about(factor, self.viewport.center(), self.viewport);
     }
 
@@ -249,9 +340,14 @@ impl RicuciApp {
 }
 
 /// «Telaio 100 × 100 mm».
-fn hoop_size_text() -> String {
-    let side = format::length(f64::from(canvas::HOOP_MM));
-    tr_args("status.hoop_size", &[("width", &side), ("height", &side)])
+fn hoop_size_text(hoop_mm: [f64; 2]) -> String {
+    tr_args(
+        "status.hoop_size",
+        &[
+            ("width", &format::length(hoop_mm[0])),
+            ("height", &format::length(hoop_mm[1])),
+        ],
+    )
 }
 
 /// «X 12,5 mm · Y −3,0 mm».
@@ -306,7 +402,11 @@ mod tests {
 
     #[test]
     fn the_hoop_size_is_written_with_its_unit() {
-        assert_eq!(hoop_size_text(), "Telaio 100 \u{d7} 100 mm");
+        assert_eq!(
+            hoop_size_text(canvas::DEFAULT_HOOP_MM),
+            "Telaio 100 \u{d7} 100 mm"
+        );
+        assert_eq!(hoop_size_text([130.0, 180.0]), "Telaio 130 \u{d7} 180 mm");
     }
 
     #[test]

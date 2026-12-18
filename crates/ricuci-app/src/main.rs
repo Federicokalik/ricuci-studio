@@ -11,9 +11,12 @@ fn main() -> eframe::Result {
 
     env_logger::init();
 
+    // Slice F parses `--dev`, `--bench [file]` and the file to open
+    // (docs/plans/P4-specs/files.md).
     let smoke = std::env::args().skip(1).any(|arg| arg == "--smoke");
     let options = StartOptions {
         smoke_frames: smoke.then_some(RicuciApp::SMOKE_FRAMES),
+        ..StartOptions::default()
     };
 
     let native_options = eframe::NativeOptions {
@@ -27,7 +30,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         tr("app.title"),
         native_options,
-        Box::new(move |cc| Ok(Box::new(RicuciApp::new(&cc.egui_ctx, options)))),
+        Box::new(move |cc| {
+            Ok(Box::new(RicuciApp::new(
+                &cc.egui_ctx,
+                options,
+                cc.wgpu_render_state.as_ref(),
+            )))
+        }),
     )
 }
 
@@ -62,6 +71,7 @@ fn main() {
                     Ok(Box::new(RicuciApp::new(
                         &cc.egui_ctx,
                         StartOptions::default(),
+                        cc.wgpu_render_state.as_ref(),
                     )))
                 }),
             )

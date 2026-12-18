@@ -1,24 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The empty hoop: the stage around it, the field, the rounded frame, the grid
-//! and the marks at the centre.
+//! The hoop: the stage around it, the field, the rounded frame, the grid, the
+//! marks at the centre and the stitches of the open design.
 //!
-//! The hoop is 100 × 100 mm, from −50 to +50 mm on both axes with the origin at
-//! its centre. The grid lives inside the field only: a line every
-//! [`GRID_FINE_MM`] in `line` and every [`GRID_COARSE_MM`] in `line2`; the fine
-//! lines go away when they would sit closer than [`GRID_MIN_SPACING_PT`].
+//! The hoop has the size of the [`Scene`], [`DEFAULT_HOOP_MM`] without a design,
+//! with the origin at its centre. The grid lives inside the field only: a line
+//! every [`GRID_FINE_MM`] in `line` and every [`GRID_COARSE_MM`] in `line2`; the
+//! fine lines go away when they would sit closer than [`GRID_MIN_SPACING_PT`].
+//!
+//! [`RicuciApp`](crate::RicuciApp) owns the [`CanvasState`] and passes it with
+//! the [`Scene`] at every frame.
 
 use eframe::egui::{
     self, CornerRadius, PointerButton, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Vec2,
     WidgetInfo,
 };
 
+use crate::bench::BenchRun;
 use crate::camera::Camera;
-use crate::i18n::tr;
+use crate::document::LoadedDesign;
+use crate::format;
+use crate::frame_stats::FrameStats;
+use crate::i18n::tr_args;
 use crate::theme::{self, Palette};
+use crate::view::ViewMode;
 
-/// Side of the hoop, in millimetres.
-pub const HOOP_MM: f32 = 100.0;
+/// Width and height of the hoop without a design, in millimetres.
+pub const DEFAULT_HOOP_MM: [f64; 2] = [100.0, 100.0];
 /// Distance of the rounded frame from the field, in millimetres.
 pub const FRAME_MM: f32 = 5.0;
 /// Step of the fine grid, in millimetres.
@@ -32,16 +40,81 @@ pub const FIT_MARGIN_PT: f32 = 24.0;
 /// Length of the two marks at the centre, in millimetres.
 const CENTRE_MARK_MM: f32 = 3.0;
 
-/// The field of the hoop in model millimetres.
+/// State of the canvas that lives across frames.
+#[derive(Debug)]
+pub struct CanvasState {
+    /// Where the view looks.
+    pub camera: Camera,
+    /// How the stitches are drawn.
+    pub view: ViewMode,
+    /// Frame the hoop in the viewport at the next frame.
+    pub fit_pending: bool,
+    /// Frame times for the counter.
+    pub frame_stats: FrameStats,
+    /// Whether the frame counter is shown (development mode only).
+    pub show_counter: bool,
+    /// The measurement in progress, if any.
+    pub bench: Option<BenchRun>,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self {
+            camera: Camera::new(),
+            view: ViewMode::default(),
+            fit_pending: true,
+            frame_stats: FrameStats::new(),
+            show_counter: true,
+            bench: None,
+        }
+    }
+}
+
+/// What the canvas shows this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Scene<'a> {
+    /// Width and height of the hoop, in millimetres.
+    pub hoop_mm: [f64; 2],
+    /// The open design, if any.
+    pub design: Option<&'a LoadedDesign>,
+    /// Development mode: frame counter and continuous repaint.
+    pub dev: bool,
+}
+
+impl Scene<'_> {
+    /// The scene of an empty hoop.
+    #[must_use]
+    pub fn empty() -> Self {
+        Scene {
+            hoop_mm: DEFAULT_HOOP_MM,
+            design: None,
+            dev: false,
+        }
+    }
+}
+
+/// The field of a hoop of `hoop_mm` in model millimetres.
 #[must_use]
-pub fn hoop_rect() -> Rect {
-    Rect::from_center_size(Pos2::ZERO, Vec2::splat(HOOP_MM))
+pub fn hoop_rect(hoop_mm: [f64; 2]) -> Rect {
+    Rect::from_center_size(Pos2::ZERO, Vec2::new(hoop_mm[0] as f32, hoop_mm[1] as f32))
 }
 
 /// What «Adatta» frames: the field plus the rounded frame around it.
 #[must_use]
-pub fn fit_rect() -> Rect {
-    hoop_rect().expand(FRAME_MM)
+pub fn fit_rect(hoop_mm: [f64; 2]) -> Rect {
+    hoop_rect(hoop_mm).expand(FRAME_MM)
+}
+
+/// Accessible name of the canvas: «Telaio vuoto, 100 × 100 mm».
+#[must_use]
+pub fn canvas_label(hoop_mm: [f64; 2]) -> String {
+    tr_args(
+        "hoop.canvas_label",
+        &[
+            ("width", &format::length(hoop_mm[0])),
+            ("height", &format::length(hoop_mm[1])),
+        ],
+    )
 }
 
 /// What the canvas did this frame.
@@ -56,22 +129,24 @@ pub struct CanvasOutput {
 
 /// Draws the hoop and handles wheel, pinch and drag on it.
 ///
-/// `fit` frames the hoop in the viewport first; the application asks for it on
-/// the first frame and when the user presses «Adatta».
-pub fn show(ui: &mut egui::Ui, camera: &mut Camera, fit: bool) -> CanvasOutput {
+/// When `state.fit_pending` is set, the hoop is framed in the viewport first;
+/// the application asks for it on the first frame, when a design opens and when
+/// the user presses «Adatta».
+pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> CanvasOutput {
     let palette = theme::palette_of(ui);
     let size = ui.available_size();
     let (viewport, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let camera = &mut state.camera;
 
-    if fit {
-        camera.fit(fit_rect(), viewport, FIT_MARGIN_PT);
+    if std::mem::take(&mut state.fit_pending) {
+        camera.fit(fit_rect(scene.hoop_mm), viewport, FIT_MARGIN_PT);
     }
 
     // Before painting, so that the frame shows the view the input just asked for.
     interact(ui, camera, &response, viewport);
 
     let painter = ui.painter_at(viewport);
-    paint(&painter, camera, viewport, &palette);
+    paint(&painter, camera, viewport, scene.hoop_mm, &palette);
 
     let cursor_mm = response
         .hover_pos()
@@ -80,9 +155,10 @@ pub fn show(ui: &mut egui::Ui, camera: &mut Camera, fit: bool) -> CanvasOutput {
                 .filter(|p| viewport.contains(*p))
         })
         .map(|pos| camera.to_model(pos, viewport))
-        .filter(|model| hoop_rect().contains(Pos2::new(model.x, model.y)));
+        .filter(|model| hoop_rect(scene.hoop_mm).contains(Pos2::new(model.x, model.y)));
 
-    response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, tr("hoop.canvas_label")));
+    let label = canvas_label(scene.hoop_mm);
+    response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, label.clone()));
 
     CanvasOutput {
         viewport,
@@ -92,17 +168,17 @@ pub fn show(ui: &mut egui::Ui, camera: &mut Camera, fit: bool) -> CanvasOutput {
 }
 
 /// Paints the stage, the field, the frame, the grid and the centre marks.
-fn paint(painter: &egui::Painter, camera: &Camera, viewport: Rect, p: &Palette) {
+fn paint(painter: &egui::Painter, camera: &Camera, viewport: Rect, hoop_mm: [f64; 2], p: &Palette) {
     painter.rect_filled(viewport, 0, p.stage);
 
-    let hoop = hoop_rect();
+    let hoop = hoop_rect(hoop_mm);
     let field = Rect::from_two_pos(
         camera.to_screen(hoop.min.to_vec2(), viewport),
         camera.to_screen(hoop.max.to_vec2(), viewport),
     );
     painter.rect_filled(field, 0, p.panel_solid);
 
-    paint_grid(painter, camera, viewport, field, p);
+    paint_grid(painter, camera, viewport, hoop, field, p);
 
     painter.rect_stroke(field, 0, Stroke::new(1.0, p.ink3), StrokeKind::Inside);
 
@@ -125,49 +201,74 @@ fn frame_radius(margin: f32) -> CornerRadius {
     CornerRadius::same(radius as u8)
 }
 
-/// The grid inside `field`.
-fn paint_grid(painter: &egui::Painter, camera: &Camera, viewport: Rect, field: Rect, p: &Palette) {
+/// The grid inside `field`, the screen rectangle of `hoop` (model mm).
+fn paint_grid(
+    painter: &egui::Painter,
+    camera: &Camera,
+    viewport: Rect,
+    hoop: Rect,
+    field: Rect,
+    p: &Palette,
+) {
     let points_per_mm = camera.points_per_mm();
-    let steps = (HOOP_MM / GRID_FINE_MM / 2.0).ceil() as i32;
+    let fine = Stroke::new(1.0, p.line);
+    let coarse = Stroke::new(1.0, p.line2);
+    let show_fine = fine_grid_visible(points_per_mm);
 
-    if fine_grid_visible(points_per_mm) {
-        let stroke = Stroke::new(1.0, p.line);
+    for (axis, half) in [
+        (Axis::X, hoop.width() / 2.0),
+        (Axis::Y, hoop.height() / 2.0),
+    ] {
+        let steps = (half / GRID_FINE_MM).floor() as i32;
         for step in -steps..=steps {
-            // The coarse lines are drawn below, in their own colour.
-            if step % 4 == 0 {
+            // Every fourth fine line is a coarse one, in its own colour.
+            let stroke = if step % 4 == 0 {
+                coarse
+            } else if show_fine {
+                fine
+            } else {
                 continue;
-            }
+            };
             let mm = step as f32 * GRID_FINE_MM;
-            line_at(painter, camera, viewport, field, mm, stroke);
+            line_at(painter, camera, viewport, field, axis, mm, stroke);
         }
-    }
-
-    let stroke = Stroke::new(1.0, p.line2);
-    for step in -(steps / 4)..=(steps / 4) {
-        let mm = step as f32 * GRID_COARSE_MM;
-        line_at(painter, camera, viewport, field, mm, stroke);
     }
 }
 
-/// One vertical and one horizontal grid line at `mm` from the centre.
+/// The axis a grid line crosses.
+#[derive(Clone, Copy)]
+enum Axis {
+    X,
+    Y,
+}
+
+/// One grid line at `mm` from the centre: vertical for [`Axis::X`],
+/// horizontal for [`Axis::Y`].
 fn line_at(
     painter: &egui::Painter,
     camera: &Camera,
     viewport: Rect,
     field: Rect,
+    axis: Axis,
     mm: f32,
     stroke: Stroke,
 ) {
-    let x = camera.to_screen(Vec2::new(mm, 0.0), viewport).x;
-    painter.line_segment(
-        [Pos2::new(x, field.min.y), Pos2::new(x, field.max.y)],
-        stroke,
-    );
-    let y = camera.to_screen(Vec2::new(0.0, mm), viewport).y;
-    painter.line_segment(
-        [Pos2::new(field.min.x, y), Pos2::new(field.max.x, y)],
-        stroke,
-    );
+    match axis {
+        Axis::X => {
+            let x = camera.to_screen(Vec2::new(mm, 0.0), viewport).x;
+            painter.line_segment(
+                [Pos2::new(x, field.min.y), Pos2::new(x, field.max.y)],
+                stroke,
+            );
+        }
+        Axis::Y => {
+            let y = camera.to_screen(Vec2::new(0.0, mm), viewport).y;
+            painter.line_segment(
+                [Pos2::new(field.min.x, y), Pos2::new(field.max.x, y)],
+                stroke,
+            );
+        }
+    }
 }
 
 /// A short cross at the centre of the hoop, in the accent colour.
@@ -223,21 +324,31 @@ mod tests {
 
     #[test]
     fn hoop_is_centred_on_the_origin() {
-        let hoop = hoop_rect();
-        assert_eq!(hoop.width(), HOOP_MM);
-        assert_eq!(hoop.height(), HOOP_MM);
+        let hoop = hoop_rect(DEFAULT_HOOP_MM);
+        assert_eq!(hoop.width(), 100.0);
+        assert_eq!(hoop.height(), 100.0);
         assert_eq!(hoop.center(), Pos2::ZERO);
         assert_eq!(hoop.min, Pos2::new(-50.0, -50.0));
         assert_eq!(hoop.max, Pos2::new(50.0, 50.0));
+        let tall = hoop_rect([130.0, 180.0]);
+        assert_eq!(tall.min, Pos2::new(-65.0, -90.0));
+    }
+
+    #[test]
+    fn the_canvas_label_gives_the_hoop_size() {
+        assert_eq!(
+            canvas_label([130.0, 180.0]),
+            "Telaio vuoto, 130 \u{d7} 180 mm"
+        );
     }
 
     #[test]
     fn fit_keeps_the_frame_inside_the_viewport() {
         let viewport = Rect::from_min_size(Pos2::new(0.0, 60.0), Vec2::new(1280.0, 700.0));
         let mut camera = Camera::new();
-        camera.fit(fit_rect(), viewport, FIT_MARGIN_PT);
+        camera.fit(fit_rect(DEFAULT_HOOP_MM), viewport, FIT_MARGIN_PT);
 
-        let hoop = hoop_rect();
+        let hoop = hoop_rect(DEFAULT_HOOP_MM);
         let field = Rect::from_two_pos(
             camera.to_screen(hoop.min.to_vec2(), viewport),
             camera.to_screen(hoop.max.to_vec2(), viewport),
