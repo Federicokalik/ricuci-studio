@@ -372,11 +372,20 @@ function main() {
 
   const corpus = []; // { id, format, bytes }
   if (args.private !== undefined) {
-    for (const name of listFiles(args.private)) {
-      const format = extname(name).slice(1).toLowerCase();
-      if (!READABLE.includes(format)) continue;
-      corpus.push({ id: `private/${name}`, format, bytes: readFileSync(join(args.private, name)) });
-    }
+    // Every readable file, subfolders included.
+    const walkPrivate = (dir, prefix) => {
+      for (const name of readdirSync(dir).sort()) {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) {
+          walkPrivate(path, `${prefix}${name}/`);
+          continue;
+        }
+        const format = extname(name).slice(1).toLowerCase();
+        if (!READABLE.includes(format)) continue;
+        corpus.push({ id: `private/${prefix}${name}`, format, bytes: readFileSync(path) });
+      }
+    };
+    walkPrivate(args.private, '');
   } else {
     if (args.corpus === undefined) throw new Error('missing --corpus');
     rmSync(args.corpus, { recursive: true, force: true });
@@ -411,7 +420,7 @@ function main() {
   if (args.private !== undefined) {
     for (const [id, pattern] of patterns) {
       sources.push({
-        id: id.replace('/', '-'),
+        id: id.replaceAll('/', '-'),
         input: `read/${id}.txt`,
         pattern,
         variants: ['default'],
