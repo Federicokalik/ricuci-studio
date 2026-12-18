@@ -9,7 +9,9 @@ pub mod golden;
 use std::path::PathBuf;
 
 use golden::{Golden, Outcome};
-use ricuci_formats::{Format, MachineDesign, TrimMode, WriteError, WriteOptions, read, write};
+use ricuci_formats::{
+    Command, Format, MachineDesign, Record, TrimMode, WriteError, WriteOptions, read, write,
+};
 
 // ---------------------------------------------------------------------------
 // Exceptions
@@ -22,6 +24,9 @@ pub enum What {
     Threads,
     /// Bytes of a write: the test compares the re-read records instead.
     Bytes,
+    /// Records of a read: a colour change may be a stop and the reverse;
+    /// positions and every other command must match.
+    StopForColorChange,
 }
 
 /// A known, wanted difference from the oracle (ADR 0011, point 8).
@@ -36,13 +41,23 @@ pub struct Exception {
 }
 
 /// Every difference from the oracle that Ricuci keeps on purpose.
-pub const EXCEPTIONS: &[Exception] = &[Exception {
-    source: "pe11/",
-    what: What::Threads,
-    reason: "the TS v0.4.0 has no #PES0110 branch and takes v11 threads from the PEC \
-             chart; Ricuci reads the v11 palette (spec/formats/pes-v11-objects.md §2). \
-             tests/pes_v11.rs checks these threads",
-}];
+pub const EXCEPTIONS: &[Exception] = &[
+    Exception {
+        source: "pe11/",
+        what: What::Threads,
+        reason: "the TS v0.4.0 has no #PES0110 branch and takes v11 threads from the PEC \
+                 chart; Ricuci reads the v11 palette (spec/formats/pes-v11-objects.md §2). \
+                 tests/pes_v11.rs checks these threads",
+    },
+    Exception {
+        source: "pe11/46-applique.pes",
+        what: What::StopForColorChange,
+        reason: "the three appliqué pseudo-threads of the v11 palette all have colour 0, \
+                 so the duplicate-colour rule of the converter turns the changes between \
+                 them into stops; with PEC chart threads (TS) they stay colour changes. \
+                 Both stop the machine",
+    },
+];
 
 /// Whether `id` has an exception for `what`.
 pub fn excepted(id: &str, what: What) -> bool {
@@ -170,11 +185,16 @@ pub fn compare_read(id: &str, actual: &MachineDesign, g: &Golden) -> Vec<String>
             expected.records.len()
         ));
     }
+    let loose = excepted(id, What::StopForColorChange);
+    let same = |a: &Record, e: &Record| {
+        let pause = |c: Command| matches!(c, Command::Stop | Command::ColorChange);
+        a == e || (loose && a.x == e.x && a.y == e.y && pause(a.command) && pause(e.command))
+    };
     if let Some(i) = actual
         .records
         .iter()
         .zip(&expected.records)
-        .position(|(a, e)| a != e)
+        .position(|(a, e)| !same(a, e))
     {
         diffs.push(format!(
             "{id}: record {i} is {:?}, oracle {:?}",

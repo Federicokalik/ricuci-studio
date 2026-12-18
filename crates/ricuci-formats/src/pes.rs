@@ -65,55 +65,73 @@ fn header(
     }
     Ok((threads, hoop))
 }
+/// Hoop from a v9/v10 hoop name, like the converter's regular expression
+/// `/(\d{2,3})\s*(?:mm)?\s*[xX×]\s*(\d{2,3})/`: the leftmost match, with a
+/// three-digit width tried before a two-digit one.
 fn parse_hoop(name: String) -> Option<Hoop> {
-    let s = name.as_bytes();
-    for i in 0..s.len() {
-        if !s[i].is_ascii_digit() || (i > 0 && s[i - 1].is_ascii_digit()) {
-            continue;
-        }
-        let mut j = i;
-        while j < s.len() && s[j].is_ascii_digit() {
-            j += 1;
-        }
-        if !(2..=3).contains(&(j - i)) {
-            continue;
-        }
-        let width: u32 = name[i..j].parse().ok()?;
-        while j < s.len() && s[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if s.get(j..j + 2) == Some(b"mm") {
-            j += 2;
-        }
-        while j < s.len() && s[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if s.get(j) == Some(&b'x') || s.get(j) == Some(&b'X') {
-            j += 1;
-        } else if s.get(j..j + 2) == Some(&[0xc3, 0x97]) {
-            j += 2;
-        } else {
-            continue;
-        }
-        while j < s.len() && s[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let k = j;
-        while j < s.len() && s[j].is_ascii_digit() && j - k < 3 {
-            j += 1;
-        }
-        if j - k < 2 {
-            continue;
-        }
-        let height: u32 = name[k..j].parse().ok()?;
-        return Some(Hoop {
-            width: width * 10,
-            height: height * 10,
-            name: Some(name),
-        });
-    }
-    None
+    let chars: Vec<char> = name.chars().collect();
+    let (width, height) =
+        (0..chars.len()).find_map(|i| hoop_at(&chars, i, 3).or_else(|| hoop_at(&chars, i, 2)))?;
+    Some(Hoop {
+        width: width * 10,
+        height: height * 10,
+        name: Some(name),
+    })
 }
+
+/// The match of [`parse_hoop`] starting at `start` with a width of `digits`.
+fn hoop_at(chars: &[char], start: usize, digits: usize) -> Option<(u32, u32)> {
+    let is_space = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let number = |from: usize, len: usize| -> Option<u32> {
+        let run = chars.get(from..from + len)?;
+        if !run.iter().all(char::is_ascii_digit) {
+            return None;
+        }
+        run.iter().collect::<String>().parse().ok()
+    };
+    let width = number(start, digits)?;
+    let mut j = start + digits;
+    let skip_spaces = |mut j: usize| {
+        while chars.get(j).is_some_and(|&c| is_space(c)) {
+            j += 1;
+        }
+        j
+    };
+    j = skip_spaces(j);
+    if chars.get(j..j + 2) == Some(&['m', 'm']) {
+        j += 2;
+    }
+    j = skip_spaces(j);
+    if !matches!(chars.get(j), Some('x' | 'X' | '×')) {
+        return None;
+    }
+    j = skip_spaces(j + 1);
+    let height = number(j, 3).or_else(|| number(j, 2))?;
+    Some((width, height))
+}
+
+#[cfg(test)]
+mod hoop_tests {
+    use super::parse_hoop;
+
+    fn size(name: &str) -> Option<(u32, u32)> {
+        parse_hoop(name.to_owned()).map(|h| (h.width, h.height))
+    }
+
+    #[test]
+    fn hoop_names_match_the_converter_regex() {
+        assert_eq!(size("130x180"), Some((1300, 1800)));
+        assert_eq!(size("130mm x 180mm"), Some((1300, 1800)));
+        assert_eq!(size("SQ (200 x 200)"), Some((2000, 2000)));
+        assert_eq!(size("100×100"), Some((1000, 1000)));
+        // The regex starts inside a longer number: 1300x180 → 300 x 180.
+        assert_eq!(size("1300x180"), Some((3000, 1800)));
+        assert_eq!(size("130x1800"), Some((1300, 1800)));
+        assert_eq!(size("5x5"), None);
+        assert_eq!(size(""), None);
+    }
+}
+
 pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
     if !sniff(data) {
         return Err(ReadError::BadSignature);
