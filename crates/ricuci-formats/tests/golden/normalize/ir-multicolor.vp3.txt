@@ -1,5 +1,6 @@
 ricuci-golden 1
 source	ir-multicolor
+input	sources/ir-multicolor.txt
 settings	vp3	maxStitch=255	maxJump=3200	fullJump=false	round=false	explicitTrim=false
 result	ok
 warnings

@@ -252,9 +252,9 @@ function settingsLine(name, s) {
   ].join('\t');
 }
 
-function normalizeGoldens(outDir, sourceId, pattern) {
+function normalizeGoldens(outDir, sourceId, input, pattern) {
   for (const [name, s] of Object.entries(SETTINGS)) {
-    const lines = [VERSION, `source\t${sourceId}`, settingsLine(name, s)];
+    const lines = [VERSION, `source\t${sourceId}`, `input\t${input}`, settingsLine(name, s)];
     try {
       const n = core.normalize(clone(pattern), s);
       lines.push('result\tok');
@@ -441,7 +441,7 @@ function main() {
       writeText(join(out, s.input), [VERSION, `source\t${s.id}`, ...patternLines(s.pattern)]);
     }
     readBack.push(...writeGoldens(out, s.id, s.input, s.pattern, s.variants, s.small));
-    if (s.small) normalizeGoldens(out, s.id, s.pattern);
+    if (s.small) normalizeGoldens(out, s.id, s.input, s.pattern);
   }
 
   // 3. Read back what the oracle wrote, for the small sources.

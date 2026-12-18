@@ -1,5 +1,6 @@
 ricuci-golden 1
 source	ir-multicolor
+input	sources/ir-multicolor.txt
 settings	hus	maxStitch=127	maxJump=127	fullJump=true	round=true	explicitTrim=false
 result	ok
 warnings

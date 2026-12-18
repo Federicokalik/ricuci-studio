@@ -1,5 +1,6 @@
 ricuci-golden 1
 source	ir-longjump
+input	sources/ir-longjump.txt
 settings	pec	maxStitch=2047	maxJump=2047	fullJump=true	round=true	explicitTrim=false
 result	ok
 warnings

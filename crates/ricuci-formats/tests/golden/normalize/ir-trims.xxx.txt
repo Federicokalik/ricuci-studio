@@ -1,5 +1,6 @@
 ricuci-golden 1
 source	ir-trims
+input	sources/ir-trims.txt
 settings	xxx	maxStitch=124	maxJump=124	fullJump=false	round=true	explicitTrim=false
 result	ok
 warnings

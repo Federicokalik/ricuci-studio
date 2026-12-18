@@ -22,10 +22,13 @@ pyembroidery
 
 https://github.com/inkstitch/pyembroidery — MIT License.
 
-Parti derivate: il decompressore EmbCompress (Greg-Hus), il lettore ZHS,
-il normalizzatore dei punti (EmbEncoder.Transcoder), le convenzioni dei
-comandi HUS e VIP e le tabelle dei fili (charts). Ogni file Rust derivato lo
-dice sotto l'intestazione SPDX.
+Parti derivate: quasi tutti i lettori e gli scrittori dei formati (DST, EXP,
+HUS, JEF, PCS, PEC, PES, SEW, SHV, VP3, XXX e il lettore ZHS), la grafica
+PEC, il decompressore EmbCompress (Greg-Hus), il normalizzatore dei punti
+(EmbEncoder.Transcoder), la distanza fra colori, le convenzioni dei comandi
+HUS e VIP e le tabelle dei fili (charts). Fanno eccezione lo scrittore ZHS e
+il codec ZHS, lavoro originale dell'autore del convertitore. Ogni file Rust
+derivato lo dice sotto l'intestazione SPDX.
 
     MIT License
 
