@@ -8,6 +8,9 @@
 
 use crate::ReadError;
 
+/// Largest output of [`expand`]: no real design comes near it.
+const MAX_OUTPUT: usize = 64 * 1024 * 1024;
+
 fn corrupt() -> ReadError {
     ReadError::Corrupt {
         what: "EmbCompress stream",
@@ -66,14 +69,15 @@ impl Huffman {
         if width > 16 {
             return Err(corrupt());
         }
+        // Lookups index below 2^width only: entries past that (an
+        // over-subscribed code, which the converter accepts) are never read,
+        // so the table stops there.
+        let full = 1usize << width;
         let mut table = Vec::new();
         for bit in 1..=width {
             for (index, &length) in lengths.iter().enumerate() {
-                if length == bit {
-                    let size = 1usize << (width - bit);
-                    if table.len().saturating_add(size) > 1usize << width {
-                        return Err(corrupt());
-                    }
+                if length == bit && table.len() < full {
+                    let size = (1usize << (width - bit)).min(full - table.len());
                     table.resize(table.len() + size, index);
                 }
             }
@@ -158,8 +162,16 @@ pub(crate) fn expand(data: &[u8], size: Option<usize>) -> Result<Vec<u8>, ReadEr
     let mut remaining = 0usize;
     let mut chars = Huffman::single(0);
     let mut distances = Huffman::single(0);
-    // Each input byte justifies at most 510 output bytes, including zero-bit tokens.
-    let limit = data.len().saturating_mul(510);
+    // Output bound. With a size, the converter stops after the first token
+    // past it (at most 256 bytes more). Without one, a token of at least one
+    // bit copies at most 256 bytes, so 2048 bytes per input byte. Zero-bit
+    // tokens (single-value trees) and absurd sizes stop at MAX_OUTPUT.
+    let limit = size
+        .map_or_else(
+            || data.len().saturating_mul(2048),
+            |n| n.saturating_add(256),
+        )
+        .min(MAX_OUTPUT);
     while bits.pos < data.len().saturating_mul(8) && size.is_none_or(|n| out.len() <= n) {
         if remaining == 0 {
             remaining = bits.pop(16) as usize;

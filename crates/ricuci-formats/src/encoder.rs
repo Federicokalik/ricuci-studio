@@ -93,10 +93,29 @@ pub(crate) fn normalize(design: &MachineDesign, settings: &EncoderSettings) -> N
             }
         }
         fn next(&mut self) {
-            let thread = self.design.threads.get(self.order).cloned().unwrap_or_else(|| {
-                if self.out.warnings.is_empty() { self.out.warnings.push(Warning { code: WarningCode::FillerThread, message: "The design has more color blocks than threads; missing colors were written as black.".into() }); }
-                Thread { rgb: 0, description: Some("Filler".into()), ..Thread::default() }
-            });
+            let thread = if let Some(t) = self.design.threads.get(self.order) {
+                t.clone()
+            } else {
+                // A fixed filler, where pyembroidery picks a random thread.
+                let warned = self
+                    .out
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == WarningCode::FillerThread);
+                if !warned {
+                    self.out.warnings.push(Warning {
+                        code: WarningCode::FillerThread,
+                        message: "The design has more color blocks than threads; \
+                                  missing colors were written as black."
+                            .into(),
+                    });
+                }
+                Thread {
+                    rgb: 0,
+                    description: Some("Filler".into()),
+                    ..Thread::default()
+                }
+            };
             self.out.threads.push(thread);
             if self.order != 0 {
                 self.here(Command::ColorChange);
