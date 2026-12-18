@@ -51,6 +51,168 @@ pub(crate) struct Normalized {
 }
 
 /// Normalizes `design` for a writer with `settings`.
-pub(crate) fn normalize(_design: &MachineDesign, _settings: &EncoderSettings) -> Normalized {
-    Normalized::default()
+pub(crate) fn normalize(design: &MachineDesign, settings: &EncoderSettings) -> Normalized {
+    use crate::{Command, WarningCode};
+    struct Encoder<'a> {
+        out: Normalized,
+        design: &'a MachineDesign,
+        settings: &'a EncoderSettings,
+        x: f64,
+        y: f64,
+        trimmed: bool,
+        order: usize,
+    }
+    impl Encoder<'_> {
+        fn add(&mut self, command: Command, x: f64, y: f64) {
+            self.out.records.push(Record::new(x, y, command));
+        }
+        fn here(&mut self, command: Command) {
+            self.add(command, self.x, self.y);
+        }
+        fn move_to(&mut self, command: Command, x: f64, y: f64) {
+            self.add(command, x, y);
+            self.x = x;
+            self.y = y;
+        }
+        fn gap(&mut self, x: f64, y: f64, max: f64) {
+            let dx = x - self.x;
+            let dy = y - self.y;
+            if dx.abs() > max || dy.abs() > max {
+                let steps = (dx / max).abs().ceil().max((dy / max).abs().ceil());
+                // Invalid limits cannot define a finite interpolation.
+                if !steps.is_finite() || steps <= 1.0 {
+                    return;
+                }
+                let sx = dx / steps;
+                let sy = dy / steps;
+                let mut q = 1.0;
+                while q < steps {
+                    self.move_to(Command::Jump, self.x + sx, self.y + sy);
+                    q += 1.0;
+                }
+            }
+        }
+        fn next(&mut self) {
+            let thread = self.design.threads.get(self.order).cloned().unwrap_or_else(|| {
+                if self.out.warnings.is_empty() { self.out.warnings.push(Warning { code: WarningCode::FillerThread, message: "The design has more color blocks than threads; missing colors were written as black.".into() }); }
+                Thread { rgb: 0, description: Some("Filler".into()), ..Thread::default() }
+            });
+            self.out.threads.push(thread);
+            if self.order != 0 {
+                self.here(Command::ColorChange);
+            }
+            self.order += 1;
+            self.trimmed = true;
+        }
+    }
+    let mut e = Encoder {
+        out: Normalized::default(),
+        design,
+        settings,
+        x: 0.0,
+        y: 0.0,
+        trimmed: true,
+        order: 0,
+    };
+    let mut ended = false;
+    for r in &design.records {
+        let (x, y) = if e.settings.round {
+            (crate::binary::pyround(r.x), crate::binary::pyround(r.y))
+        } else {
+            (r.x, r.y)
+        };
+        match r.command {
+            Command::Stitch => {
+                if e.trimmed {
+                    if e.order == 0 {
+                        e.next();
+                    }
+                    e.trimmed = false;
+                    e.gap(x, y, e.settings.max_jump);
+                    if e.settings.full_jump && (e.x != x || e.y != y) {
+                        e.move_to(Command::Jump, x, y);
+                    }
+                } else {
+                    e.gap(x, y, e.settings.max_stitch);
+                }
+                e.move_to(Command::Stitch, x, y);
+            }
+            Command::Jump => {
+                e.gap(x, y, e.settings.max_jump);
+                e.move_to(Command::Jump, x, y);
+            }
+            Command::Trim => {
+                if !e.trimmed {
+                    e.here(Command::Trim);
+                    e.trimmed = true;
+                }
+            }
+            Command::ColorChange => {
+                if !e.trimmed && e.settings.explicit_trim {
+                    e.here(Command::Trim);
+                }
+                e.next();
+            }
+            Command::Stop => {
+                e.here(Command::Stop);
+                e.trimmed = true;
+            }
+            Command::End => {
+                e.here(Command::End);
+                ended = true;
+                break;
+            }
+        }
+    }
+    if !ended {
+        e.here(Command::End);
+    }
+    e.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Command;
+    #[test]
+    fn rounds_and_splits_long_stitches() {
+        let design = MachineDesign {
+            records: vec![
+                Record::new(0.5, 1.5, Command::Stitch),
+                Record::new(10.0, 2.0, Command::Stitch),
+            ],
+            threads: vec![Thread::rgb(42)],
+            ..MachineDesign::default()
+        };
+        let settings = EncoderSettings {
+            max_stitch: 4.0,
+            round: true,
+            ..EncoderSettings::default()
+        };
+        let out = normalize(&design, &settings);
+        assert_eq!(
+            out.records,
+            vec![
+                Record::new(0.0, 2.0, Command::Stitch),
+                Record::new(10.0 / 3.0, 2.0, Command::Jump),
+                Record::new(20.0 / 3.0, 2.0, Command::Jump),
+                Record::new(10.0, 2.0, Command::Stitch),
+                Record::new(10.0, 2.0, Command::End)
+            ]
+        );
+        assert!(out.warnings.is_empty());
+    }
+    #[test]
+    fn missing_threads_report_once() {
+        let d = MachineDesign {
+            records: vec![
+                Record::new(0.0, 0.0, Command::Stitch),
+                Record::new(0.0, 0.0, Command::ColorChange),
+            ],
+            ..MachineDesign::default()
+        };
+        let out = normalize(&d, &EncoderSettings::default());
+        assert_eq!(out.threads.len(), 2);
+        assert_eq!(out.warnings.len(), 1);
+    }
 }
