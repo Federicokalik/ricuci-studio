@@ -2,8 +2,7 @@
 
 //! Opening and saving machine files from bytes (ADR 0012, point 6).
 //!
-//! The samples come from the public corpus of `ricuci-formats`. Slice F
-//! removes the `#[ignore]` (`docs/plans/P4-specs/files.md`).
+//! The samples come from the public corpus of `ricuci-formats`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

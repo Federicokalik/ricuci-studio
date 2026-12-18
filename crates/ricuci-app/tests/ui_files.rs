@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Interface tests of opening and saving (ADR 0012, point 6).
-//! Slice F removes the `#[ignore]` (`docs/plans/P4-specs/files.md`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
