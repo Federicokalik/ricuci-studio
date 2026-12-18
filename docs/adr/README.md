@@ -31,3 +31,4 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0008](0008-ia-e-mcp.md) | IA: provider intercambiabili, MCP solo sul desktop, rete solo su scelta | Accettato |
 | [0009](0009-toolchain-e-dipendenze.md) | Toolchain e dipendenze fissate | Accettato |
 | [0010](0010-aritmetica-deterministica.md) | Aritmetica deterministica nel motore di punti | Accettato |
+| [0011](0011-formati-macchina.md) | Formati macchina: contratto, oracolo e attribuzioni | Accettato |
