@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-trims
+input	sources/ir-trims.txt
+variant	default
+format	hus
+options	date=20261218120000
+result	ok
+warnings
+bytes	117	814a69600a3df2d3

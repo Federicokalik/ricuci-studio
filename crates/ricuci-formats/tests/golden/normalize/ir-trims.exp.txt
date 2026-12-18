@@ -1,0 +1,26 @@
+ricuci-golden 1
+source	ir-trims
+settings	exp	maxStitch=127	maxJump=127	fullJump=true	round=true	explicitTrim=false
+result	ok
+warnings
+thread	aa00aa			
+thread	00aaaa			
+extents	0	0	220	90
+records	17
+0 0 S
+30 0 S
+30 30 S
+30 30 T
+100 30 J
+100 60 J
+100 60 S
+130 60 S
+130 60 H
+160 60 J
+160 60 S
+190 60 S
+190 60 C
+190 90 J
+190 90 S
+220 90 S
+220 90 E

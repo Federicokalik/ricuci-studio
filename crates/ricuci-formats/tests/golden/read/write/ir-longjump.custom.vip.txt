@@ -1,0 +1,21 @@
+ricuci-golden 1
+source	write/ir-longjump.custom.vip
+format	vip
+detect	vip
+result	ok
+thread	123456			
+extents	0	0	900	650
+records	13
+0 0 S
+50 0 S
+50 50 S
+160 160 J
+270 270 J
+380 380 J
+490 490 J
+600 600 J
+620 620 S
+713 620 J
+807 620 J
+900 620 S
+900 650 S

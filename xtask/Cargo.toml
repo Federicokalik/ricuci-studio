@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Developer tooling for Ricuci Studio: gate, boundaries, clean room, wasm, smoke and stitch preview."
+description = "Developer tooling for Ricuci Studio: gate, boundaries, clean room, wasm, smoke, stitch preview and format golden files."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

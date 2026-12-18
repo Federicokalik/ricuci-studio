@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-octopus.dst
+input	read/ts/octopus.dst.txt
+variant	default
+format	pes
+options	date=20261218120000
+result	ok
+warnings	FILLER_THREAD
+bytes	187234	f6ce7d4785790616

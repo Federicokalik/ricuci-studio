@@ -10,10 +10,14 @@
 //! - `wasm`: web bundle with trunk, in `dist/`;
 //! - `smoke`: starts the native app, which closes itself after a few frames.
 //! - `preview`: SVG of the stitch engine cases next to the PE-DESIGN samples, in `target/preview/`.
+//! - `oracle`: checkout of the pinned TypeScript converter in `target/oracle/` (ADR 0011);
+//! - `golden [--private <dir>]`: golden files of `ricuci-formats` from the oracle.
 
 mod boundaries;
 mod clean_room;
 mod gate;
+mod golden;
+mod oracle;
 mod preview;
 mod run;
 mod smoke;
@@ -23,8 +27,7 @@ mod wasm;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | preview>";
+const USAGE: &str = "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | preview | oracle | golden>";
 
 fn main() -> ExitCode {
     let root = workspace_root();
@@ -37,6 +40,11 @@ fn main() -> ExitCode {
         "wasm" => wasm::run(&root),
         "smoke" => smoke::run(&root),
         "preview" => preview::run(&root),
+        "oracle" => oracle::run(&root),
+        "golden" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            golden::run(&root, &rest)
+        }
         "" | "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;

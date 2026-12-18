@@ -1,0 +1,24 @@
+ricuci-golden 1
+source	ts/longjump.jef
+format	jef
+detect	none
+result	ok
+hoop	1260	1100	=126x110
+thread	071650	=232	=Navy Blue	
+extents	0	0	900	650
+records	15
+0 0 S
+50 0 S
+50 50 S
+50 50 T
+160 160 J
+270 270 J
+380 380 J
+490 490 J
+600 600 J
+620 620 S
+620 620 T
+713 620 J
+807 620 J
+900 620 S
+900 650 S

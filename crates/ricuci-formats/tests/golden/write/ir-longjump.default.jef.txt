@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-longjump
+input	sources/ir-longjump.txt
+variant	default
+format	jef
+options	date=20261218120000
+result	ok
+warnings
+bytes	166	7098744603959434

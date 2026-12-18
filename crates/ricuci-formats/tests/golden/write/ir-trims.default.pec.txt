@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-trims
+input	sources/ir-trims.txt
+variant	default
+format	pec
+options	date=20261218120000
+result	ok
+warnings
+bytes	1489	8cf84589315f1118

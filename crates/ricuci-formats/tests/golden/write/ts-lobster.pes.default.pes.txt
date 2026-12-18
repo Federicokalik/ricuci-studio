@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-lobster.pes
+input	read/ts/lobster.pes.txt
+variant	default
+format	pes
+options	date=20261218120000
+result	ok
+warnings
+bytes	59948	1d4c89305a1fcbb6

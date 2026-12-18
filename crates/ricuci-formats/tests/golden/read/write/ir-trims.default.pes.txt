@@ -1,0 +1,29 @@
+ricuci-golden 1
+source	write/ir-trims.default.pes
+format	pes
+detect	pes
+result	ok
+hoop	1300	1800	=130x180
+thread	770176	=22	=Royal Purple	
+thread	2584bb	=32	=Sky Blue	
+extents	0	0	220	90
+records	19
+0 0 S
+30 0 S
+30 30 S
+30 30 T
+100 30 J
+100 30 T
+100 60 J
+100 60 S
+130 60 S
+130 60 H
+130 60 T
+160 60 J
+160 60 S
+190 60 S
+190 60 C
+190 60 T
+190 90 J
+190 90 S
+220 90 S

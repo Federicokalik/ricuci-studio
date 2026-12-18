@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-multicolor
+input	sources/ir-multicolor.txt
+variant	default
+format	zhs
+options	date=20261218120000
+result	ok
+warnings	METADATA_0X83_ZEROED
+bytes	265	fe3d0cf62803c5b8

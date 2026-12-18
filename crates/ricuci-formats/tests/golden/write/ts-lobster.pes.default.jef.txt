@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-lobster.pes
+input	read/ts/lobster.pes.txt
+variant	default
+format	jef
+options	date=20261218120000
+result	ok
+warnings	TRIM_DROPPED
+bytes	19422	e8ee1dcf2e7079f7

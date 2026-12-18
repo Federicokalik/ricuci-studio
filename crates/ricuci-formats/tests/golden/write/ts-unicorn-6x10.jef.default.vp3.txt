@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-unicorn-6x10.jef
+input	read/ts/unicorn-6x10.jef.txt
+variant	default
+format	vp3
+options	date=20261218120000
+result	ok
+warnings
+bytes	78743	c3f983a5afc3873a

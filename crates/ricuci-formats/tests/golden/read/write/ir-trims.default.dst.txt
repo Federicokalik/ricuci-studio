@@ -1,0 +1,20 @@
+ricuci-golden 1
+source	write/ir-trims.default.dst
+format	dst
+detect	none
+result	ok
+extents	0	0	220	90
+records	13
+0 0 S
+30 0 S
+30 30 S
+30 30 T
+100 30 J
+100 60 S
+130 60 S
+130 60 C
+160 60 S
+190 60 S
+190 60 C
+190 90 S
+220 90 S

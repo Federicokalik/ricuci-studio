@@ -1,0 +1,12 @@
+ricuci-golden 1
+source	ir-longjump
+thread	123456			
+extents	0	0	900	650
+records	7
+0 0 S
+50 0 S
+50 50 S
+600 600 J
+620 620 S
+900 620 S
+900 650 S

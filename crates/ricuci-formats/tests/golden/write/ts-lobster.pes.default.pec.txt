@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-lobster.pes
+input	read/ts/lobster.pes.txt
+variant	default
+format	pec
+options	date=20261218120000
+result	ok
+warnings
+bytes	21808	bfac303262967107

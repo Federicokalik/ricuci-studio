@@ -1,0 +1,15 @@
+ricuci-golden 1
+source	ts/synthetic.pcs
+format	pcs
+detect	none
+result	ok
+hoop	800	800	=80x80
+thread	ff0000			
+thread	0000ff			
+extents	50	-150	200	20
+records	5
+50 -50 S
+100 20 S
+150 -150 J
+150 -150 C
+200 -10 S

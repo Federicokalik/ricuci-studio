@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-longjump
+input	sources/ir-longjump.txt
+variant	default
+format	dst
+options	date=20261218120000
+result	ok
+warnings
+bytes	554	85a9d8334ae50aa3

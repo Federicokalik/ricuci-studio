@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-unicorn-6x10.jef
+input	read/ts/unicorn-6x10.jef.txt
+variant	default
+format	exp
+options	date=20261218120000
+result	ok
+warnings
+bytes	79474	c2a7e7727cc336fd

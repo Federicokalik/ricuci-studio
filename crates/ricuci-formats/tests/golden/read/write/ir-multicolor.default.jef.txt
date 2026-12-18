@@ -1,0 +1,25 @@
+ricuci-golden 1
+source	write/ir-multicolor.default.jef
+format	jef
+detect	none
+result	ok
+hoop	500	500	=50x50
+thread	ff0000	=225	=Red	
+thread	1a842d	=206	=Bright Green	
+thread	0b2f84	=207	=Blue	
+extents	0	0	80	80
+records	14
+0 0 S
+20 0 S
+20 20 S
+0 20 S
+0 20 C
+40 20 J
+40 20 S
+60 20 S
+60 40 S
+60 40 C
+60 60 J
+60 60 S
+80 60 S
+80 80 S

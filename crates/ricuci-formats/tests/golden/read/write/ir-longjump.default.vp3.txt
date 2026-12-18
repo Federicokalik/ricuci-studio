@@ -1,0 +1,15 @@
+ricuci-golden 1
+source	write/ir-longjump.default.vp3
+format	vp3
+detect	vp3
+result	ok
+thread	123456		=#123456	
+extents	0	0	900	650
+records	7
+0 0 S
+50 0 S
+50 50 S
+620 620 S
+900 620 S
+900 650 S
+900 650 T

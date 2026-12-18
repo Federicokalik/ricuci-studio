@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-octopus.dst
+input	read/ts/octopus.dst.txt
+variant	default
+format	dst
+options	date=20261218120000
+result	ok
+warnings	FILLER_THREAD
+bytes	93464	bf129cc45a3c56a9

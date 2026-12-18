@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-trims
+input	sources/ir-trims.txt
+variant	default
+format	vip
+options	date=20261218120000
+result	ok
+warnings
+bytes	145	f0d9d5788e2d985d

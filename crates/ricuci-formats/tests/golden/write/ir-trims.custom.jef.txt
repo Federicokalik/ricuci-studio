@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-trims
+input	sources/ir-trims.txt
+variant	custom
+format	jef
+options	label=Ricuci-è	date=20261218120000	hoop=1300x1800=130x180	trims=pause
+result	ok
+warnings	TRIM_DROPPED
+bytes	184	384c431b65ebb432

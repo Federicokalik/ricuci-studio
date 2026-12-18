@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-multicolor
+input	sources/ir-multicolor.txt
+variant	custom
+format	pes
+options	label=Ricuci-è	date=20261218120000	hoop=1300x1800=130x180	trims=pause
+result	ok
+warnings
+bytes	1692	f1ea80822b1cdeca

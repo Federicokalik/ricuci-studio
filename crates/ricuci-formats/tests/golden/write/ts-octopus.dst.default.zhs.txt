@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-octopus.dst
+input	read/ts/octopus.dst.txt
+variant	default
+format	zhs
+options	date=20261218120000
+result	ok
+warnings	TRIM_DROPPED	FILLER_THREAD	HOOP_FIT_EXCEEDED	METADATA_0X83_ZEROED
+bytes	94209	503cc60080692493

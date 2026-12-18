@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-trims
+input	sources/ir-trims.txt
+variant	default
+format	zhs
+options	date=20261218120000
+result	ok
+warnings	TRIM_DROPPED	METADATA_0X83_ZEROED
+bytes	262	5891bddb79d72bd1
