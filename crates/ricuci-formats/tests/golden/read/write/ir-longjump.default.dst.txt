@@ -1,0 +1,21 @@
+ricuci-golden 1
+source	write/ir-longjump.default.dst
+format	dst
+detect	none
+result	ok
+extents	0	0	900	650
+records	14
+0 0 S
+50 0 S
+50 50 S
+50 50 T
+160 160 J
+270 270 J
+380 380 J
+490 490 J
+600 600 J
+620 620 S
+713 620 J
+807 620 J
+900 620 S
+900 650 S

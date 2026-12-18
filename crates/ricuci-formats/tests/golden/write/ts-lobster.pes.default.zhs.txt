@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-lobster.pes
+input	read/ts/lobster.pes.txt
+variant	default
+format	zhs
+options	date=20261218120000
+result	ok
+warnings	TRIM_DROPPED	HOOP_FIT_EXCEEDED	METADATA_0X83_ZEROED
+bytes	29214	88bf5614eeb6af52

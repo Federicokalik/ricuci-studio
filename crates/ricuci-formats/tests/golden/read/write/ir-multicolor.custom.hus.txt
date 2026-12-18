@@ -1,0 +1,24 @@
+ricuci-golden 1
+source	write/ir-multicolor.custom.hus
+format	hus
+detect	none
+result	ok
+thread	ff0000	=014	=Red	
+thread	00c600	=002	=Green	
+thread	0000e7	=005	=Blue	
+extents	0	0	80	80
+records	14
+0 0 S
+20 0 S
+20 20 S
+0 20 S
+0 20 C
+40 20 J
+40 20 S
+60 20 S
+60 40 S
+60 40 C
+60 60 J
+60 60 S
+80 60 S
+80 80 S

@@ -1,0 +1,26 @@
+ricuci-golden 1
+source	write/ir-trims.default.vip
+format	vip
+detect	vip
+result	ok
+thread	aa00aa			
+thread	aa00aa			
+thread	00aaaa			
+extents	0	0	220	90
+records	16
+0 0 S
+30 0 S
+30 30 S
+30 30 T
+100 30 J
+100 60 J
+100 60 S
+130 60 S
+130 60 C
+160 60 J
+160 60 S
+190 60 S
+190 60 C
+190 90 J
+190 90 S
+220 90 S

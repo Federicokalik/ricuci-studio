@@ -1,0 +1,19 @@
+ricuci-golden 1
+source	write/ir-multicolor.custom.dst
+format	dst
+detect	none
+result	ok
+extents	0	0	80	80
+records	12
+0 0 S
+20 0 S
+20 20 S
+0 20 S
+0 20 C
+40 20 S
+60 20 S
+60 40 S
+60 40 C
+60 60 S
+80 60 S
+80 80 S

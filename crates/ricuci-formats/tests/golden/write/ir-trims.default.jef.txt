@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-trims
+input	sources/ir-trims.txt
+variant	default
+format	jef
+options	date=20261218120000
+result	ok
+warnings	TRIM_DROPPED
+bytes	184	aee5a19994687aa5

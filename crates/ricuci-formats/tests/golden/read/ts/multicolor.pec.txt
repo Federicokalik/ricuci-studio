@@ -1,0 +1,26 @@
+ricuci-golden 1
+source	ts/multicolor.pec
+format	pec
+detect	pec
+result	ok
+thread	ed171f	=5	=Red	
+thread	008777	=3	=Teal Green	
+thread	0b3d91	=21	=Ultramarine	
+extents	0	0	80	80
+records	16
+0 0 S
+20 0 S
+20 20 S
+0 20 S
+0 20 C
+0 20 T
+40 20 J
+40 20 S
+60 20 S
+60 40 S
+60 40 C
+60 40 T
+60 60 J
+60 60 S
+80 60 S
+80 80 S

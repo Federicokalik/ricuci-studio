@@ -1,0 +1,17 @@
+ricuci-golden 1
+source	ts/longjump.pec
+format	pec
+detect	pec
+result	ok
+thread	134a46	=38	=Peacock Blue	
+extents	0	0	900	650
+records	9
+0 0 S
+50 0 S
+50 50 S
+50 50 T
+600 600 J
+600 600 S
+620 620 S
+900 620 S
+900 650 S

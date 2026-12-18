@@ -8,6 +8,10 @@
 *.hus binary
 *.vip binary
 *.zhs binary
+*.xxx binary
+*.sew binary
+*.shv binary
+*.pcs binary
 *.png binary
 *.woff2 binary
 *.ttf binary

@@ -1,0 +1,22 @@
+ricuci-golden 1
+source	write/ir-longjump.default.zhs
+format	zhs
+detect	zhs
+result	ok
+hoop	1000	1000	=100x100
+thread	123456			
+extents	0	0	900	650
+records	13
+0 0 S
+50 0 S
+50 50 S
+178 178 J
+306 306 J
+434 434 J
+562 562 J
+600 600 J
+620 620 S
+748 620 J
+876 620 J
+900 620 S
+900 650 S

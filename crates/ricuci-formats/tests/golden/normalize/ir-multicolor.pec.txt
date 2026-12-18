@@ -1,0 +1,26 @@
+ricuci-golden 1
+source	ir-multicolor
+input	sources/ir-multicolor.txt
+settings	pec	maxStitch=2047	maxJump=2047	fullJump=true	round=true	explicitTrim=false
+result	ok
+warnings
+thread	ff0000			
+thread	00aa55			
+thread	0000ff			
+extents	0	0	80	80
+records	15
+0 0 S
+20 0 S
+20 20 S
+0 20 S
+0 20 C
+40 20 J
+40 20 S
+60 20 S
+60 40 S
+60 40 C
+60 60 J
+60 60 S
+80 60 S
+80 80 S
+80 80 E

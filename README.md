@@ -5,9 +5,9 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P2 «Motore di punti v1» completata il 2026-12-14: filza, colonna
-> satin e riempimento a righe, entro le tolleranze misurate sui campioni, con
-> punti uguali al bit su desktop e wasm. Prossima fase: P3, formati in Rust
+> **Stato:** P3 «Formati in Rust» completata il 2026-12-18: 13 formati letti e
+> 10 scritti con gli stessi risultati del convertitore TS v0.4.0, PES v11
+> compreso, uguali su desktop e wasm. Prossima fase: P4, telaio e anteprima
 > (vedi [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
@@ -30,7 +30,7 @@ crates/              crate del workspace cargo
   ricuci-formats/    formati macchina
   ricuci-doc/        modello del documento e comandi
   ricuci-app/        interfaccia egui, nativa e web (font OFL in assets/fonts/)
-xtask/               gate, confini, stanza pulita, build web, smoke
+xtask/               gate, confini, stanza pulita, build web, smoke, golden dei formati
 web/                 pagina e configurazione di trunk per la build web
 .github/workflows/   CI: gate su Windows e Linux, bundle web
 spec/                spec comportamentali: punti, formati, direttive del motore
@@ -54,6 +54,10 @@ gitleaks.
 | `cargo xtask boundaries` | Solo il test dei confini fra crate |
 | `cargo xtask clean-room` | Solo il controllo della stanza pulita |
 | `cargo xtask preview` | Punti del motore accanto ai campioni, in `target/preview/` |
+| `cargo xtask convert <in> <out>` | Converte un file macchina in un altro formato |
+| `cargo xtask preview-formats` | File letti da Ricuci accanto all'oracolo TS, in `target/preview/formats/` |
+| `cargo xtask oracle` | Clona il convertitore TS fissato in `target/oracle/` (ADR 0011) |
+| `cargo xtask golden` | Rigenera corpus e golden dei formati (servono Node e pnpm) |
 
 ## Documentazione
 

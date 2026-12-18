@@ -1,0 +1,23 @@
+ricuci-golden 1
+source	ir-longjump
+input	sources/ir-longjump.txt
+settings	dst	maxStitch=121	maxJump=121	fullJump=false	round=true	explicitTrim=false
+result	ok
+warnings
+thread	123456			
+extents	0	0	900	650
+records	14
+0 0 S
+50 0 S
+50 50 S
+160 160 J
+270 270 J
+380 380 J
+490 490 J
+600 600 J
+620 620 S
+713.3333333333334 620 J
+806.6666666666667 620 J
+900 620 S
+900 650 S
+900 650 E

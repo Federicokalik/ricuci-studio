@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-multicolor
+input	sources/ir-multicolor.txt
+variant	custom
+format	zhs
+options	label=Ricuci-è	date=20261218120000	hoop=1300x1800=130x180	trims=pause
+result	ok
+warnings	METADATA_0X83_ZEROED
+bytes	265	0148962b402e6086

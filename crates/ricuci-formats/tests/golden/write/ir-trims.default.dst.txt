@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-trims
+input	sources/ir-trims.txt
+variant	default
+format	dst
+options	date=20261218120000
+result	ok
+warnings
+bytes	560	9902c0520ccb2912

@@ -1,0 +1,16 @@
+ricuci-golden 1
+source	ts/synthetic.shv
+format	shv
+detect	none
+result	ok
+thread	ff00ff	=4	=Purple	
+thread	ff7f00	=9	=Orange	
+extents	5	2	52	69
+records	7
+5 5 S
+15 2 S
+8 14 S
+8 14 C
+48 64 J
+51 68 J
+52 69 S

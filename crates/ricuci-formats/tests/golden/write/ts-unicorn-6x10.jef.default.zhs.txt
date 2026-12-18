@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ts-unicorn-6x10.jef
+input	read/ts/unicorn-6x10.jef.txt
+variant	default
+format	zhs
+options	date=20261218120000
+result	ok
+warnings	TRIM_DROPPED	HOOP_FIT_EXCEEDED	METADATA_0X83_ZEROED
+bytes	119645	4d90f92afaf44d17

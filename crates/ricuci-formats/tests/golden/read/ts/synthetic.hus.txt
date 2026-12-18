@@ -1,0 +1,19 @@
+ricuci-golden 1
+source	ts/synthetic.hus
+format	hus
+detect	none
+result	ok
+thread	ff0000	=014	=Red	
+thread	845200	=028	=Brown	
+extents	5	-21	37	-2
+records	10
+5 -5 S
+15 -2 S
+35 -2 J
+35 -2 T
+28 -14 S
+28 -14 C
+34 -20 S
+37 -21 J
+37 -21 T
+35 -12 S

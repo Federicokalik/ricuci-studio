@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-longjump
+input	sources/ir-longjump.txt
+variant	custom
+format	hus
+options	label=Ricuci-è	date=20261218120000	hoop=1300x1800=130x180	trims=pause
+result	ok
+warnings
+bytes	104	291c4bb97521be1f

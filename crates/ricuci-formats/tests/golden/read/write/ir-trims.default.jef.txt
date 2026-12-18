@@ -1,0 +1,26 @@
+ricuci-golden 1
+source	write/ir-trims.default.jef
+format	jef
+detect	none
+result	ok
+hoop	500	500	=50x50
+thread	c3007e	=241	=Peony Purple	
+thread	368ba0	=229	=Powder Blue	
+extents	0	0	220	90
+records	16
+0 0 S
+30 0 S
+30 30 S
+30 30 T
+100 30 J
+100 60 J
+100 60 S
+130 60 S
+130 60 H
+160 60 J
+160 60 S
+190 60 S
+190 60 C
+190 90 J
+190 90 S
+220 90 S

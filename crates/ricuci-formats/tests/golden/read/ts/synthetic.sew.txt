@@ -1,0 +1,15 @@
+ricuci-golden 1
+source	ts/synthetic.sew
+format	sew
+detect	none
+result	ok
+thread	ffff17	=3	=Sunflower	
+thread	c08000	=11	=Brown	
+extents	5	2	35	14
+records	6
+5 5 S
+15 2 S
+35 2 J
+35 2 C
+28 14 S
+34 8 S

@@ -101,6 +101,41 @@ ADR 0004).
   - regioni convesse senza buchi; le concave danno `ConcaveRegion` (P6);
   - satin solo lungo una linea.
 
+## Formati macchina (P3)
+
+- **API** (`crates/ricuci-formats/src/lib.rs`):
+  - `Format`, con 13 formati leggibili (`READABLE`) e 10 scrivibili
+    (`WRITABLE`); `Format::from_name` accetta estensione o nome del file;
+  - `detect(&[u8])` riconosce VIP, ZHS, PEC, PES e VP3 dalla firma;
+  - `read(Format, &[u8]) -> Result<MachineDesign, ReadError>`;
+  - `write(Format, &MachineDesign, &WriteOptions) -> Result<Written,
+    WriteError>`; `Written` porta i byte e gli avvisi (`WarningCode`);
+  - `hoops`: catalogo dei telai per marca, controllo dell'ingombro;
+    `geometry`: `center` e `translate`.
+- **Disegno macchina** (`ricuci-doc::machine`, ADR 0011): `MachineDesign`
+  con record, fili, telaio e testi del disegno. Coordinate `f64` in 0,1 mm,
+  y verso il basso: VP3 e PCS sono più fini di 0,1 mm. Gli scrittori
+  quantizzano.
+- **Oracolo** (ADR 0005, ADR 0011): il convertitore TS v0.4.0, commit
+  `34f4a49`. `cargo xtask golden` scrive i golden in
+  `crates/ricuci-formats/tests/golden/`. I test confrontano ogni lettura
+  (record, fili, telaio, estensione) e ogni scrittura (byte e avvisi).
+  - Gli scarti voluti stanno in `tests/common/mod.rs` (`EXCEPTIONS`), ognuno
+    con il motivo.
+- **PES v11**: header, testi del disegno e fili dalla spec
+  (`src/pes_v11.rs`); il TS v0.4.0 non li legge.
+- **Semantica del TS riprodotta** in `src/binary.rs`: interi a 32 bit,
+  arrotondamento di Python, `float32`, fine dei dati come `Option`.
+- **Input non fidato**: un lettore non va in panic e non alloca più di
+  quanto l'input giustifichi. `tests/robustness.rs` prova prefissi e
+  mutazioni di ogni file del corpus.
+- **Determinismo**: solo operazioni IEEE esatte (ADR 0010 esteso ai
+  formati); niente orologio, la data JEF arriva da `WriteOptions::date`.
+- **Codice di terzi**: molti moduli derivano da pyembroidery (MIT) e la
+  tabella VIP da libembroidery (zlib); `NOTICE` conserva le note.
+- **Strumenti**: `cargo xtask convert <in> <out>` e `cargo xtask
+  preview-formats`.
+
 ## Flusso di un oggetto
 
 1. L'utente disegna o modifica un oggetto. `ricuci-app` crea un comando.

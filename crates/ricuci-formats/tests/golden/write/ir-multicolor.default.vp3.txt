@@ -1,0 +1,9 @@
+ricuci-golden 1
+source	ir-multicolor
+input	sources/ir-multicolor.txt
+variant	default
+format	vp3
+options	date=20261218120000
+result	ok
+warnings
+bytes	419	c5ee7a82050102c2

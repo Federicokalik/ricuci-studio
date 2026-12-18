@@ -10,11 +10,19 @@
 //! - `wasm`: web bundle with trunk, in `dist/`;
 //! - `smoke`: starts the native app, which closes itself after a few frames.
 //! - `preview`: SVG of the stitch engine cases next to the PE-DESIGN samples, in `target/preview/`.
+//! - `preview-formats [<dir>]`: SVG of the machine files read by `ricuci-formats` next to the TS oracle, in `target/preview/formats/`.
+//! - `convert <in> <out> [--date YYYYMMDDHHmmss] [--label <text>]`: converts a machine file to another format.
+//! - `oracle`: checkout of the pinned TypeScript converter in `target/oracle/` (ADR 0011);
+//! - `golden [--private <dir>]`: golden files of `ricuci-formats` from the oracle.
 
 mod boundaries;
 mod clean_room;
+mod convert;
 mod gate;
+mod golden;
+mod oracle;
 mod preview;
+mod preview_formats;
 mod run;
 mod smoke;
 mod spdx;
@@ -23,8 +31,7 @@ mod wasm;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | preview>";
+const USAGE: &str = "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | preview | preview-formats | convert | oracle | golden>";
 
 fn main() -> ExitCode {
     let root = workspace_root();
@@ -37,6 +44,19 @@ fn main() -> ExitCode {
         "wasm" => wasm::run(&root),
         "smoke" => smoke::run(&root),
         "preview" => preview::run(&root),
+        "preview-formats" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            preview_formats::run(&root, &rest)
+        }
+        "convert" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            convert::run(&rest)
+        }
+        "oracle" => oracle::run(&root),
+        "golden" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            golden::run(&root, &rest)
+        }
         "" | "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;

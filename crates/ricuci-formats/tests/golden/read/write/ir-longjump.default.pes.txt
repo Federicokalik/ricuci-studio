@@ -1,0 +1,18 @@
+ricuci-golden 1
+source	write/ir-longjump.default.pes
+format	pes
+detect	pes
+result	ok
+hoop	1300	1800	=130x180
+thread	134a46	=38	=Peacock Blue	
+extents	0	0	900	650
+records	9
+0 0 S
+50 0 S
+50 50 S
+50 50 T
+600 600 J
+600 600 S
+620 620 S
+900 620 S
+900 650 S
