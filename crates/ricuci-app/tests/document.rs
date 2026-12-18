@@ -29,7 +29,6 @@ const SAMPLES: [(&str, Format, usize); 3] = [
 ];
 
 #[test]
-#[ignore = "P4 F: open"]
 fn pes_dst_and_jef_open_with_their_stitches() {
     for (name, format, stitches) in SAMPLES {
         let bytes = corpus(name);
@@ -43,7 +42,6 @@ fn pes_dst_and_jef_open_with_their_stitches() {
 }
 
 #[test]
-#[ignore = "P4 F: open"]
 fn the_content_decides_when_the_extension_does_not() {
     // PES has a signature: a wrong extension still opens it.
     let loaded = document::open("lobster.bin", &corpus("lobster.pes")).unwrap();
@@ -56,7 +54,6 @@ fn the_content_decides_when_the_extension_does_not() {
 }
 
 #[test]
-#[ignore = "P4 F: open"]
 fn bad_files_give_an_error() {
     let too_large = vec![0u8; ricuci_formats::MAX_INPUT_LEN + 1];
     assert_eq!(
@@ -70,7 +67,6 @@ fn bad_files_give_an_error() {
 }
 
 #[test]
-#[ignore = "P4 F: save"]
 fn saving_gives_the_bytes_of_the_writer() {
     let loaded = document::open("unicorn-6x10.jef", &corpus("unicorn-6x10.jef")).unwrap();
     let date = "20261218120000";
