@@ -13,43 +13,36 @@ use common::{Corpus, check_read, check_write};
 use ricuci_formats::Format;
 
 #[test]
-#[ignore = "P3 slice B3: JEF reader"]
 fn read_jef() {
     check_read(&Corpus::public(), Format::Jef);
 }
 
 #[test]
-#[ignore = "P3 slice B3: XXX reader"]
 fn read_xxx() {
     check_read(&Corpus::public(), Format::Xxx);
 }
 
 #[test]
-#[ignore = "P3 slice B3: PCS reader"]
 fn read_pcs() {
     check_read(&Corpus::public(), Format::Pcs);
 }
 
 #[test]
-#[ignore = "P3 slice B3: ZHS reader"]
 fn read_zhs() {
     check_read(&Corpus::public(), Format::Zhs);
 }
 
 #[test]
-#[ignore = "P3 slice B3: JEF writer"]
 fn write_jef() {
     check_write(&Corpus::public(), Format::Jef);
 }
 
 #[test]
-#[ignore = "P3 slice B3: XXX writer"]
 fn write_xxx() {
     check_write(&Corpus::public(), Format::Xxx);
 }
 
 #[test]
-#[ignore = "P3 slice B3: ZHS writer"]
 fn write_zhs() {
     check_write(&Corpus::public(), Format::Zhs);
 }
