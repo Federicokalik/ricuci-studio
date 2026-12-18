@@ -67,43 +67,36 @@ fn check(settings_name: &str) {
 }
 
 #[test]
-#[ignore = "P3 slice A: normalizer"]
 fn normalize_dst() {
     check("dst");
 }
 
 #[test]
-#[ignore = "P3 slice A: normalizer"]
 fn normalize_exp() {
     check("exp");
 }
 
 #[test]
-#[ignore = "P3 slice A: normalizer"]
 fn normalize_jef() {
     check("jef");
 }
 
 #[test]
-#[ignore = "P3 slice A: normalizer"]
 fn normalize_pec() {
     check("pec");
 }
 
 #[test]
-#[ignore = "P3 slice A: normalizer"]
 fn normalize_vp3() {
     check("vp3");
 }
 
 #[test]
-#[ignore = "P3 slice A: normalizer"]
 fn normalize_xxx() {
     check("xxx");
 }
 
 #[test]
-#[ignore = "P3 slice A: normalizer"]
 fn normalize_hus() {
     check("hus");
 }
