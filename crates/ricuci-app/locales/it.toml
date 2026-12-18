@@ -18,6 +18,8 @@ theme_dark = "Scuro"
 [hoop]
 # Accessible name of the canvas with the empty hoop.
 canvas_label = "Telaio vuoto, {width} × {height} mm"
+# Accessible name of the canvas with an open design.
+canvas_label_design = "Telaio {width} × {height} mm, {file}, {stitches} punti"
 
 [status]
 hoop_size = "Telaio {width} × {height} mm"
@@ -43,3 +45,6 @@ outlines_name = "Vista contorni"
 [dev]
 # Name of the synthetic design of the frame-rate measurement.
 synthetic_name = "Prova da {count} punti"
+# Frame counter text and accessible name (development mode).
+frame_counter = "{fps} fps · {p95} ms · CPU {cpu} ms"
+frame_counter_name = "Contatore dei frame"

@@ -77,6 +77,13 @@ impl Camera {
         }
     }
 
+    /// Moves the model point at the centre of the viewport, in millimetres.
+    pub fn set_center(&mut self, center: Vec2) {
+        if center.x.is_finite() && center.y.is_finite() {
+            self.center = center;
+        }
+    }
+
     /// Where `model` (millimetres) lands on screen.
     #[must_use]
     pub fn to_screen(&self, model: Vec2, viewport: Rect) -> Pos2 {

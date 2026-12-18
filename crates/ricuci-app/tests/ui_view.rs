@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Interface tests of the view switch and the frame counter (ADR 0012).
-//! Slice R removes the `#[ignore]` (`docs/plans/P4-specs/render.md`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -24,7 +23,6 @@ fn harness(options: StartOptions) -> Harness<'static, RicuciApp> {
 }
 
 #[test]
-#[ignore = "P4 R: view switch"]
 fn the_three_views_have_buttons() {
     let mut harness = harness(StartOptions::default());
     assert_eq!(harness.state().view(), ViewMode::Realistic);
@@ -36,7 +34,6 @@ fn the_three_views_have_buttons() {
 }
 
 #[test]
-#[ignore = "P4 R: view keys"]
 fn keys_one_two_three_switch_the_view() {
     let mut harness = harness(StartOptions::default());
     for view in [ViewMode::Outlines, ViewMode::Stitches, ViewMode::Realistic] {
@@ -47,7 +44,6 @@ fn keys_one_two_three_switch_the_view() {
 }
 
 #[test]
-#[ignore = "P4 R: view keys"]
 fn digits_typed_in_the_name_do_not_switch_the_view() {
     let mut harness = harness(StartOptions::default());
     harness
@@ -60,7 +56,6 @@ fn digits_typed_in_the_name_do_not_switch_the_view() {
 }
 
 #[test]
-#[ignore = "P4 R: frame counter"]
 fn the_frame_counter_shows_in_development_mode_and_hides() {
     let options = StartOptions {
         dev: true,

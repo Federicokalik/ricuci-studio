@@ -12,21 +12,48 @@ use std::collections::VecDeque;
 /// Frames kept for the figures.
 pub const WINDOW: usize = 240;
 
-/// The last [`WINDOW`] frames.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The last [`WINDOW`] frames, or the last `window` frames of [`with_window`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct FrameStats {
     last_time: Option<f64>,
     /// Interval between frames, in milliseconds.
     frames_ms: VecDeque<f64>,
     /// CPU time per frame, in milliseconds.
     cpu_ms: VecDeque<f64>,
+    /// How many frames to keep.
+    window: usize,
+}
+
+impl Default for FrameStats {
+    fn default() -> Self {
+        Self::with_window(WINDOW)
+    }
 }
 
 impl FrameStats {
-    /// No frame yet.
+    /// No frame yet, keeping the last [`WINDOW`] frames.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// No frame yet, keeping the last `window` frames.
+    ///
+    /// [`usize::MAX`] keeps every frame, as the measurement needs.
+    #[must_use]
+    pub fn with_window(window: usize) -> Self {
+        Self {
+            last_time: None,
+            frames_ms: VecDeque::new(),
+            cpu_ms: VecDeque::new(),
+            window: window.max(1),
+        }
+    }
+
+    /// How many frames the statistics keep.
+    #[must_use]
+    pub fn window(&self) -> usize {
+        self.window
     }
 
     /// Records the frame that starts at `time` (seconds since the start of the
@@ -38,12 +65,12 @@ impl FrameStats {
         if let Some(last) = self.last_time {
             let dt = time - last;
             if dt.is_finite() && dt > 0.0 {
-                keep(&mut self.frames_ms, dt * 1000.0);
+                keep(&mut self.frames_ms, dt * 1000.0, self.window);
             }
         }
         self.last_time = Some(time);
         if let Some(cpu) = cpu_s.map(f64::from).filter(|c| c.is_finite() && *c >= 0.0) {
-            keep(&mut self.cpu_ms, cpu * 1000.0);
+            keep(&mut self.cpu_ms, cpu * 1000.0, self.window);
         }
     }
 
@@ -61,7 +88,7 @@ impl FrameStats {
 
     /// Forgets every frame, as after a change of view.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self::with_window(self.window);
     }
 
     /// Frames per second over the window: frames divided by their total time.
@@ -93,8 +120,8 @@ impl FrameStats {
     }
 }
 
-fn keep(values: &mut VecDeque<f64>, value: f64) {
-    if values.len() == WINDOW {
+fn keep(values: &mut VecDeque<f64>, value: f64, window: usize) {
+    while values.len() >= window {
         values.pop_front();
     }
     values.push_back(value);
@@ -128,6 +155,23 @@ mod tests {
         }
         assert!((stats.p95_frame_ms().unwrap() - 50.0).abs() < 1e-6);
         assert_eq!(stats.cpu_ms(), None);
+    }
+
+    #[test]
+    fn a_chosen_window_keeps_every_frame() {
+        let mut stats = FrameStats::with_window(3);
+        assert_eq!(stats.window(), 3);
+        for i in 0..10 {
+            stats.push(f64::from(i) * 0.020, None);
+        }
+        assert_eq!(stats.len(), 3);
+
+        let mut all = FrameStats::with_window(usize::MAX);
+        assert_eq!(all.window(), usize::MAX);
+        for i in 0..10_000 {
+            all.push(f64::from(i) * 0.010, None);
+        }
+        assert_eq!(all.len(), 9_999);
     }
 
     #[test]

@@ -8,12 +8,19 @@
 //! every [`GRID_FINE_MM`] in `line` and every [`GRID_COARSE_MM`] in `line2`; the
 //! fine lines go away when they would sit closer than [`GRID_MIN_SPACING_PT`].
 //!
+//! Order of drawing: stage, field, grid, field border, rounded frame, centre
+//! marks, the stitches (the wgpu paint callback clipped to the viewport) and
+//! the controls above them: the Vista switch at the top centre and, in
+//! development mode, the frame counter at the top right.
+//!
 //! [`RicuciApp`](crate::RicuciApp) owns the [`CanvasState`] and passes it with
 //! the [`Scene`] at every frame.
 
+use std::sync::Arc;
+
 use eframe::egui::{
-    self, CornerRadius, PointerButton, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Vec2,
-    WidgetInfo,
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Margin, Modifiers, Order,
+    PointerButton, Pos2, Rect, RichText, Role, Sense, Shadow, Stroke, StrokeKind, Vec2, WidgetInfo,
 };
 
 use crate::bench::BenchRun;
@@ -21,7 +28,8 @@ use crate::camera::Camera;
 use crate::document::LoadedDesign;
 use crate::format;
 use crate::frame_stats::FrameStats;
-use crate::i18n::tr_args;
+use crate::i18n::{tr, tr_args};
+use crate::render::{self, StitchCallback};
 use crate::theme::{self, Palette};
 use crate::view::ViewMode;
 
@@ -39,6 +47,12 @@ pub const GRID_MIN_SPACING_PT: f32 = 6.0;
 pub const FIT_MARGIN_PT: f32 = 24.0;
 /// Length of the two marks at the centre, in millimetres.
 const CENTRE_MARK_MM: f32 = 3.0;
+/// Distance of the overlay controls from the canvas border, in points.
+const OVERLAY_MARGIN_PT: f32 = 12.0;
+/// Period of the zoom oscillation of the benchmark, in seconds.
+const BENCH_ZOOM_PERIOD_S: f64 = 3.0;
+/// Period of the orbit of the benchmark camera, in seconds.
+const BENCH_ORBIT_PERIOD_S: f64 = 4.0;
 
 /// State of the canvas that lives across frames.
 #[derive(Debug)]
@@ -120,6 +134,40 @@ pub fn canvas_label(hoop_mm: [f64; 2]) -> String {
     )
 }
 
+/// Accessible name of the canvas with a design:
+/// «Telaio 100 × 100 mm, ricamo.dst, 50.000 punti».
+fn canvas_label_design(hoop_mm: [f64; 2], file_name: &str, stitches: usize) -> String {
+    let width = format::length(hoop_mm[0]);
+    let height = format::length(hoop_mm[1]);
+    let count = format::count(stitches);
+    tr_args(
+        "hoop.canvas_label_design",
+        &[
+            ("width", &width),
+            ("height", &height),
+            ("file", file_name),
+            ("stitches", &count),
+        ],
+    )
+}
+
+/// The text of the frame counter: «60 fps · 16,7 ms · CPU 2,5 ms».
+fn frame_counter_text(stats: &FrameStats) -> String {
+    let fps = stats
+        .mean_fps()
+        .map_or_else(|| "\u{2014}".to_owned(), |v| format::number(v, 0));
+    let p95 = stats
+        .p95_frame_ms()
+        .map_or_else(|| "\u{2014}".to_owned(), |v| format::number(v, 1));
+    let cpu = stats
+        .cpu_ms()
+        .map_or_else(|| "\u{2014}".to_owned(), |v| format::number(v, 1));
+    tr_args(
+        "dev.frame_counter",
+        &[("fps", &fps), ("p95", &p95), ("cpu", &cpu)],
+    )
+}
+
 /// What the canvas did this frame.
 pub struct CanvasOutput {
     /// The rectangle the canvas filled, in screen points.
@@ -139,17 +187,96 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
     let palette = theme::palette_of(ui);
     let size = ui.available_size();
     let (viewport, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let camera = &mut state.camera;
+    let time = ui.input(|i| i.time);
 
     if std::mem::take(&mut state.fit_pending) {
-        camera.fit(fit_rect(scene.hoop_mm), viewport, FIT_MARGIN_PT);
+        state
+            .camera
+            .fit(fit_rect(scene.hoop_mm), viewport, FIT_MARGIN_PT);
     }
 
     // Before painting, so that the frame shows the view the input just asked for.
-    interact(ui, camera, &response, viewport);
+    interact(ui, &mut state.camera, &response, viewport);
 
-    let painter = ui.painter_at(viewport);
-    paint(&painter, camera, viewport, scene.hoop_mm, &palette);
+    // 1, 2, 3 switch the view unless a text field has the focus.
+    if state.bench.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+        for view in ViewMode::ALL {
+            if ui.input(|i| i.key_pressed(view.key())) {
+                state.view = view;
+            }
+        }
+    }
+
+    // Ctrl + Shift + F shows and hides the frame counter.
+    if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F)) {
+        state.show_counter = !state.show_counter;
+    }
+
+    // Advance the automatic measurement, if any, before painting this frame.
+    if let Some(bench) = state.bench.as_mut() {
+        let stitches = scene.design.map_or_else(
+            || bench.options().stitches,
+            |design| design.mesh.stats.stitches,
+        );
+        let step = bench.advance(time, scene.cpu_s, stitches, render::backend_name());
+        if state.view != step.view {
+            state.frame_stats.clear();
+        }
+        state.view = step.view;
+        state.show_counter = true;
+        apply_bench_camera(&mut state.camera, step.view_time, viewport, scene);
+        if !step.finished {
+            ui.ctx().request_repaint();
+        } else if !cfg!(target_arch = "wasm32") {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    let counter_visible = state.show_counter && (scene.dev || state.bench.is_some());
+    if counter_visible {
+        state.frame_stats.push(time, scene.cpu_s);
+        if state.bench.is_some() {
+            ui.ctx().request_repaint();
+        } else {
+            // A continuous repaint in development, without starving the event
+            // loop: the next frame comes about 60 times a second.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    {
+        let painter = ui.painter_at(viewport);
+        paint(&painter, &state.camera, viewport, scene.hoop_mm, &palette);
+
+        if let Some(design) = scene.design
+            && !design.mesh.instances.is_empty()
+        {
+            let callback = StitchCallback::new(
+                design.generation,
+                Arc::clone(&design.mesh),
+                state.view,
+                &state.camera,
+                viewport,
+                ui.ctx().pixels_per_point(),
+                palette.ink2,
+            );
+            painter.add(egui::Shape::Callback(
+                eframe::egui_wgpu::Callback::new_paint_callback(viewport, callback),
+            ));
+        }
+    }
+
+    // Controls above the stitches.
+    let chosen = view_switch(ui.ctx(), state.view, viewport, &palette);
+    if let Some(view) = chosen
+        && state.bench.is_none()
+    {
+        state.view = view;
+    }
+    if counter_visible {
+        frame_counter(ui.ctx(), &state.frame_stats, viewport, &palette);
+    }
 
     let cursor_mm = response
         .hover_pos()
@@ -157,10 +284,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
             ui.input(|i| i.pointer.hover_pos())
                 .filter(|p| viewport.contains(*p))
         })
-        .map(|pos| camera.to_model(pos, viewport))
+        .map(|pos| state.camera.to_model(pos, viewport))
         .filter(|model| hoop_rect(scene.hoop_mm).contains(Pos2::new(model.x, model.y)));
 
-    let label = canvas_label(scene.hoop_mm);
+    let label = match scene.design {
+        Some(design) => {
+            canvas_label_design(scene.hoop_mm, &design.file_name, design.mesh.stats.stitches)
+        }
+        None => canvas_label(scene.hoop_mm),
+    };
     response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, label.clone()));
 
     CanvasOutput {
@@ -168,6 +300,112 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
         cursor_mm,
         response,
     }
+}
+
+/// Moves the camera along the fixed benchmark path at `view_time` seconds
+/// since the start of the view: zoom between «Adatta» and four times «Adatta»,
+/// centre orbiting the centre of the design on a quarter of the hoop.
+fn apply_bench_camera(camera: &mut Camera, view_time: f64, viewport: Rect, scene: &Scene<'_>) {
+    let mut fit = Camera::new();
+    fit.fit(fit_rect(scene.hoop_mm), viewport, FIT_MARGIN_PT);
+    let fit_zoom = fit.zoom();
+
+    let t = if view_time.is_finite() {
+        view_time
+    } else {
+        0.0
+    };
+    let zoom_phase = std::f64::consts::TAU * t / BENCH_ZOOM_PERIOD_S;
+    let zoom_factor = (2.5 - 1.5 * zoom_phase.cos()) as f32;
+    let orbit = std::f64::consts::TAU * t / BENCH_ORBIT_PERIOD_S;
+
+    let design_center = scene
+        .design
+        .and_then(|design| design.mesh.bounds_mm)
+        .map_or(Vec2::ZERO, |b| {
+            Vec2::new((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5)
+        });
+    let rx = (scene.hoop_mm[0] * 0.25) as f32;
+    let ry = (scene.hoop_mm[1] * 0.25) as f32;
+    let center = Vec2::new(
+        design_center.x + rx * orbit.cos() as f32,
+        design_center.y + ry * orbit.sin() as f32,
+    );
+
+    camera.set_zoom(fit_zoom * zoom_factor);
+    camera.set_center(center);
+}
+
+/// The segmented switch of the three views, at the top centre of the canvas.
+fn view_switch(
+    ctx: &egui::Context,
+    current: ViewMode,
+    viewport: Rect,
+    p: &Palette,
+) -> Option<ViewMode> {
+    let mut chosen = None;
+    let pos = Pos2::new(viewport.center().x, viewport.top() + OVERLAY_MARGIN_PT);
+    egui::Area::new(egui::Id::unique("ricuci_view_switch"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .pivot(Align2::CENTER_TOP)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(CornerRadius::same(12))
+                .shadow(Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(30),
+                })
+                .inner_margin(Margin::same(3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for view in ViewMode::ALL {
+                            let selected = view == current;
+                            let button = theme::small_button(view.label()).selected(selected);
+                            let response = ui.add(button).accessible_name(view.accessible_name());
+                            if response.clicked() {
+                                chosen = Some(view);
+                            }
+                        }
+                    });
+                });
+        });
+    chosen
+}
+
+/// The frame counter at the top right of the canvas.
+fn frame_counter(ctx: &egui::Context, stats: &FrameStats, viewport: Rect, p: &Palette) {
+    let text = frame_counter_text(stats);
+    let pos = Pos2::new(
+        viewport.right() - OVERLAY_MARGIN_PT,
+        viewport.top() + OVERLAY_MARGIN_PT,
+    );
+    egui::Area::new(egui::Id::unique("ricuci_frame_counter"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .pivot(Align2::RIGHT_TOP)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(CornerRadius::same(theme::FIELD_RADIUS))
+                .inner_margin(Margin::symmetric(9, 5))
+                .show(ui, |ui| {
+                    let text = RichText::new(text)
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(p.ink);
+                    let response = ui.add(egui::Label::new(text).selectable(false));
+                    let name = tr("dev.frame_counter_name");
+                    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
+                    response.accessible_name(name);
+                });
+        });
 }
 
 /// Paints the stage, the field, the frame, the grid and the centre marks.
@@ -342,6 +580,32 @@ mod tests {
         assert_eq!(
             canvas_label([130.0, 180.0]),
             "Telaio vuoto, 130 \u{d7} 180 mm"
+        );
+    }
+
+    #[test]
+    fn the_canvas_label_with_a_design_gives_file_and_stitches() {
+        assert_eq!(
+            canvas_label_design([100.0, 100.0], "prova.dst", 50_000),
+            "Telaio 100 \u{d7} 100 mm, prova.dst, 50.000 punti"
+        );
+    }
+
+    #[test]
+    fn the_counter_text_uses_italian_numbers_and_dashes_without_data() {
+        let empty = FrameStats::new();
+        assert_eq!(
+            frame_counter_text(&empty),
+            "\u{2014} fps \u{b7} \u{2014} ms \u{b7} CPU \u{2014} ms"
+        );
+
+        let mut stats = FrameStats::new();
+        for i in 0..=20 {
+            stats.push(f64::from(i) * 0.020, Some(0.0025));
+        }
+        assert_eq!(
+            frame_counter_text(&stats),
+            "50 fps \u{b7} 20,0 ms \u{b7} CPU 2,5 ms"
         );
     }
 
