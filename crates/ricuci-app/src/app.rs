@@ -53,32 +53,33 @@ impl StartOptions {
     ///   follows it when that argument does not start with `--`;
     /// - the first free argument is the file to open.
     #[must_use]
+    ///
+    /// Arguments are `OsString`s: a file name that is not valid Unicode still
+    /// opens (`std::env::args` would panic on it).
     pub fn from_args<I, S>(args: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: AsRef<str>,
+        S: Into<std::ffi::OsString>,
     {
-        let args: Vec<String> = args
-            .into_iter()
-            .map(|arg| arg.as_ref().to_owned())
-            .collect();
+        let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        let is_flag = |arg: &std::ffi::OsString| arg.to_str().is_some_and(|a| a.starts_with("--"));
         let mut options = Self::default();
         let mut i = 0;
         while i < args.len() {
-            let arg = args[i].as_str();
-            match arg {
-                "--smoke" => options.smoke_frames = Some(RicuciApp::SMOKE_FRAMES),
-                "--dev" => options.dev = true,
-                "--bench" => {
+            let arg = &args[i];
+            match arg.to_str() {
+                Some("--smoke") => options.smoke_frames = Some(RicuciApp::SMOKE_FRAMES),
+                Some("--dev") => options.dev = true,
+                Some("--bench") => {
                     options.bench = Some(BenchOptions::default());
                     if let Some(next) = args.get(i + 1)
-                        && !next.starts_with("--")
+                        && !is_flag(next)
                     {
                         options.open_path = Some(PathBuf::from(next));
                         i += 1;
                     }
                 }
-                _ if arg.starts_with("--") => {}
+                _ if is_flag(arg) => {}
                 _ => {
                     if options.open_path.is_none() {
                         options.open_path = Some(PathBuf::from(arg));
@@ -172,7 +173,6 @@ pub struct RicuciApp {
     smooth_zoom: bool,
     files: Files,
     message: Option<MessageState>,
-    pending_warnings: Vec<WarningCode>,
 }
 
 impl RicuciApp {
@@ -230,7 +230,6 @@ impl RicuciApp {
             smooth_zoom: true,
             files: Files::new(),
             message: None,
-            pending_warnings: Vec::new(),
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
@@ -383,24 +382,21 @@ impl RicuciApp {
                 FileEvent::Opened { name, bytes } => {
                     let _ = self.open_bytes(&name, &bytes);
                 }
-                FileEvent::Saved { name } => {
-                    let warnings: Vec<String> = std::mem::take(&mut self.pending_warnings)
+                FileEvent::Saved { name, warnings } => {
+                    let warnings: Vec<String> = warnings
                         .into_iter()
                         .map(|code| warning_text(code).to_owned())
                         .collect();
                     let text = tr_args("message.saved", &[("file", &name)]);
                     self.message = Some(MessageState::new(text, false, warnings));
                 }
-                FileEvent::Cancelled => {
-                    self.pending_warnings.clear();
-                }
+                FileEvent::Cancelled => {}
                 FileEvent::Failed(failure) => match failure {
                     FileFailure::Open { name, error } => {
                         let reason = file_error_text(error);
                         self.show_open_failed(&name, reason);
                     }
                     FileFailure::Save { format, error } => {
-                        self.pending_warnings.clear();
                         let reason = file_error_text(error);
                         self.show_save_failed(format, reason);
                     }
@@ -426,9 +422,10 @@ impl RicuciApp {
         let date = files::now_stamp();
         match document::save(design, format, &label, &date) {
             Ok(written) => {
-                self.pending_warnings = written.warnings.into_iter().map(|w| w.code).collect();
+                let warnings = written.warnings.into_iter().map(|w| w.code).collect();
                 let file_name = files::proposed_file_name(&self.document_name, format);
-                self.files.save(ctx, format, file_name, written.bytes);
+                self.files
+                    .save(ctx, format, file_name, written.bytes, warnings);
             }
             Err(err) => {
                 let reason = write_error_text(&err);
@@ -659,8 +656,22 @@ impl RicuciApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let (open, fit, zoom_in, zoom_out) = ctx.input(|i| {
             let shortcut = i.modifiers.command || i.modifiers.ctrl;
+            // Ctrl + O once per press: a held key repeats, and each repeat
+            // would ask for another dialog.
+            let open = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::O,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.command || modifiers.ctrl
+                )
+            });
             (
-                shortcut && i.key_pressed(egui::Key::O),
+                open,
                 shortcut && i.key_pressed(egui::Key::Num0),
                 shortcut && i.key_pressed(egui::Key::Plus),
                 shortcut && i.key_pressed(egui::Key::Minus),
@@ -760,6 +771,7 @@ fn open_error_text(err: &OpenError) -> &'static str {
     match err {
         OpenError::UnknownFormat => tr("error.unknown_format"),
         OpenError::TooLarge => tr("error.too_large"),
+        OpenError::DesignTooLarge => tr("error.design_too_large"),
         OpenError::Read(read) => read_error_text(read),
         _ => tr("error.other"),
     }

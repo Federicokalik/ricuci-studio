@@ -78,6 +78,7 @@ other = "Il formato ha cambiato il disegno."
 [error]
 unknown_format = "non riconosco il formato del file."
 too_large = "il file supera i 16 MB."
+design_too_large = "il disegno è troppo grande: più di 2 milioni di punti o più di 10 m di lato."
 bad_signature = "il contenuto non corrisponde al formato."
 truncated = "il file è incompleto."
 corrupt = "il file è danneggiato."

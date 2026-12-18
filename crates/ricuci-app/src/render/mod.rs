@@ -190,6 +190,12 @@ pub fn install(render: &RenderState) {
     let device = &render.device;
     let target_format = render.target_format;
 
+    // A GPU error (out of memory, a lost device) is logged instead of ending
+    // the app: wgpu's default handler panics, and egui-wgpu installs none.
+    device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
+        log::error!("wgpu error: {error}");
+    }));
+
     let shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("ricuci_stitches"),
         source: ShaderSource::Wgsl(Cow::Borrowed(include_str!("stitches.wgsl"))),

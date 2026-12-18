@@ -34,7 +34,8 @@ toml = "=1.2.3"
 wasm-bindgen-futures = "=0.4.80"
 # Native and browser file dialogs (ADR 0012). On Linux it loads libdbus at
 # runtime for the XDG portal: no system library at build time.
-rfd = "=0.18.0"
+# `file-handle-inner`: the size of a picked file in the browser, before reading.
+rfd = { version = "=0.18.0", features = ["file-handle-inner"] }
 # Browser download of a saved file (ADR 0012): same versions as eframe already
 # uses, with the features the download needs.
 js-sys = "=0.3.107"
@@ -43,6 +44,7 @@ web-sys = { version = "=0.3.107", features = [
     "BlobPropertyBag",
     "Document",
     "Element",
+    "File",
     "HtmlAnchorElement",
     "Url",
     "Window",

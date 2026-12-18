@@ -449,7 +449,13 @@ fn frame_radius(margin: f32) -> CornerRadius {
     CornerRadius::same(radius as u8)
 }
 
-/// The grid inside `field`, the screen rectangle of `hoop` (model mm).
+/// Most grid lines drawn on one axis in a frame. With the zoom limits the
+/// visible lines stay well under it; it guards against an absurd hoop.
+const MAX_GRID_LINES: i32 = 2_000;
+
+/// The grid inside `field`, the screen rectangle of `hoop` (model mm). Only
+/// the lines inside the viewport are drawn: the work depends on the screen,
+/// not on the size of the hoop.
 fn paint_grid(
     painter: &egui::Painter,
     camera: &Camera,
@@ -463,12 +469,35 @@ fn paint_grid(
     let coarse = Stroke::new(1.0, p.line2);
     let show_fine = fine_grid_visible(points_per_mm);
 
-    for (axis, half) in [
-        (Axis::X, hoop.width() / 2.0),
-        (Axis::Y, hoop.height() / 2.0),
-    ] {
-        let steps = (half / GRID_FINE_MM).floor() as i32;
-        for step in -steps..=steps {
+    // The model rectangle on screen (y up in the model).
+    let a = camera.to_model(viewport.min, viewport);
+    let b = camera.to_model(viewport.max, viewport);
+    let visible = [
+        (
+            Axis::X,
+            a.x.min(b.x).max(hoop.min.x),
+            a.x.max(b.x).min(hoop.max.x),
+        ),
+        (
+            Axis::Y,
+            a.y.min(b.y).max(hoop.min.y),
+            a.y.max(b.y).min(hoop.max.y),
+        ),
+    ];
+    for (axis, lo, hi) in visible {
+        // Also skips NaN bounds from a degenerate camera.
+        if lo
+            .partial_cmp(&hi)
+            .is_none_or(|o| o == std::cmp::Ordering::Greater)
+        {
+            continue;
+        }
+        let first = (lo / GRID_FINE_MM).ceil() as i32;
+        let last = (hi / GRID_FINE_MM).floor() as i32;
+        if last.saturating_sub(first) > MAX_GRID_LINES {
+            continue;
+        }
+        for step in first..=last {
             // Every fourth fine line is a coarse one, in its own colour.
             let stroke = if step % 4 == 0 {
                 coarse
@@ -649,6 +678,28 @@ mod tests {
             viewport.shrink(FIT_MARGIN_PT - 0.01).contains_rect(frame),
             "frame {frame:?} outside {viewport:?}"
         );
+    }
+
+    #[test]
+    fn a_huge_hoop_draws_only_the_visible_lines() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
+        let mut camera = Camera::new();
+        camera.set_zoom(1.0);
+        let hoop = hoop_rect([10_000_000.0, 10_000_000.0]);
+        let field = Rect::from_two_pos(
+            camera.to_screen(hoop.min.to_vec2(), viewport),
+            camera.to_screen(hoop.max.to_vec2(), viewport),
+        );
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter_at(viewport);
+            paint_grid(&painter, &camera, viewport, hoop, field, &theme::LIGHT);
+        });
+        let shapes = output.shapes.len();
+        let mut textures = output.textures_delta;
+        textures.clear();
+        // About 1000 / 9.4 + 800 / 9.4 fine lines at 100 %, not millions.
+        assert!(shapes < 400, "{shapes} shapes");
     }
 
     #[test]

@@ -24,6 +24,10 @@ pub const MIN_HOOP_MM: f64 = 100.0;
 pub const HOOP_MARGIN_MM: f64 = 10.0;
 /// The hoop sides are rounded up to a multiple of this, in millimetres.
 pub const HOOP_STEP_MM: f64 = 10.0;
+/// Largest side of a design the app opens, in millimetres (10 m). Real
+/// designs are under half a metre; the limit keeps the hoop, the grid and the
+/// GPU work bounded.
+pub const MAX_DESIGN_MM: f64 = 10_000.0;
 
 /// Source of the generation numbers: each new design gets the next one.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -79,6 +83,9 @@ pub enum OpenError {
     UnknownFormat,
     /// Larger than [`ricuci_formats::MAX_INPUT_LEN`].
     TooLarge,
+    /// More than [`ricuci_formats::MAX_RECORDS`] records, or a side longer
+    /// than [`MAX_DESIGN_MM`].
+    DesignTooLarge,
     /// The reader refused the content.
     Read(ReadError),
 }
@@ -88,6 +95,7 @@ impl fmt::Display for OpenError {
         match self {
             Self::UnknownFormat => f.write_str("unknown file format"),
             Self::TooLarge => f.write_str("the file is too large"),
+            Self::DesignTooLarge => f.write_str("the design is too large to show"),
             Self::Read(err) => write!(f, "{err}"),
         }
     }
@@ -117,6 +125,14 @@ pub fn open(file_name: &str, bytes: &[u8]) -> Result<LoadedDesign, OpenError> {
         None => return Err(OpenError::UnknownFormat),
     };
     let design = ricuci_formats::read(format, bytes).map_err(OpenError::Read)?;
+    if design.records.len() > ricuci_formats::MAX_RECORDS {
+        return Err(OpenError::DesignTooLarge);
+    }
+    if let Some(b) = bounds_mm(&design)
+        && (b[2] - b[0] > MAX_DESIGN_MM || b[3] - b[1] > MAX_DESIGN_MM)
+    {
+        return Err(OpenError::DesignTooLarge);
+    }
     Ok(LoadedDesign::from_design(file_name, Some(format), design))
 }
 

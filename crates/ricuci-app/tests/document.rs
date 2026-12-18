@@ -84,3 +84,42 @@ fn saving_gives_the_bytes_of_the_writer() {
         assert_eq!(saved, expected, "{format}");
     }
 }
+
+/// An EXP file of `records` stitches, each moving `dx` units (0.1 mm) right.
+fn exp_line(records: usize, dx: i8) -> Vec<u8> {
+    std::iter::repeat_n([dx as u8, 0u8], records)
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn designs_too_large_to_show_are_refused() {
+    // 1000 steps of 12.7 mm: 12.7 m wide (security review of P4, finding 1).
+    assert_eq!(
+        document::open("wide.exp", &exp_line(1_000, 127)).map(|d| d.format),
+        Err(OpenError::DesignTooLarge)
+    );
+    // More records than MAX_RECORDS in a 4 MB file (finding 2).
+    let many = exp_line(ricuci_formats::MAX_RECORDS + 1, 0);
+    assert_eq!(
+        document::open("many.exp", &many).map(|d| d.format),
+        Err(OpenError::DesignTooLarge)
+    );
+}
+
+#[test]
+fn a_far_design_is_centred_in_a_small_hoop() {
+    use ricuci_doc::machine::{Command, MachineDesign, Record};
+    // 10 mm of stitches 1.2 m from the origin (finding 1: the hoop used to
+    // grow with the distance from the origin).
+    let design = MachineDesign {
+        records: vec![
+            Record::new(12_000.0, 0.0, Command::Stitch),
+            Record::new(12_100.0, 0.0, Command::Stitch),
+        ],
+        ..MachineDesign::default()
+    };
+    let loaded = document::LoadedDesign::from_design("far.dst", Some(Format::Dst), design);
+    assert_eq!(loaded.hoop_mm, [100.0, 100.0]);
+    assert_eq!(loaded.offset_mm, [-1_205.0, 0.0]);
+}

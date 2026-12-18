@@ -12,7 +12,7 @@ fn main() -> eframe::Result {
 
     env_logger::init();
 
-    let options = StartOptions::from_args(std::env::args().skip(1));
+    let options = StartOptions::from_args(std::env::args_os().skip(1));
     let bench = options.bench.is_some();
 
     let mut native_options = eframe::NativeOptions {
