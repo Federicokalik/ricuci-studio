@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/color.ts (MIT, same
-// author), in turn a port of pyembroidery EmbThread.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/color.ts (MIT,
+// same author), in turn a port of pyembroidery EmbThread.py (MIT, see NOTICE).
 
 //! Colour distance and nearest chart colour.
 //!
-#![allow(dead_code)] // Used by format readers and writers as they are ported.
 
 use crate::charts::Chart;
 

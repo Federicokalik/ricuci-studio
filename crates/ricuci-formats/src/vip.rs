@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/vip.ts and packages/core/src/writers/vip.ts (MIT, same
-// author), in turn a port of pyembroidery the HUS/VIP command conventions (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/vip.ts and
+// packages/core/src/writers/vip.ts (MIT, same author), in turn a port of
+// pyembroidery the HUS/VIP command conventions (MIT, see NOTICE).
 
 //! VIP (Pfaff).
 use crate::{

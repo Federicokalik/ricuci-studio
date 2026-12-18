@@ -25,10 +25,8 @@ pub(crate) const DST: EncoderSettings = settings(121.0, false, true);
 pub(crate) const EXP: EncoderSettings = settings(127.0, true, true);
 /// JEF.
 pub(crate) const JEF: EncoderSettings = settings(127.0, true, true);
-/// PEC.
+/// PEC, and PES that embeds a PEC block.
 pub(crate) const PEC: EncoderSettings = settings(2047.0, true, true);
-/// PES: the same as PEC.
-pub(crate) const PES: EncoderSettings = PEC;
 /// VP3: jumps up to 320 mm, stitches up to 25.5 mm, no rounding.
 pub(crate) const VP3: EncoderSettings = EncoderSettings {
     max_stitch: 255.0,
@@ -39,7 +37,5 @@ pub(crate) const VP3: EncoderSettings = EncoderSettings {
 };
 /// XXX: signed 8-bit deltas with 0x7D–0x7F reserved for control codes.
 pub(crate) const XXX: EncoderSettings = settings(124.0, false, true);
-/// HUS: signed 8-bit delta streams.
+/// HUS, and VIP that shares its body: signed 8-bit delta streams.
 pub(crate) const HUS: EncoderSettings = settings(127.0, true, true);
-/// VIP: the same as HUS.
-pub(crate) const VIP: EncoderSettings = HUS;

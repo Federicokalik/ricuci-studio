@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/vp3.ts and packages/core/src/writers/vp3.ts (MIT, same
-// author), in turn a port of pyembroidery Vp3Reader.py and Vp3Writer.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/vp3.ts and
+// packages/core/src/writers/vp3.ts (MIT, same author), in turn a port of
+// pyembroidery Vp3Reader.py and Vp3Writer.py (MIT, see NOTICE).
 
 //! VP3 (Pfaff).
 use crate::{

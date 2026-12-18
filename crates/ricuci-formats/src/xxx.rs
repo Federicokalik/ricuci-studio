@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/xxx.ts and packages/core/src/writers/xxx.ts (MIT, same
-// author), in turn a port of pyembroidery XxxReader.py and XxxWriter.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/xxx.ts and
+// packages/core/src/writers/xxx.ts (MIT, same author), in turn a port of
+// pyembroidery XxxReader.py and XxxWriter.py (MIT, see NOTICE).
 
 //! XXX (Singer).
 use crate::binary::{ByteReader, ByteWriter, pyround};

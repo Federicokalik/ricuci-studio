@@ -94,7 +94,6 @@ fn shape(t: &Thread) -> (u32, String, Option<String>, Option<String>) {
 }
 
 #[test]
-#[ignore = "P3 W3: needs slice V (pes_v11) and slice B1 (PES reader)"]
 fn threads_come_from_the_v11_palette() {
     let mut failures = Vec::new();
     for (name, expected) in EXPECTED {
@@ -141,7 +140,6 @@ fn threads_come_from_the_v11_palette() {
 }
 
 #[test]
-#[ignore = "P3 W3: needs slice V (pes_v11) and slice B1 (PES reader)"]
 fn design_texts_come_from_the_header() {
     let meta = read(Format::Pes, &sample("01-meta.pes")).expect("01-meta");
     assert_eq!(

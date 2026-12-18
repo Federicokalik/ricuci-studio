@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/pes.ts and packages/core/src/writers/pes.ts (MIT, same
-// author), in turn a port of pyembroidery PesReader.py and PesWriter.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/pes.ts and
+// packages/core/src/writers/pes.ts (MIT, same author), in turn a port of
+// pyembroidery PesReader.py and PesWriter.py (MIT, see NOTICE).
 
 //! PES (Brother), up to v10; v11 threads come from `pes_v11`.
 use crate::binary::ByteReader;

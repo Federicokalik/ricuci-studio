@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/embcompress.ts (MIT, same
-// author), in turn a port of pyembroidery EmbCompress.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/embcompress.ts
+// (MIT, same author), in turn a port of pyembroidery EmbCompress.py (MIT, see
+// NOTICE).
 
 //! EmbCompress (Greg-Hus) decompressor, stored-block compressor and signed reinterpretations.
 //!
-#![allow(dead_code)] // Used by format readers and writers as they are ported.
 
 use crate::ReadError;
 
@@ -228,15 +228,6 @@ pub(crate) fn compress(data: &[u8]) -> Result<Vec<u8>, ReadError> {
     out.extend_from_slice(data);
     Ok(out)
 }
-/// Reinterpret the low byte as signed.
-pub(crate) const fn signed8(v: u8) -> i8 {
-    v as i8
-}
-/// Reinterpret the low word as signed.
-pub(crate) const fn signed16(v: u16) -> i16 {
-    v as i16
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,8 +243,6 @@ mod tests {
     #[test]
     fn invalid_and_signed() {
         assert!(compress(&vec![0; 65536]).is_err());
-        assert_eq!(signed8(255), -1);
-        assert_eq!(signed16(65535), -1);
         for data in [vec![255], vec![0, 0, 0, 0, 0, 0]] {
             let _ = expand(&data, None);
         }

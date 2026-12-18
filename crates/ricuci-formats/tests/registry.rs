@@ -37,7 +37,6 @@ fn names_resolve_like_the_converter() {
 
 /// `detect` gives the format the oracle detects on every corpus file.
 #[test]
-#[ignore = "P3 W3: needs the signatures of slices B1, B2 and B3"]
 fn detection_matches_the_oracle() {
     let corpus = Corpus::public();
     let mut failures = Vec::new();

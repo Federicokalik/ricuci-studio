@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/dst.ts and packages/core/src/writers/dst.ts (MIT, same
-// author), in turn a port of pyembroidery DstReader.py and DstWriter.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/dst.ts and
+// packages/core/src/writers/dst.ts (MIT, same author), in turn a port of
+// pyembroidery DstReader.py and DstWriter.py (MIT, see NOTICE).
 
 //! DST (Tajima).
 
@@ -154,7 +155,11 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
     let ax = last.x.trunc();
     let ay = -last.y.trunc();
     let header = format!(
-        "LA:{padded}\rST:{:>7}\rCO:{:>3}\r+X:{:>5}\r-X:{:>5}\r+Y:{:>5}\r-Y:{:>5}\rAX:{}{:>5}\rAY:{}{:>5}\rMX:+{:>5}\rMY:+{:>5}\rPD:******\r",
+        concat!(
+            "LA:{}\rST:{:>7}\rCO:{:>3}\r+X:{:>5}\r-X:{:>5}\r+Y:{:>5}\r",
+            "-Y:{:>5}\rAX:{}{:>5}\rAY:{}{:>5}\rMX:+{:>5}\rMY:+{:>5}\rPD:******\r",
+        ),
+        padded,
         n.records.len(),
         colors,
         max_x.abs().trunc(),

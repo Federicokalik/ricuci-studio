@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/shv.ts (MIT, same
-// author), in turn a port of pyembroidery ShvReader.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/shv.ts
+// (MIT, same author), in turn a port of pyembroidery ShvReader.py (MIT, see
+// NOTICE).
 
 //! SHV (Husqvarna Viking), read only.
 

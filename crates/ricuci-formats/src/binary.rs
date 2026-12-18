@@ -65,18 +65,6 @@ impl<'a> ByteReader<'a> {
         Self { data, pos: 0 }
     }
 
-    /// Length of the data.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    /// Whether the data is empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
     /// Position of the cursor. It can be past the end.
     #[must_use]
     pub const fn pos(&self) -> usize {
@@ -110,11 +98,6 @@ impl<'a> ByteReader<'a> {
         let v = *self.data.get(self.pos)?;
         self.pos += 1;
         Some(v)
-    }
-
-    /// One signed byte.
-    pub fn i8(&mut self) -> Option<i8> {
-        self.u8().map(|v| v as i8)
     }
 
     /// Little-endian `u16`. Like the converter, both bytes are attempted.
@@ -195,20 +178,6 @@ impl<'a> ByteReader<'a> {
     pub fn utf8(&mut self, n: usize) -> String {
         String::from_utf8_lossy(self.slice(n)).into_owned()
     }
-
-    /// `n` bytes as big-endian UTF-16 code units; an odd last byte is
-    /// ignored. Lone surrogates become U+FFFD (the converter keeps them in a
-    /// JavaScript string).
-    pub fn utf16be(&mut self, n: usize) -> String {
-        let units: Vec<u16> = self
-            .slice(n)
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_be_bytes(*pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-    }
 }
 
 /// Growable byte sink.
@@ -230,12 +199,6 @@ impl ByteWriter {
         self.buf.len()
     }
 
-    /// Whether nothing was written.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
     /// The written bytes.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
@@ -245,11 +208,6 @@ impl ByteWriter {
     /// Low 8 bits of `v` (JavaScript `v & 0xff`).
     pub fn u8(&mut self, v: i64) {
         self.buf.push(v as u8);
-    }
-
-    /// Same as [`Self::u8`].
-    pub fn i8(&mut self, v: i64) {
-        self.u8(v);
     }
 
     /// `data` as is.
@@ -311,12 +269,6 @@ impl ByteWriter {
     /// little-endian.
     pub fn f32le(&mut self, v: f64) {
         self.bytes(&(v as f32).to_le_bytes());
-    }
-
-    /// Overwrites the byte at `at` with the low 8 bits of `v`. Positions
-    /// past the end are ignored.
-    pub fn patch_u8(&mut self, at: usize, v: i64) {
-        self.patch(at, &[v as u8]);
     }
 
     /// Overwrites two bytes at `at`, little-endian.
@@ -415,8 +367,7 @@ mod tests {
     fn reader_decodes_signed_and_wide_values() {
         let data = [0xff, 0xfe, 0x80, 0x00, 0x00, 0x80, 0x01, 0x02, 0x03, 0x04];
         let mut r = ByteReader::new(&data);
-        assert_eq!(r.i8(), Some(-1));
-        assert_eq!(r.i8(), Some(-2));
+        r.skip(2);
         assert_eq!(r.i16le(), Some(0x0080));
         assert_eq!(r.i16be(), Some(0x0080));
         r.seek(6);
@@ -442,8 +393,6 @@ mod tests {
         assert_eq!(r.utf8(3), "abc");
         let mut bad = ByteReader::new(&[0x61, 0xff, 0x62]);
         assert_eq!(bad.utf8(3), "a\u{fffd}b");
-        let mut wide = ByteReader::new(&[0x00, 0x41, 0x00, 0xe8, 0x00]);
-        assert_eq!(wide.utf16be(5), "Aè");
     }
 
     #[test]

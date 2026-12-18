@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/zhs.ts and packages/core/src/writers/zhs.ts (MIT, same
-// author), in turn a port of pyembroidery ZhsReader.py (reader only) (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/zhs.ts and
+// packages/core/src/writers/zhs.ts (MIT, same author), in turn a port of
+// pyembroidery ZhsReader.py (reader only) (MIT, see NOTICE).
 
 //! ZHS (Zeng Hsing); the writer is original work of the converter.
 //!
@@ -126,11 +127,21 @@ pub(crate) fn read(data: &[u8]) -> Result<MachineDesign, ReadError> {
 pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Written, WriteError> {
     use crate::{Extents, TrimMode, UnsupportedReason as Reason, Warning, WarningCode};
     let fail = |reason| WriteError::Unsupported(reason);
+    // ZHS stores integer deltas. Fractional coordinates (VP3, PCS) are
+    // rounded to 0.1 mm first, with Python rounding like the other writers:
+    // the converter passes them on unrounded and its move loop may never
+    // reach the target. Integer coordinates are unchanged.
     let raw: Vec<Record> = design
         .records
         .iter()
-        .copied()
         .filter(|r| r.command != Command::End)
+        .map(|r| {
+            Record::new(
+                crate::binary::pyround(r.x),
+                crate::binary::pyround(r.y),
+                r.command,
+            )
+        })
         .collect();
     if raw.is_empty() {
         return Err(fail(Reason::Empty));
@@ -155,7 +166,15 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
         }
     }
     if dropped > 0 && options.trims == TrimMode::Drop {
-        warnings.push(Warning { code: WarningCode::TrimDropped, message: format!("{dropped} trim command(s) dropped: ZHS has no known trim record (the machine has no thread trimmer); floating threads between color blocks must be cut by hand. Use the pause-at-trims option to stop the machine at each mid-color trim instead.") });
+        warnings.push(Warning {
+            code: WarningCode::TrimDropped,
+            message: format!(
+                "{dropped} trim command(s) dropped: ZHS has no known trim record (the \
+                    machine has no thread trimmer); floating threads between color \
+                    blocks must be cut by hand. Use the pause-at-trims option to stop \
+                    the machine at each mid-color trim instead."
+            ),
+        });
     }
     let mut threads = design.threads.clone();
     crate::transforms::interpolate_stop_as_duplicate_color(&mut stitches, &mut threads);
@@ -174,7 +193,12 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
         .map(|i| threads.get(i).cloned().unwrap_or_default())
         .collect();
     if threads.len() < blocks.len() {
-        warnings.push(Warning { code: WarningCode::FillerThread, message: "The design has more color blocks than threads; missing colors were written as black.".into() });
+        warnings.push(Warning {
+            code: WarningCode::FillerThread,
+            message: "The design has more color blocks than threads; missing colors were \
+                    written as black."
+                .into(),
+        });
     }
     let mut palette: Vec<Thread> = Vec::new();
     let mut indices = Vec::new();
@@ -191,10 +215,12 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
     if palette.len() > 62 {
         return Err(fail(Reason::MultiColor));
     }
-    // Integer coordinates are needed for finite progress in the delta codec.
-    if stitches.iter().any(|r| {
-        r.x.fract() != 0.0 || r.y.fract() != 0.0 || r.x.abs() > 32767.0 || r.y.abs() > 32767.0
-    }) {
+    // Coordinates are integers here; the header and the delta codec need
+    // them inside the int16 range.
+    if stitches
+        .iter()
+        .any(|r| r.x.abs() > 32767.0 || r.y.abs() > 32767.0)
+    {
         return Err(fail(Reason::TooLarge));
     }
     fn adjust(v: i32) -> i32 {
@@ -243,7 +269,15 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
                 if *v == 63 || *v == -63 {
                     let old = *v;
                     *v = if old == 63 { 64 } else { -64 };
-                    warnings.push(Warning { code: WarningCode::Delta63Shifted, message: format!("A {axis} delta of {old} is not representable in ZHS and was written as {} (one stitch deviates by 0.1 mm; the rest of the design is unaffected).", *v) });
+                    warnings.push(Warning {
+                        code: WarningCode::Delta63Shifted,
+                        message: format!(
+                            "A {axis} delta of {old} is not representable in ZHS and was written \
+                                as {} (one stitch deviates by 0.1 mm; the rest of the design is \
+                                unaffected).",
+                            *v
+                        ),
+                    });
                 }
             }
             self.emit(2, dx, dy);
@@ -411,7 +445,12 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
     put16(&mut header, t + 9, stream.sx);
     put16(&mut header, t + 11, stream.sy);
     put16(&mut header, t + 13, (total - 2) as i32);
-    warnings.push(Warning { code: WarningCode::Metadata0x83Zeroed, message:"Output matches Artist Toolkit byte-for-byte except editor-metadata words (terminator row) that embroidery machines ignore.".into() });
+    warnings.push(Warning {
+        code: WarningCode::Metadata0x83Zeroed,
+        message: "Output matches Artist Toolkit byte-for-byte except editor-metadata \
+                words (terminator row) that embroidery machines ignore."
+            .into(),
+    });
     let mut p = header_start;
     header[p] = palette.len() as u8;
     p += 1;
@@ -533,5 +572,30 @@ mod tests {
             decoded.threads.iter().map(|t| t.rgb).collect::<Vec<_>>(),
             vec![0x123456, 0x123456]
         );
+    }
+
+    #[test]
+    fn fractional_coordinates_are_rounded_not_refused() {
+        let design = MachineDesign {
+            records: vec![
+                Record::new(0.0, 0.0, Command::Stitch),
+                Record::new(12.34, -5.5, Command::Stitch),
+                Record::new(30.5, 7.49, Command::Stitch),
+            ],
+            threads: vec![Thread::rgb(0x00aa00)],
+            ..MachineDesign::default()
+        };
+        let rounded = MachineDesign {
+            records: vec![
+                Record::new(0.0, 0.0, Command::Stitch),
+                Record::new(12.0, -6.0, Command::Stitch),
+                Record::new(30.0, 7.0, Command::Stitch),
+            ],
+            ..design.clone()
+        };
+        let options = WriteOptions::default();
+        let a = write(&design, &options).expect("fractional design");
+        let b = write(&rounded, &options).expect("rounded design");
+        assert_eq!(a.bytes, b.bytes);
     }
 }

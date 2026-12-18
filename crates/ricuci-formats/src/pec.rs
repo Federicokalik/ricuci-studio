@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/pec.ts and packages/core/src/writers/pec.ts (MIT, same
-// author), in turn a port of pyembroidery PecReader.py and PecWriter.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/pec.ts and
+// packages/core/src/writers/pec.ts (MIT, same author), in turn a port of
+// pyembroidery PecReader.py and PecWriter.py (MIT, see NOTICE).
 
 //! PEC (Brother).
 use crate::binary::ByteReader;

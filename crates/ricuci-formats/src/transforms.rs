@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/pattern-transforms.ts (MIT, same
-// author), in turn a port of pyembroidery EmbPattern.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/pattern-
+// transforms.ts (MIT, same author), in turn a port of pyembroidery
+// EmbPattern.py (MIT, see NOTICE).
 
 //! Post-read heuristics that pyembroidery applies (trims, stops, duplicate colours).
 //!
-#![allow(dead_code)] // Used by format readers and writers as they are ported.
 
 use crate::{Command, Record, Thread};
 
@@ -68,7 +68,8 @@ pub(crate) fn interpolate_trims(
     }
 }
 
-/// Convert stops into colour changes, duplicating the current thread. Missing threads stop processing.
+/// Convert stops into colour changes, duplicating the current thread.
+/// Missing threads stop processing.
 pub(crate) fn interpolate_stop_as_duplicate_color(
     records: &mut [Record],
     threads: &mut Vec<Thread>,

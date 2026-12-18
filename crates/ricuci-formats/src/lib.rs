@@ -27,18 +27,13 @@ use std::fmt;
 pub use ricuci_doc::machine::{Command, DesignInfo, Extents, Hoop, MachineDesign, Record, Thread};
 
 // Shared helpers with the semantics of the converter's TypeScript.
-#[allow(dead_code)] // Used by the format modules as they are ported (P3).
 pub(crate) mod binary;
 
-// Base modules of the port (slices A and K of the P3 plan). Until the format
-// modules use them, some items have no caller: the `allow` goes away in W3.
-#[allow(dead_code)]
+// Base modules of the port.
 mod charts;
 mod color;
 mod embcompress;
-#[allow(dead_code)]
 mod encoder;
-#[allow(dead_code)]
 mod settings;
 mod transforms;
 
@@ -55,7 +50,6 @@ mod pcs;
 mod pec;
 mod pec_graphics;
 mod pes;
-#[allow(dead_code)] // Called by the PES reader of slice B1.
 mod pes_v11;
 mod sew;
 mod shv;

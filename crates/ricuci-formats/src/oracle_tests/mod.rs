@@ -62,8 +62,6 @@ fn settings_match_the_oracle() {
         seen += 1;
     }
     assert_eq!(seen, 7);
-    assert_eq!(settings::PES, settings::PEC);
-    assert_eq!(settings::VIP, settings::HUS);
 }
 
 #[test]

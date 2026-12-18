@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/jef.ts and packages/core/src/writers/jef.ts (MIT, same
-// author), in turn a port of pyembroidery JefReader.py and JefWriter.py (MIT, see NOTICE).
+// Ported from the Ricuci converter v0.4.0, packages/core/src/readers/jef.ts and
+// packages/core/src/writers/jef.ts (MIT, same author), in turn a port of
+// pyembroidery JefReader.py and JefWriter.py (MIT, see NOTICE).
 
 //! JEF (Janome).
 //!
@@ -183,7 +184,15 @@ pub(crate) fn write(design: &MachineDesign, options: &WriteOptions) -> Result<Wr
         if let Some(found) = selected {
             code = found;
         } else {
-            warnings.push(Warning { code: WarningCode::HoopUnsupported, message: format!("JEF cannot declare a {}x{} mm hoop (stock Janome hoops only); keeping the size-based default.", f64::from(hoop.width)/10.0, f64::from(hoop.height)/10.0) });
+            warnings.push(Warning {
+                code: WarningCode::HoopUnsupported,
+                message: format!(
+                    "JEF cannot declare a {}x{} mm hoop (stock Janome hoops only); \
+                        keeping the size-based default.",
+                    f64::from(hoop.width) / 10.0,
+                    f64::from(hoop.height) / 10.0
+                ),
+            });
         }
     }
     w.u32le(i64::from(code));
