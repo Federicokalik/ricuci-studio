@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The thread charts and byte tables against `tests/golden/tables.txt`.
-//! Slice K removes the `#[ignore]` when the tables are transcribed.
+//! Transcribed by slice K of the P3 plan.
 
 use crate::charts::{Chart, hus, jef, pec, pec_blank, sew, shv, vip_table};
 
@@ -48,7 +48,6 @@ fn byte_lines(bytes: &[u8]) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "P3 slice K: chart transcription"]
 fn charts_match_the_oracle() {
     let lines = super::tables();
     for (name, chart) in [

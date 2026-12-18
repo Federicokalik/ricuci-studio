@@ -6,5 +6,401 @@
 
 use super::ChartThread;
 
-/// The chart, slot by slot. Slice K fills it from the converter.
-pub(crate) const SEW_THREADS: [Option<ChartThread>; 0] = [];
+/// The chart, slot by slot. Transcribed from the converter (P3 slice K).
+pub(crate) const SEW_THREADS: [Option<ChartThread>; 79] = [
+    Some(ChartThread {
+        rgb: 0x000000,
+        description: "Unknown",
+        catalog: "0",
+    }),
+    Some(ChartThread {
+        rgb: 0x000000,
+        description: "Black",
+        catalog: "1",
+    }),
+    Some(ChartThread {
+        rgb: 0xFFFFFF,
+        description: "White",
+        catalog: "2",
+    }),
+    Some(ChartThread {
+        rgb: 0xFFFF17,
+        description: "Sunflower",
+        catalog: "3",
+    }),
+    Some(ChartThread {
+        rgb: 0xFAA060,
+        description: "Hazel",
+        catalog: "4",
+    }),
+    Some(ChartThread {
+        rgb: 0x5C7649,
+        description: "Green Dust",
+        catalog: "5",
+    }),
+    Some(ChartThread {
+        rgb: 0x40C030,
+        description: "Green",
+        catalog: "6",
+    }),
+    Some(ChartThread {
+        rgb: 0x65C2C8,
+        description: "Sky",
+        catalog: "7",
+    }),
+    Some(ChartThread {
+        rgb: 0xAC80BE,
+        description: "Purple",
+        catalog: "8",
+    }),
+    Some(ChartThread {
+        rgb: 0xF5BCCB,
+        description: "Pink",
+        catalog: "9",
+    }),
+    Some(ChartThread {
+        rgb: 0xFF0000,
+        description: "Red",
+        catalog: "10",
+    }),
+    Some(ChartThread {
+        rgb: 0xC08000,
+        description: "Brown",
+        catalog: "11",
+    }),
+    Some(ChartThread {
+        rgb: 0x0000F0,
+        description: "Blue",
+        catalog: "12",
+    }),
+    Some(ChartThread {
+        rgb: 0xE4C35D,
+        description: "Gold",
+        catalog: "13",
+    }),
+    Some(ChartThread {
+        rgb: 0xA52A2A,
+        description: "Dark Brown",
+        catalog: "14",
+    }),
+    Some(ChartThread {
+        rgb: 0xD5B0D4,
+        description: "Pale Violet",
+        catalog: "15",
+    }),
+    Some(ChartThread {
+        rgb: 0xFCF294,
+        description: "Pale Yellow",
+        catalog: "16",
+    }),
+    Some(ChartThread {
+        rgb: 0xF0D0C0,
+        description: "Pale Pink",
+        catalog: "17",
+    }),
+    Some(ChartThread {
+        rgb: 0xFFC000,
+        description: "Peach",
+        catalog: "18",
+    }),
+    Some(ChartThread {
+        rgb: 0xC9A480,
+        description: "Beige",
+        catalog: "19",
+    }),
+    Some(ChartThread {
+        rgb: 0x9B3D4B,
+        description: "Wine Red",
+        catalog: "20",
+    }),
+    Some(ChartThread {
+        rgb: 0xA0B8CC,
+        description: "Pale Sky",
+        catalog: "21",
+    }),
+    Some(ChartThread {
+        rgb: 0x7FC21C,
+        description: "Yellow Green",
+        catalog: "22",
+    }),
+    Some(ChartThread {
+        rgb: 0xB9B9B9,
+        description: "Silver Grey",
+        catalog: "23",
+    }),
+    Some(ChartThread {
+        rgb: 0xA0A0A0,
+        description: "Grey",
+        catalog: "24",
+    }),
+    Some(ChartThread {
+        rgb: 0x98D6BD,
+        description: "Pale Aqua",
+        catalog: "25",
+    }),
+    Some(ChartThread {
+        rgb: 0xB8F0F0,
+        description: "Baby Blue",
+        catalog: "26",
+    }),
+    Some(ChartThread {
+        rgb: 0x368BA0,
+        description: "Powder Blue",
+        catalog: "27",
+    }),
+    Some(ChartThread {
+        rgb: 0x4F83AB,
+        description: "Bright Blue",
+        catalog: "28",
+    }),
+    Some(ChartThread {
+        rgb: 0x386A91,
+        description: "Slate Blue",
+        catalog: "29",
+    }),
+    Some(ChartThread {
+        rgb: 0x00206B,
+        description: "Nave Blue",
+        catalog: "30",
+    }),
+    Some(ChartThread {
+        rgb: 0xE5C5CA,
+        description: "Salmon Pink",
+        catalog: "31",
+    }),
+    Some(ChartThread {
+        rgb: 0xF9676B,
+        description: "Coral",
+        catalog: "32",
+    }),
+    Some(ChartThread {
+        rgb: 0xE3311F,
+        description: "Burnt Orange",
+        catalog: "33",
+    }),
+    Some(ChartThread {
+        rgb: 0xE2A188,
+        description: "Cinnamon",
+        catalog: "34",
+    }),
+    Some(ChartThread {
+        rgb: 0xB59474,
+        description: "Umber",
+        catalog: "35",
+    }),
+    Some(ChartThread {
+        rgb: 0xE4CF99,
+        description: "Blonde",
+        catalog: "36",
+    }),
+    Some(ChartThread {
+        rgb: 0xE1CB00,
+        description: "Sunflower",
+        catalog: "37",
+    }),
+    Some(ChartThread {
+        rgb: 0xE1ADD4,
+        description: "Orchid Pink",
+        catalog: "38",
+    }),
+    Some(ChartThread {
+        rgb: 0xC3007E,
+        description: "Peony Purple",
+        catalog: "39",
+    }),
+    Some(ChartThread {
+        rgb: 0x80004B,
+        description: "Burgundy",
+        catalog: "40",
+    }),
+    Some(ChartThread {
+        rgb: 0xA060B0,
+        description: "Royal Purple",
+        catalog: "41",
+    }),
+    Some(ChartThread {
+        rgb: 0xC04020,
+        description: "Cardinal Red",
+        catalog: "42",
+    }),
+    Some(ChartThread {
+        rgb: 0xCAE0C0,
+        description: "Opal Green",
+        catalog: "43",
+    }),
+    Some(ChartThread {
+        rgb: 0x899856,
+        description: "Moss Green",
+        catalog: "44",
+    }),
+    Some(ChartThread {
+        rgb: 0x00AA00,
+        description: "Meadow Green",
+        catalog: "45",
+    }),
+    Some(ChartThread {
+        rgb: 0x218A21,
+        description: "Dark Green",
+        catalog: "46",
+    }),
+    Some(ChartThread {
+        rgb: 0x5DAE94,
+        description: "Aquamarine",
+        catalog: "47",
+    }),
+    Some(ChartThread {
+        rgb: 0x4CBF8F,
+        description: "Emerald Green",
+        catalog: "48",
+    }),
+    Some(ChartThread {
+        rgb: 0x007772,
+        description: "Peacock Green",
+        catalog: "49",
+    }),
+    Some(ChartThread {
+        rgb: 0x707070,
+        description: "Dark Grey",
+        catalog: "50",
+    }),
+    Some(ChartThread {
+        rgb: 0xF2FFFF,
+        description: "Ivory White",
+        catalog: "51",
+    }),
+    Some(ChartThread {
+        rgb: 0xB15818,
+        description: "Hazel",
+        catalog: "52",
+    }),
+    Some(ChartThread {
+        rgb: 0xCB8A07,
+        description: "Toast",
+        catalog: "53",
+    }),
+    Some(ChartThread {
+        rgb: 0xF7927B,
+        description: "Salmon",
+        catalog: "54",
+    }),
+    Some(ChartThread {
+        rgb: 0x98692D,
+        description: "Cocoa Brown",
+        catalog: "55",
+    }),
+    Some(ChartThread {
+        rgb: 0xA27148,
+        description: "Sienna",
+        catalog: "56",
+    }),
+    Some(ChartThread {
+        rgb: 0x7B554A,
+        description: "Sepia",
+        catalog: "57",
+    }),
+    Some(ChartThread {
+        rgb: 0x4F3946,
+        description: "Dark Sepia",
+        catalog: "58",
+    }),
+    Some(ChartThread {
+        rgb: 0x523A97,
+        description: "Violet Blue",
+        catalog: "59",
+    }),
+    Some(ChartThread {
+        rgb: 0x0000A0,
+        description: "Blue Ink",
+        catalog: "60",
+    }),
+    Some(ChartThread {
+        rgb: 0x0096DE,
+        description: "Solar Blue",
+        catalog: "61",
+    }),
+    Some(ChartThread {
+        rgb: 0xB2DD53,
+        description: "Green Dust",
+        catalog: "62",
+    }),
+    Some(ChartThread {
+        rgb: 0xFA8FBB,
+        description: "Crimson",
+        catalog: "63",
+    }),
+    Some(ChartThread {
+        rgb: 0xDE649E,
+        description: "Floral Pink",
+        catalog: "64",
+    }),
+    Some(ChartThread {
+        rgb: 0xB55066,
+        description: "Wine",
+        catalog: "65",
+    }),
+    Some(ChartThread {
+        rgb: 0x5E5747,
+        description: "Olive Drab",
+        catalog: "66",
+    }),
+    Some(ChartThread {
+        rgb: 0x4C881F,
+        description: "Meadow",
+        catalog: "67",
+    }),
+    Some(ChartThread {
+        rgb: 0xE4DC79,
+        description: "Canary Yellow",
+        catalog: "68",
+    }),
+    Some(ChartThread {
+        rgb: 0xCB8A1A,
+        description: "Toast",
+        catalog: "69",
+    }),
+    Some(ChartThread {
+        rgb: 0xC6AA42,
+        description: "Beige",
+        catalog: "70",
+    }),
+    Some(ChartThread {
+        rgb: 0xECB02C,
+        description: "Honey Dew",
+        catalog: "71",
+    }),
+    Some(ChartThread {
+        rgb: 0xF88040,
+        description: "Tangerine",
+        catalog: "72",
+    }),
+    Some(ChartThread {
+        rgb: 0xFFE505,
+        description: "Ocean Blue",
+        catalog: "73",
+    }),
+    Some(ChartThread {
+        rgb: 0xFA7A7A,
+        description: "Sepia",
+        catalog: "74",
+    }),
+    Some(ChartThread {
+        rgb: 0x6BE000,
+        description: "Royal Purple",
+        catalog: "75",
+    }),
+    Some(ChartThread {
+        rgb: 0x386CAE,
+        description: "Yellow Ocher",
+        catalog: "76",
+    }),
+    Some(ChartThread {
+        rgb: 0xD0BAB0,
+        description: "Beige Grey",
+        catalog: "77",
+    }),
+    Some(ChartThread {
+        rgb: 0xE3BE81,
+        description: "Bamboo",
+        catalog: "78",
+    }),
+];
