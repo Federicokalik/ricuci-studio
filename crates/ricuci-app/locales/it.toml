@@ -17,10 +17,13 @@ theme_dark = "Scuro"
 
 [hoop]
 # Accessible name of the canvas with the empty hoop.
-canvas_label = "Telaio vuoto, 100 × 100 mm"
+canvas_label = "Telaio vuoto, {width} × {height} mm"
+# Accessible name of the canvas with an open design.
+canvas_label_design = "Telaio {width} × {height} mm, {file}, {stitches} punti"
 
 [status]
 hoop_size = "Telaio {width} × {height} mm"
+design = "{stitches} punti · {colors} colori"
 cursor = "X {x} mm · Y {y} mm"
 zoom = "{value} %"
 
@@ -32,3 +35,65 @@ fit = "Adatta al telaio"
 zoom_out_label = "−"
 zoom_in_label = "+"
 fit_label = "Adatta"
+# The three views of the stitches (ADR 0012): visible label and accessible name.
+realistic = "Realistica"
+stitches = "Punti"
+outlines = "Contorni"
+realistic_name = "Vista realistica"
+stitches_name = "Vista punti"
+outlines_name = "Vista contorni"
+
+[dev]
+# Name of the synthetic design of the frame-rate measurement.
+synthetic_name = "Prova da {count} punti"
+# Frame counter text and accessible name (development mode).
+frame_counter = "{fps} fps · {p95} ms · CPU {cpu} ms"
+frame_counter_name = "Contatore dei frame"
+
+[file]
+open = "Apri…"
+open_name = "Apri un ricamo"
+save_as = "Salva come…"
+save_as_name = "Salva in un altro formato"
+drop_hint = "Rilascia il file per aprirlo"
+filter_name = "Ricami"
+
+[message]
+opened = "Aperto {file}: {stitches} punti, {colors} colori."
+saved = "Salvato {file}."
+open_failed = "Non riesco ad aprire {file}: {reason}"
+save_failed = "Non riesco a salvare in {format}: {reason}"
+close = "Chiudi"
+
+[warning]
+delta_63_shifted = "Un punto si è spostato di 0,1 mm: ZHS non può scrivere quella distanza."
+metadata_0x83_zeroed = "Un dato dell'intestazione ZHS è stato azzerato."
+filler_thread = "Ci sono più blocchi colore che fili: è stato aggiunto un filo."
+color_quantized = "I colori sono diventati i più vicini della tabella fili del formato."
+hoop_fit_exceeded = "Il disegno è più grande del telaio del formato."
+hoop_unsupported = "Il formato non può indicare questo telaio."
+trim_dropped = "Il formato non registra i tagli: sono stati tolti."
+other = "Il formato ha cambiato il disegno."
+
+[error]
+unknown_format = "non riconosco il formato del file."
+too_large = "il file supera i 16 MB."
+design_too_large = "il disegno è troppo grande: più di 2 milioni di punti o più di 10 m di lato."
+bad_signature = "il contenuto non corrisponde al formato."
+truncated = "il file è incompleto."
+corrupt = "il file è danneggiato."
+not_readable = "Ricuci non legge questo formato."
+not_writable = "Ricuci non scrive questo formato."
+unsupported_empty = "il disegno non ha punti."
+unsupported_multi_color = "il formato ammette un solo colore."
+unsupported_trim = "il formato non ammette tagli."
+unsupported_jump = "il formato non ammette salti."
+unsupported_stop = "il formato non ammette soste."
+unsupported_delta_range = "uno spostamento è più lungo di quanto il formato possa scrivere."
+unsupported_too_many_records = "il disegno ha più punti di quanti il formato ne conti."
+unsupported_too_large = "il disegno è più grande di quanto il formato possa scrivere."
+invalid_option = "un'opzione di salvataggio non è valida."
+non_finite = "il disegno ha coordinate non valide."
+disk_read = "non riesco a leggere il file dal disco."
+disk_write = "non riesco a scrivere il file sul disco."
+other = "errore sconosciuto."

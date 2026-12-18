@@ -18,7 +18,7 @@ fn harness() -> Harness<'static, RicuciApp> {
     // The harness owns the context the app draws in, and it only exists once the
     // builder runs: install fonts and colours there before the first frame.
     let bootstrap = egui::Context::default();
-    let app = RicuciApp::new(&bootstrap, StartOptions::default());
+    let app = RicuciApp::new(&bootstrap, StartOptions::default(), None);
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1000.0, 700.0))
         .with_max_steps(16)
@@ -26,6 +26,11 @@ fn harness() -> Harness<'static, RicuciApp> {
         .build_ui_state(|ui, app: &mut RicuciApp| app.show(ui), app);
     harness.run();
     harness
+}
+
+/// Accessible name of the canvas with the empty hoop.
+fn canvas_name() -> String {
+    ricuci_app::canvas::canvas_label(ricuci_app::canvas::DEFAULT_HOOP_MM)
 }
 
 /// «Telaio 100 × 100 mm», from the catalogue and the size of the hoop.
@@ -36,6 +41,7 @@ fn hoop_size_label() -> String {
 #[test]
 fn the_controls_have_accessible_names() {
     let harness = harness();
+    let canvas = canvas_name();
 
     for name in [
         tr("header.document_name"),
@@ -44,7 +50,7 @@ fn the_controls_have_accessible_names() {
         tr("view.zoom_out"),
         tr("view.zoom_in"),
         tr("view.fit"),
-        tr("hoop.canvas_label"),
+        canvas.as_str(),
     ] {
         let node = harness.get_by_label(name);
         let accessible = node.accesskit_node();
@@ -165,7 +171,7 @@ fn cursor_label(harness: &Harness<'static, RicuciApp>) -> String {
 #[test]
 fn ctrl_wheel_zooms_about_the_pointer() {
     let mut harness = harness();
-    let canvas = harness.get_by_label(tr("hoop.canvas_label")).rect();
+    let canvas = harness.get_by_label(&canvas_name()).rect();
     let pointer = canvas.center() + egui::vec2(120.0, -80.0);
     let zoom = harness.state().zoom_percent();
 
@@ -202,10 +208,7 @@ fn ctrl_wheel_zooms_about_the_pointer() {
 #[test]
 fn middle_drag_pans_the_hoop() {
     let mut harness = harness();
-    let centre = harness
-        .get_by_label(tr("hoop.canvas_label"))
-        .rect()
-        .center();
+    let centre = harness.get_by_label(&canvas_name()).rect().center();
 
     harness.hover_at(centre);
     harness.run();
@@ -254,7 +257,7 @@ fn the_switch_changes_the_theme_of_the_context() {
 fn the_canvas_fills_the_space_between_the_two_bars() {
     let harness = harness();
     let field = harness.get_by_label(tr("header.document_name")).rect();
-    let canvas = harness.get_by_label(tr("hoop.canvas_label")).rect();
+    let canvas = harness.get_by_label(&canvas_name()).rect();
     let fit = harness.get_by_label(tr("view.fit")).rect();
 
     assert!(
@@ -274,7 +277,7 @@ fn the_canvas_fills_the_space_between_the_two_bars() {
 #[test]
 fn the_pointer_position_is_shown_in_millimetres() {
     let mut harness = harness();
-    let canvas = harness.get_by_label(tr("hoop.canvas_label")).rect();
+    let canvas = harness.get_by_label(&canvas_name()).rect();
 
     harness.hover_at(canvas.center());
     harness.run();

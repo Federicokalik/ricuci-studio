@@ -7,33 +7,43 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
+    use eframe::wgpu;
     use ricuci_app::{RicuciApp, StartOptions, i18n::tr};
 
     env_logger::init();
 
-    let smoke = std::env::args().skip(1).any(|arg| arg == "--smoke");
-    let options = StartOptions {
-        smoke_frames: smoke.then_some(RicuciApp::SMOKE_FRAMES),
-    };
+    let options = StartOptions::from_args(std::env::args_os().skip(1));
+    let bench = options.bench.is_some();
 
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(tr("app.title"))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
     };
+    if bench {
+        // The measurement runs without vsync (ADR 0012, point 7).
+        native_options.wgpu_options.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
+    }
 
     eframe::run_native(
         tr("app.title"),
         native_options,
-        Box::new(move |cc| Ok(Box::new(RicuciApp::new(&cc.egui_ctx, options)))),
+        Box::new(move |cc| {
+            Ok(Box::new(RicuciApp::new(
+                &cc.egui_ctx,
+                options,
+                cc.wgpu_render_state.as_ref(),
+            )))
+        }),
     )
 }
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
     use eframe::wasm_bindgen::JsCast as _;
+    use ricuci_app::app::parse_query;
     use ricuci_app::{RicuciApp, StartOptions, i18n::tr};
 
     /// Id of the canvas in `web/index.html`.
@@ -41,7 +51,21 @@ fn main() {
 
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
 
-    wasm_bindgen_futures::spawn_local(async {
+    let search = eframe::web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .unwrap_or_default();
+    let query = parse_query(&search);
+    let options = StartOptions::from_query(&search);
+
+    let mut web_options = eframe::WebOptions::default();
+    if query.gl
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
+            &mut web_options.wgpu_options.wgpu_setup
+    {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+    }
+
+    wasm_bindgen_futures::spawn_local(async move {
         let Some(document) = eframe::web_sys::window().and_then(|w| w.document()) else {
             log::error!("no document");
             return;
@@ -57,11 +81,12 @@ fn main() {
         let result = eframe::WebRunner::new()
             .start(
                 canvas,
-                eframe::WebOptions::default(),
-                Box::new(|cc| {
+                web_options,
+                Box::new(move |cc| {
                     Ok(Box::new(RicuciApp::new(
                         &cc.egui_ctx,
-                        StartOptions::default(),
+                        options,
+                        cc.wgpu_render_state.as_ref(),
                     )))
                 }),
             )

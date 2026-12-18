@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The stitch renderer: a wgpu paint callback inside the egui render pass
+//! (ADR 0003, ADR 0012).
+//!
+//! - **One pipeline, one call.** Every [`SegmentInstance`] of the mesh is one
+//!   instance of the vertex buffer. The vertex shader expands it into six
+//!   vertices for the segment and, for the needle points of the Punti view,
+//!   six more for the dot at `b`: `draw(0..12, 0..n)` draws the whole design.
+//!   The dot vertices collapse off screen when the view or the segment does
+//!   not ask for a dot, so a second draw and a second uniform are not needed.
+//! - **Upload once per generation.** The callback holds the mesh and the
+//!   design generation; `prepare` rebuilds the instance buffer only when the
+//!   generation changes and checks `max_buffer_size` first. Every frame only
+//!   writes the 64-byte uniform.
+//! - **WebGL2 only.** Vertex buffer per instance, one uniform buffer, no
+//!   storage buffer, no compute, no push constants (ADR 0012, point 1). The
+//!   uniform is four aligned `vec4` values.
+//! - **Colours.** Instance colours and the theme's `ink2` are sRGB like egui.
+//!   The pipeline selects `fs_main_linear_framebuffer` on an sRGB target and
+//!   converts to linear in the shader, as egui-wgpu does; on a gamma target
+//!   `fs_main_gamma_framebuffer` writes the values as they are.
+
+use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
+
+use eframe::egui::epaint::PaintCallbackInfo;
+use eframe::egui::{Color32, Rect};
+use eframe::egui_wgpu::wgpu::util::{BufferInitDescriptor, DeviceExt as _};
+use eframe::egui_wgpu::wgpu::{
+    self, BlendComponent, BlendFactor, BlendOperation, BlendState, BufferUsages, ColorTargetState,
+    ColorWrites, CommandBuffer, MultisampleState, PipelineCompilationOptions,
+    PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, RenderPass,
+    RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, VertexState,
+    VertexStepMode,
+};
+use eframe::egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
+
+use crate::camera::Camera;
+use crate::mesh::{self, SegmentInstance, StitchMesh};
+use crate::view::ViewMode;
+
+/// Size of the uniform block on both sides, in bytes.
+const UNIFORM_BYTES: usize = 64;
+/// Vertices emitted for each instance: 6 for the segment, 6 for the dot.
+const VERTICES_PER_INSTANCE: u32 = 12;
+
+/// Name of the wgpu backend of the adapter, lowercase, or `"unknown"` before
+/// [`install`]. The benchmark line uses it.
+static BACKEND: OnceLock<String> = OnceLock::new();
+
+/// The backend of the adapter that [`install`] saw: `"vulkan"`, `"dx12"`,
+/// `"gl"`, `"browserwebgpu"`, …, or `"unknown"` before installation.
+#[must_use]
+pub fn backend_name() -> &'static str {
+    BACKEND.get().map_or("unknown", String::as_str)
+}
+
+/// The uniform written every frame: four aligned `vec4` values, matching the
+/// WGSL struct in `stitches.wgsl`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Uniforms {
+    /// `x`, `y`: size of the callback rectangle in points; `z`: one physical
+    /// pixel in points (`1 / pixels_per_point`); `w`: unused.
+    viewport: [f32; 4],
+    /// `x`, `y`: camera centre in model millimetres; `z`: points per
+    /// millimetre; `w`: unused.
+    camera: [f32; 4],
+    /// `x`: view mode (`ViewMode::shader_mode`); rest unused.
+    mode: [u32; 4],
+    /// The theme's `ink2` colour of dashed jumps, sRGB normalised.
+    ink2: [f32; 4],
+}
+
+impl Uniforms {
+    /// Little-endian bytes in the order of the WGSL struct.
+    #[must_use]
+    fn to_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(UNIFORM_BYTES);
+        for v in self.viewport {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.camera {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.mode {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in self.ink2 {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Maps a model point (millimetres, y up) to callback-local points (origin at
+/// the top-left of the callback rectangle, y down). The shader applies the
+/// same formula; the unit test compares it with [`Camera::to_screen`].
+#[cfg(test)]
+fn project_local(
+    model: [f32; 2],
+    viewport_size_pt: [f32; 2],
+    camera_center: [f32; 2],
+    points_per_mm: f32,
+) -> [f32; 2] {
+    let dx = model[0] - camera_center[0];
+    let dy = camera_center[1] - model[1];
+    [
+        viewport_size_pt[0] * 0.5 + dx * points_per_mm,
+        viewport_size_pt[1] * 0.5 + dy * points_per_mm,
+    ]
+}
+
+/// A paint callback that draws one design's mesh in the current view.
+pub struct StitchCallback {
+    /// Generation of the design, to upload its mesh once.
+    generation: u64,
+    /// The mesh of the design, shared with the document.
+    mesh: Arc<StitchMesh>,
+    /// Instances to draw.
+    instances: u32,
+    /// Uniform of the frame.
+    uniforms: Uniforms,
+}
+
+impl StitchCallback {
+    /// The callback of `mesh` for one frame: `viewport` is the rectangle of
+    /// the canvas in points, `camera` the view, `pixels_per_point` the scale
+    /// of the screen and `ink2` the theme colour of the dashed jumps.
+    #[must_use]
+    pub fn new(
+        generation: u64,
+        mesh: Arc<StitchMesh>,
+        view: ViewMode,
+        camera: &Camera,
+        viewport: Rect,
+        pixels_per_point: f32,
+        ink2: Color32,
+    ) -> Self {
+        let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            pixels_per_point
+        } else {
+            1.0
+        };
+        let [r, g, b, a] = ink2.to_srgba_unmultiplied();
+        let uniforms = Uniforms {
+            viewport: [viewport.width(), viewport.height(), 1.0 / ppp, 0.0],
+            camera: [
+                camera.center().x,
+                camera.center().y,
+                camera.points_per_mm(),
+                0.0,
+            ],
+            mode: [view.shader_mode(), 0, 0, 0],
+            ink2: [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(a) / 255.0,
+            ],
+        };
+        let instances = u32::try_from(mesh.instances.len()).unwrap_or(u32::MAX);
+        Self {
+            generation,
+            mesh,
+            instances,
+            uniforms,
+        }
+    }
+}
+
+/// Resources installed once in `render.renderer.callback_resources`.
+struct StitchResources {
+    pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    /// Generation whose mesh is in `instance_buffer` (or failed to fit).
+    uploaded_generation: Option<u64>,
+    instance_buffer: Option<wgpu::Buffer>,
+    instance_count: u32,
+}
+
+/// Creates the pipeline and stores it in the callback resources of `render`.
+///
+/// [`crate::RicuciApp::new`] calls it once when the app runs on wgpu. Without
+/// it (interface tests) the paint callback draws nothing.
+pub fn install(render: &RenderState) {
+    let _ = BACKEND.set(format!("{:?}", render.adapter.get_info().backend).to_ascii_lowercase());
+
+    let device = &render.device;
+    let target_format = render.target_format;
+
+    // A GPU error (out of memory, a lost device) is logged instead of ending
+    // the app: wgpu's default handler panics, and egui-wgpu installs none.
+    device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
+        log::error!("wgpu error: {error}");
+    }));
+
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("ricuci_stitches"),
+        source: ShaderSource::Wgsl(Cow::Borrowed(include_str!("stitches.wgsl"))),
+    });
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ricuci_stitches_bind_group_layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                has_dynamic_offset: false,
+                ty: wgpu::BufferBindingType::Uniform,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+
+    let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ricuci_stitches_uniform"),
+        size: UNIFORM_BYTES as u64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ricuci_stitches_bind_group"),
+        layout: &bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform_buffer.as_entire_binding(),
+        }],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("ricuci_stitches_pipeline_layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+        0 => Float32x2, // a
+        1 => Float32x2, // b
+        2 => Unorm8x4,  // rgba
+        3 => Uint32,    // kind
+    ];
+    let vertex_buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: SegmentInstance::BYTES as u64,
+        step_mode: VertexStepMode::Instance,
+        attributes: &ATTRIBUTES,
+    })];
+
+    let blend = BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::SrcAlpha,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+    };
+    let fragment_entry = if target_format.is_srgb() {
+        "fs_main_linear_framebuffer"
+    } else {
+        "fs_main_gamma_framebuffer"
+    };
+
+    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("ricuci_stitches_pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &vertex_buffers,
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..PrimitiveState::default()
+        },
+        depth_stencil: None,
+        multisample: MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some(fragment_entry),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format: target_format,
+                blend: Some(blend),
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let resources = StitchResources {
+        pipeline,
+        uniform_buffer,
+        bind_group,
+        uploaded_generation: None,
+        instance_buffer: None,
+        instance_count: 0,
+    };
+    render.renderer.write().callback_resources.insert(resources);
+}
+
+impl CallbackTrait for StitchCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut CallbackResources,
+    ) -> Vec<CommandBuffer> {
+        let Some(resources) = callback_resources.get_mut::<StitchResources>() else {
+            return Vec::new();
+        };
+
+        if resources.uploaded_generation != Some(self.generation) {
+            resources.uploaded_generation = Some(self.generation);
+            resources.instance_buffer = None;
+            resources.instance_count = 0;
+
+            if self.instances > 0 && !self.mesh.instances.is_empty() {
+                let bytes = mesh::to_bytes(&self.mesh.instances);
+                let size = bytes.len() as u64;
+                let max_buffer_size = device.limits().max_buffer_size;
+                if size > max_buffer_size {
+                    log::warn!(
+                        "stitch mesh of {} instances ({size} bytes) exceeds max_buffer_size {max_buffer_size}; not drawn",
+                        self.instances
+                    );
+                } else {
+                    let buffer = device.create_buffer_init(&BufferInitDescriptor {
+                        label: Some("ricuci_stitch_instances"),
+                        contents: &bytes,
+                        usage: BufferUsages::VERTEX,
+                    });
+                    resources.instance_buffer = Some(buffer);
+                    resources.instance_count = self.instances;
+                }
+            }
+        }
+
+        queue.write_buffer(&resources.uniform_buffer, 0, &self.uniforms.to_bytes());
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: PaintCallbackInfo,
+        render_pass: &mut RenderPass<'static>,
+        callback_resources: &CallbackResources,
+    ) {
+        let Some(resources) = callback_resources.get::<StitchResources>() else {
+            return;
+        };
+        let Some(buffer) = resources.instance_buffer.as_ref() else {
+            return;
+        };
+        let count = resources.instance_count;
+        if count == 0 {
+            return;
+        }
+        render_pass.set_pipeline(&resources.pipeline);
+        render_pass.set_bind_group(0, &resources.bind_group, &[]);
+        render_pass.set_vertex_buffer(0, buffer.slice(..));
+        render_pass.draw(0..VERTICES_PER_INSTANCE, 0..count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Pos2, Vec2};
+
+    #[test]
+    fn the_cpu_projection_matches_the_camera() {
+        let mut camera = Camera::new();
+        camera.set_zoom(2.5);
+        camera.set_center(Vec2::new(12.0, -8.0));
+        let viewport = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(800.0, 600.0));
+        let size = [viewport.width(), viewport.height()];
+        let center = [camera.center().x, camera.center().y];
+        let scale = camera.points_per_mm();
+
+        for model in [
+            [0.0, 0.0],
+            [50.0, 50.0],
+            [-50.0, -50.0],
+            [12.5, -3.0],
+            [123.25, -45.75],
+        ] {
+            let ours = project_local(model, size, center, scale);
+            let expected =
+                camera.to_screen(Vec2::new(model[0], model[1]), viewport) - viewport.min.to_vec2();
+            assert!(
+                (ours[0] - expected.x).abs() < 1e-3 && (ours[1] - expected.y).abs() < 1e-3,
+                "{model:?}: {ours:?} vs {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_uniform_bytes_match_the_wgsl_layout() {
+        let uniforms = Uniforms {
+            viewport: [1.0, 2.0, 3.0, 4.0],
+            camera: [5.0, 6.0, 7.0, 8.0],
+            mode: [0, 1, 2, 3],
+            ink2: [0.1, 0.2, 0.3, 0.4],
+        };
+        let bytes = uniforms.to_bytes();
+        assert_eq!(bytes.len(), UNIFORM_BYTES);
+        assert_eq!(&bytes[0..4], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[48..52], &0.1f32.to_le_bytes());
+    }
+}

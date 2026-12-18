@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Opening and saving machine files from bytes (ADR 0012, point 6).
+//!
+//! The samples come from the public corpus of `ricuci-formats`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::PathBuf;
+
+use ricuci_app::document::{self, OpenError};
+use ricuci_app::mesh;
+use ricuci_formats::{Format, TrimMode, WRITABLE, WriteOptions};
+
+/// A file of the public corpus of `ricuci-formats`.
+fn corpus(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../ricuci-formats/tests/corpus/ts")
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+}
+
+/// The three formats of the DoD, with their stitch count in the golden files.
+const SAMPLES: [(&str, Format, usize); 3] = [
+    ("lobster.pes", Format::Pes, 9_302),
+    ("octopus.dst", Format::Dst, 30_939),
+    ("unicorn-6x10.jef", Format::Jef, 38_967),
+];
+
+#[test]
+fn pes_dst_and_jef_open_with_their_stitches() {
+    for (name, format, stitches) in SAMPLES {
+        let bytes = corpus(name);
+        let loaded = document::open(name, &bytes).unwrap();
+        assert_eq!(loaded.file_name, name);
+        assert_eq!(loaded.format, Some(format), "{name}");
+        assert_eq!(loaded.mesh.stats.stitches, stitches, "{name}");
+        let expected = mesh::build(&ricuci_formats::read(format, &bytes).unwrap());
+        assert_eq!(*loaded.mesh, expected, "{name}");
+    }
+}
+
+#[test]
+fn the_content_decides_when_the_extension_does_not() {
+    // PES has a signature: a wrong extension still opens it.
+    let loaded = document::open("lobster.bin", &corpus("lobster.pes")).unwrap();
+    assert_eq!(loaded.format, Some(Format::Pes));
+    // DST has none: without its extension it is unknown.
+    assert_eq!(
+        document::open("octopus", &corpus("octopus.dst")).map(|d| d.format),
+        Err(OpenError::UnknownFormat)
+    );
+}
+
+#[test]
+fn bad_files_give_an_error() {
+    let too_large = vec![0u8; ricuci_formats::MAX_INPUT_LEN + 1];
+    assert_eq!(
+        document::open("big.dst", &too_large).map(|d| d.format),
+        Err(OpenError::TooLarge)
+    );
+    assert!(matches!(
+        document::open("short.pes", b"#PES0001"),
+        Err(OpenError::Read(_))
+    ));
+}
+
+#[test]
+fn saving_gives_the_bytes_of_the_writer() {
+    let loaded = document::open("unicorn-6x10.jef", &corpus("unicorn-6x10.jef")).unwrap();
+    let date = "20261218120000";
+    for format in WRITABLE {
+        let saved = document::save(&loaded, format, "Unicorno", date);
+        let expected = ricuci_formats::write(
+            format,
+            &loaded.design,
+            &WriteOptions {
+                label: Some("Unicorno".to_owned()),
+                date: Some(date.to_owned()),
+                hoop: None,
+                trims: TrimMode::default(),
+            },
+        );
+        assert_eq!(saved, expected, "{format}");
+    }
+}
+
+/// An EXP file of `records` stitches, each moving `dx` units (0.1 mm) right.
+fn exp_line(records: usize, dx: i8) -> Vec<u8> {
+    std::iter::repeat_n([dx as u8, 0u8], records)
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn designs_too_large_to_show_are_refused() {
+    // 1000 steps of 12.7 mm: 12.7 m wide (security review of P4, finding 1).
+    assert_eq!(
+        document::open("wide.exp", &exp_line(1_000, 127)).map(|d| d.format),
+        Err(OpenError::DesignTooLarge)
+    );
+    // More records than MAX_RECORDS in a 4 MB file (finding 2).
+    let many = exp_line(ricuci_formats::MAX_RECORDS + 1, 0);
+    assert_eq!(
+        document::open("many.exp", &many).map(|d| d.format),
+        Err(OpenError::DesignTooLarge)
+    );
+}
+
+#[test]
+fn a_far_design_is_centred_in_a_small_hoop() {
+    use ricuci_doc::machine::{Command, MachineDesign, Record};
+    // 10 mm of stitches 1.2 m from the origin (finding 1: the hoop used to
+    // grow with the distance from the origin).
+    let design = MachineDesign {
+        records: vec![
+            Record::new(12_000.0, 0.0, Command::Stitch),
+            Record::new(12_100.0, 0.0, Command::Stitch),
+        ],
+        ..MachineDesign::default()
+    };
+    let loaded = document::LoadedDesign::from_design("far.dst", Some(Format::Dst), design);
+    assert_eq!(loaded.hoop_mm, [100.0, 100.0]);
+    assert_eq!(loaded.offset_mm, [-1_205.0, 0.0]);
+}

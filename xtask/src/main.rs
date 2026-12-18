@@ -9,12 +9,14 @@
 //! - `spdx`: licence header in every Rust source file;
 //! - `wasm`: web bundle with trunk, in `dist/`;
 //! - `smoke`: starts the native app, which closes itself after a few frames.
+//! - `bench [--runs N] [file]`: repeats the frame-rate measurement of the app (release, no vsync) and prints a table.
 //! - `preview`: SVG of the stitch engine cases next to the PE-DESIGN samples, in `target/preview/`.
 //! - `preview-formats [<dir>]`: SVG of the machine files read by `ricuci-formats` next to the TS oracle, in `target/preview/formats/`.
 //! - `convert <in> <out> [--date YYYYMMDDHHmmss] [--label <text>]`: converts a machine file to another format.
 //! - `oracle`: checkout of the pinned TypeScript converter in `target/oracle/` (ADR 0011);
 //! - `golden [--private <dir>]`: golden files of `ricuci-formats` from the oracle.
 
+mod bench;
 mod boundaries;
 mod clean_room;
 mod convert;
@@ -31,7 +33,7 @@ mod wasm;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | preview | preview-formats | convert | oracle | golden>";
+const USAGE: &str = "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | bench | preview | preview-formats | convert | oracle | golden>";
 
 fn main() -> ExitCode {
     let root = workspace_root();
@@ -43,6 +45,10 @@ fn main() -> ExitCode {
         "spdx" => spdx::run(&root),
         "wasm" => wasm::run(&root),
         "smoke" => smoke::run(&root),
+        "bench" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            bench::run(&root, &rest)
+        }
         "preview" => preview::run(&root),
         "preview-formats" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();

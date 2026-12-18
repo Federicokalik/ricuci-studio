@@ -32,3 +32,4 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0009](0009-toolchain-e-dipendenze.md) | Toolchain e dipendenze fissate | Accettato |
 | [0010](0010-aritmetica-deterministica.md) | Aritmetica deterministica nel motore di punti | Accettato |
 | [0011](0011-formati-macchina.md) | Formati macchina: contratto, oracolo e attribuzioni | Accettato |
+| [0012](0012-anteprima-punti-e-file.md) | Anteprima dei punti con wgpu e file nell'app | Accettato |

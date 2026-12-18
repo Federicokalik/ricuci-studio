@@ -52,7 +52,9 @@ fn used_keys() -> (BTreeSet<String>, Vec<String>) {
         let bytes = code.as_bytes();
         let mut i = 0;
         while i < code.len() {
-            let Some(call) = CALLS.iter().find(|c| code[i..].starts_with(*c)) else {
+            // Compare bytes: `i` may sit inside a multi-byte character of a
+            // comment or a string, where `code[i..]` would panic.
+            let Some(call) = CALLS.iter().find(|c| bytes[i..].starts_with(c.as_bytes())) else {
                 i += 1;
                 continue;
             };
