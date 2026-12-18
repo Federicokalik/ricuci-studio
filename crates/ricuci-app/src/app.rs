@@ -501,9 +501,17 @@ impl RicuciApp {
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             let color = if message.error { p.err } else { p.ink };
-                            ui.label(RichText::new(message.text.as_str()).color(color));
+                            // One line per sentence: the area at the bottom of the
+                            // canvas would otherwise wrap them in a narrow column.
+                            ui.add(
+                                egui::Label::new(RichText::new(message.text.as_str()).color(color))
+                                    .extend(),
+                            );
                             for line in &message.warnings {
-                                ui.label(RichText::new(line.as_str()).color(p.ink));
+                                ui.add(
+                                    egui::Label::new(RichText::new(line.as_str()).color(p.ink))
+                                        .extend(),
+                                );
                             }
                             if message.persistent()
                                 && ui.add(theme::small_button(tr("message.close"))).clicked()
