@@ -4287,6 +4287,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "cargo_metadata",
+ "ricuci-doc",
+ "ricuci-formats",
  "ricuci-geom",
  "ricuci-stitch",
 ]
