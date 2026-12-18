@@ -53,6 +53,10 @@ const OVERLAY_MARGIN_PT: f32 = 12.0;
 const BENCH_ZOOM_PERIOD_S: f64 = 3.0;
 /// Period of the orbit of the benchmark camera, in seconds.
 const BENCH_ORBIT_PERIOD_S: f64 = 4.0;
+/// A zoom step smaller than this (natural logarithm of the factor) is a
+/// continuous gesture, as a trackpad pinch: it applies at once. Larger steps,
+/// as a mouse wheel notch, are eased.
+const CONTINUOUS_ZOOM_LN: f32 = 0.03;
 
 /// State of the canvas that lives across frames.
 #[derive(Debug)]
@@ -196,7 +200,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
     }
 
     // Before painting, so that the frame shows the view the input just asked for.
-    interact(ui, &mut state.camera, &response, viewport);
+    interact(ui, &mut state.camera, &response, viewport, smooth_zoom(ui));
+    // The smooth zoom of the wheel, the buttons and «Adatta».
+    if state.camera.step(time) {
+        ui.ctx().request_repaint();
+    }
 
     // 1, 2, 3 switch the view unless a text field has the focus.
     if state.bench.is_none() && !ui.ctx().egui_wants_keyboard_input() {
@@ -235,11 +243,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
     let counter_visible = state.show_counter && (scene.dev || state.bench.is_some());
     if counter_visible {
         state.frame_stats.push(time, scene.cpu_s);
-        if state.bench.is_some() {
+        if state.bench.is_some() || scene.cpu_s.is_some() {
+            // Every frame, so that the counter measures what the screen can
+            // show. `cpu_s` is only known under eframe: the interface tests,
+            // which wait for the app to stop repainting, keep the slower pace.
             ui.ctx().request_repaint();
         } else {
-            // A continuous repaint in development, without starving the event
-            // loop: the next frame comes about 60 times a second.
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -252,11 +261,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
         if let Some(design) = scene.design
             && !design.mesh.instances.is_empty()
         {
+            // The design is shown centred in its hoop: moving the camera the
+            // other way moves the stitches by `offset_mm`.
+            let mut camera = state.camera;
+            camera.set_center(
+                camera.center() - Vec2::new(design.offset_mm[0] as f32, design.offset_mm[1] as f32),
+            );
             let callback = StitchCallback::new(
                 design.generation,
                 Arc::clone(&design.mesh),
                 state.view,
-                &state.camera,
+                &camera,
                 viewport,
                 ui.ctx().pixels_per_point(),
                 palette.ink2,
@@ -319,18 +334,10 @@ fn apply_bench_camera(camera: &mut Camera, view_time: f64, viewport: Rect, scene
     let zoom_factor = (2.5 - 1.5 * zoom_phase.cos()) as f32;
     let orbit = std::f64::consts::TAU * t / BENCH_ORBIT_PERIOD_S;
 
-    let design_center = scene
-        .design
-        .and_then(|design| design.mesh.bounds_mm)
-        .map_or(Vec2::ZERO, |b| {
-            Vec2::new((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5)
-        });
+    // The design is centred in its hoop: the orbit goes round the origin.
     let rx = (scene.hoop_mm[0] * 0.25) as f32;
     let ry = (scene.hoop_mm[1] * 0.25) as f32;
-    let center = Vec2::new(
-        design_center.x + rx * orbit.cos() as f32,
-        design_center.y + ry * orbit.sin() as f32,
-    );
+    let center = Vec2::new(rx * orbit.cos() as f32, ry * orbit.sin() as f32);
 
     camera.set_zoom(fit_zoom * zoom_factor);
     camera.set_center(center);
@@ -400,7 +407,7 @@ fn frame_counter(ctx: &egui::Context, stats: &FrameStats, viewport: Rect, p: &Pa
                     let text = RichText::new(text)
                         .font(FontId::new(11.0, FontFamily::Monospace))
                         .color(p.ink);
-                    let response = ui.add(egui::Label::new(text).selectable(false));
+                    let response = ui.add(egui::Label::new(text).selectable(false).extend());
                     let name = tr("dev.frame_counter_name");
                     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
                     response.accessible_name(name);
@@ -528,7 +535,20 @@ fn paint_centre_marks(painter: &egui::Painter, camera: &Camera, viewport: Rect, 
 }
 
 /// Ctrl + wheel and pinch zoom about the pointer, the wheel and a drag pan.
-fn interact(ui: &egui::Ui, camera: &mut Camera, response: &egui::Response, viewport: Rect) {
+/// `true` when zoom steps are eased: egui's `animation_time` is zero in the
+/// interface tests and when the user asks for less motion.
+#[must_use]
+pub fn smooth_zoom(ui: &egui::Ui) -> bool {
+    ui.style().animation_time > 0.0
+}
+
+fn interact(
+    ui: &egui::Ui,
+    camera: &mut Camera,
+    response: &egui::Response,
+    viewport: Rect,
+    smooth: bool,
+) {
     let (zoom_delta, scroll, space_down) = ui.input(|i| {
         (
             i.zoom_delta(),
@@ -539,7 +559,11 @@ fn interact(ui: &egui::Ui, camera: &mut Camera, response: &egui::Response, viewp
 
     if (zoom_delta - 1.0).abs() > f32::EPSILON {
         let anchor = response.hover_pos().unwrap_or_else(|| viewport.center());
-        camera.zoom_about(zoom_delta, anchor, viewport);
+        if !smooth || zoom_delta.ln().abs() < CONTINUOUS_ZOOM_LN {
+            camera.zoom_about(zoom_delta, anchor, viewport);
+        } else {
+            camera.zoom_about_smooth(zoom_delta, anchor, viewport);
+        }
     }
 
     if scroll != Vec2::ZERO && response.hovered() {

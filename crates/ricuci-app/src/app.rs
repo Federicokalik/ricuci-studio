@@ -168,6 +168,8 @@ pub struct RicuciApp {
     cursor_mm: Option<Vec2>,
     /// The last rectangle of the canvas, for the shortcuts of the status bar.
     viewport: Rect,
+    /// Zoom steps are eased (see [`canvas::smooth_zoom`]).
+    smooth_zoom: bool,
     files: Files,
     message: Option<MessageState>,
     pending_warnings: Vec<WarningCode>,
@@ -225,6 +227,7 @@ impl RicuciApp {
             document_name: tr("header.untitled").to_owned(),
             cursor_mm: None,
             viewport: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+            smooth_zoom: true,
             files: Files::new(),
             message: None,
             pending_warnings: Vec::new(),
@@ -338,6 +341,7 @@ impl RicuciApp {
     /// `egui_kittest`.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let palette = theme::palette_of(ui);
+        self.smooth_zoom = canvas::smooth_zoom(ui);
         self.poll_files();
         self.poll_dropped(ui.ctx());
 
@@ -681,9 +685,12 @@ impl RicuciApp {
             return;
         }
         let hoop = canvas::fit_rect(self.hoop_mm());
-        self.canvas
-            .camera
-            .fit(hoop, self.viewport, canvas::FIT_MARGIN_PT);
+        let camera = &mut self.canvas.camera;
+        if self.smooth_zoom {
+            camera.fit_smooth(hoop, self.viewport, canvas::FIT_MARGIN_PT);
+        } else {
+            camera.fit(hoop, self.viewport, canvas::FIT_MARGIN_PT);
+        }
     }
 
     /// Zooms by `factor` around the centre of the canvas.
@@ -691,9 +698,12 @@ impl RicuciApp {
         if self.viewport.width() < 1.0 || self.viewport.height() < 1.0 {
             return;
         }
-        self.canvas
-            .camera
-            .zoom_about(factor, self.viewport.center(), self.viewport);
+        let camera = &mut self.canvas.camera;
+        if self.smooth_zoom {
+            camera.zoom_about_smooth(factor, self.viewport.center(), self.viewport);
+        } else {
+            camera.zoom_about(factor, self.viewport.center(), self.viewport);
+        }
     }
 
     fn smoke_tick(&mut self, ctx: &egui::Context) {

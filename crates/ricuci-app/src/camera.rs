@@ -20,6 +20,23 @@ pub const ZOOM_MIN: f32 = 0.10;
 pub const ZOOM_MAX: f32 = 64.0;
 /// Zoom step of Ctrl + «+» and Ctrl + «−».
 pub const ZOOM_STEP: f32 = 1.25;
+/// Duration of a smooth zoom or framing, in seconds.
+pub const ZOOM_ANIMATION_S: f64 = 0.18;
+
+/// A zoom or a framing in progress, eased over [`ZOOM_ANIMATION_S`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Animation {
+    /// Time of the first frame, from `egui::InputState::time`; set by
+    /// [`Camera::step`] when the animation starts.
+    start: Option<f64>,
+    from_zoom: f32,
+    to_zoom: f32,
+    from_center: Vec2,
+    to_center: Vec2,
+    /// For a zoom about a point: the offset of the point from the centre of
+    /// the viewport (screen points) and the model point that stays under it.
+    anchor: Option<(Vec2, Vec2)>,
+}
 
 /// Where the view looks at the hoop.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,6 +45,8 @@ pub struct Camera {
     zoom: f32,
     /// Model millimetres at the centre of the viewport.
     center: Vec2,
+    /// The smooth zoom in progress, if any.
+    animation: Option<Animation>,
 }
 
 impl Default for Camera {
@@ -35,6 +54,7 @@ impl Default for Camera {
         Self {
             zoom: 1.0,
             center: Vec2::ZERO,
+            animation: None,
         }
     }
 }
@@ -70,8 +90,10 @@ impl Camera {
         ZOOM_100 * self.zoom
     }
 
-    /// Sets the zoom factor, clamped to [`ZOOM_MIN`] and [`ZOOM_MAX`].
+    /// Sets the zoom factor, clamped to [`ZOOM_MIN`] and [`ZOOM_MAX`]. Stops a
+    /// smooth zoom in progress.
     pub fn set_zoom(&mut self, zoom: f32) {
+        self.animation = None;
         if zoom.is_finite() {
             self.zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         }
@@ -79,6 +101,7 @@ impl Camera {
 
     /// Moves the model point at the centre of the viewport, in millimetres.
     pub fn set_center(&mut self, center: Vec2) {
+        self.animation = None;
         if center.x.is_finite() && center.y.is_finite() {
             self.center = center;
         }
@@ -108,6 +131,7 @@ impl Camera {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
+        self.animation = None;
         let under_pointer = self.to_model(anchor, viewport);
         self.set_zoom(self.zoom * factor);
         let moved = self.to_model(anchor, viewport);
@@ -121,6 +145,7 @@ impl Camera {
         if !delta.is_finite() {
             return;
         }
+        self.animation = None;
         let scale = self.points_per_mm();
         self.center.x -= delta.x / scale;
         self.center.y += delta.y / scale;
@@ -139,6 +164,90 @@ impl Camera {
         self.set_zoom(scale / ZOOM_100);
         self.center = model.center().to_vec2();
     }
+
+    /// Like [`Camera::zoom_about`], eased over [`ZOOM_ANIMATION_S`]: the model
+    /// point under `anchor` stays there during the whole animation. A second
+    /// step during the animation adds to its target.
+    pub fn zoom_about_smooth(&mut self, factor: f32, anchor: Pos2, viewport: Rect) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let target = self.animation.map_or(self.zoom, |a| a.to_zoom);
+        let to_zoom = (target * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        let offset = anchor - viewport.center();
+        let model = self.to_model(anchor, viewport);
+        let to_center = center_for_anchor(model, offset, ZOOM_100 * to_zoom);
+        self.animation = Some(Animation {
+            start: None,
+            from_zoom: self.zoom,
+            to_zoom,
+            from_center: self.center,
+            to_center,
+            anchor: Some((offset, model)),
+        });
+    }
+
+    /// Like [`Camera::fit`], eased over [`ZOOM_ANIMATION_S`].
+    pub fn fit_smooth(&mut self, model: Rect, viewport: Rect, margin: f32) {
+        let mut target = *self;
+        target.fit(model, viewport, margin);
+        self.animation = Some(Animation {
+            start: None,
+            from_zoom: self.zoom,
+            to_zoom: target.zoom,
+            from_center: self.center,
+            to_center: target.center,
+            anchor: None,
+        });
+    }
+
+    /// `true` while a smooth zoom is in progress.
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.animation.is_some()
+    }
+
+    /// Moves a smooth zoom to `time` (seconds, from `egui::InputState::time`).
+    /// Returns `true` while it is still in progress: the caller asks for one
+    /// more frame.
+    pub fn step(&mut self, time: f64) -> bool {
+        let Some(mut animation) = self.animation else {
+            return false;
+        };
+        let start = *animation.start.get_or_insert(time);
+        // A millionth of slack, so that rounding of the clock does not leave a
+        // last frame of almost nothing.
+        let t = if ZOOM_ANIMATION_S > 0.0 && time.is_finite() {
+            ((time - start) / ZOOM_ANIMATION_S + 1e-6).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        // Ease out: fast at first, soft at the end.
+        let eased = (1.0 - (1.0 - t).powi(3)) as f32;
+        let from = animation.from_zoom.max(f32::MIN_POSITIVE).ln();
+        let to = animation.to_zoom.max(f32::MIN_POSITIVE).ln();
+        self.zoom = (from + (to - from) * eased).exp().clamp(ZOOM_MIN, ZOOM_MAX);
+        self.center = match animation.anchor {
+            Some((offset, model)) => center_for_anchor(model, offset, self.points_per_mm()),
+            None => animation.from_center + (animation.to_center - animation.from_center) * eased,
+        };
+        if t >= 1.0 {
+            self.zoom = animation.to_zoom;
+            self.center = animation.to_center;
+            self.animation = None;
+            false
+        } else {
+            self.animation = Some(animation);
+            true
+        }
+    }
+}
+
+/// The camera centre that puts `model` at `offset` points from the centre of
+/// the viewport, at `scale` points per millimetre (y up in the model, down on
+/// screen).
+fn center_for_anchor(model: Vec2, offset: Vec2, scale: f32) -> Vec2 {
+    Vec2::new(model.x - offset.x / scale, model.y + offset.y / scale)
 }
 
 #[cfg(test)]
@@ -171,6 +280,53 @@ mod tests {
             assert!(close(back.x, point.x), "{point:?} -> {back:?}");
             assert!(close(back.y, point.y), "{point:?} -> {back:?}");
         }
+    }
+
+    #[test]
+    fn a_smooth_zoom_eases_to_the_same_view_as_a_direct_one() {
+        let anchor = Pos2::new(600.0, 200.0);
+        let mut direct = Camera::new();
+        direct.set_zoom(2.0);
+        let mut smooth = direct;
+        direct.zoom_about(ZOOM_STEP, anchor, viewport());
+        smooth.zoom_about_smooth(ZOOM_STEP, anchor, viewport());
+        let under = smooth.to_model(anchor, viewport());
+
+        assert!(smooth.step(10.0));
+        assert!(close(smooth.zoom(), 2.0), "starts where it was");
+        assert!(smooth.step(10.0 + ZOOM_ANIMATION_S / 2.0));
+        assert!(smooth.zoom() > 2.0 && smooth.zoom() < 2.0 * ZOOM_STEP);
+        // The point under the pointer stays there during the animation.
+        let now = smooth.to_model(anchor, viewport());
+        assert!(
+            close(now.x, under.x) && close(now.y, under.y),
+            "{now:?} {under:?}"
+        );
+        assert!(!smooth.step(10.0 + ZOOM_ANIMATION_S));
+        assert!(!smooth.is_animating());
+        assert!(close(smooth.zoom(), direct.zoom()));
+        assert!(close(smooth.center().x, direct.center().x));
+        assert!(close(smooth.center().y, direct.center().y));
+    }
+
+    #[test]
+    fn steps_during_a_smooth_zoom_add_up_and_a_pan_stops_it() {
+        let mut camera = Camera::new();
+        camera.zoom_about_smooth(2.0, viewport().center(), viewport());
+        camera.step(0.0);
+        camera.zoom_about_smooth(2.0, viewport().center(), viewport());
+        camera.step(0.0);
+        camera.step(1.0);
+        assert!(close(camera.zoom(), 4.0));
+
+        camera.fit_smooth(
+            Rect::from_center_size(Pos2::ZERO, Vec2::splat(100.0)),
+            viewport(),
+            0.0,
+        );
+        camera.step(2.0);
+        camera.pan_by(Vec2::new(5.0, 0.0));
+        assert!(!camera.is_animating());
     }
 
     #[test]

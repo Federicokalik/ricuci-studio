@@ -71,6 +71,9 @@ pub enum FileEvent {
 pub struct Files {
     tx: Sender<FileEvent>,
     rx: Receiver<FileEvent>,
+    /// Object URL of the last browser download, revoked at the next one.
+    #[cfg(target_arch = "wasm32")]
+    last_url: std::cell::RefCell<Option<String>>,
 }
 
 impl Files {
@@ -78,7 +81,12 @@ impl Files {
     #[must_use]
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            #[cfg(target_arch = "wasm32")]
+            last_url: std::cell::RefCell::new(None),
+        }
     }
 
     /// Events that arrived since the last call.
@@ -223,37 +231,52 @@ impl Files {
         });
     }
 
+    /// The browser saves by downloading, straight from the click on the format.
+    ///
+    /// No dialog: `rfd`'s browser dialog runs after the click has lost its
+    /// user activation and then shows its own English prompt with an extra
+    /// click. A download started inside the click needs none.
     #[cfg(target_arch = "wasm32")]
     fn save_browser(&self, ctx: &egui::Context, format: Format, file_name: String, bytes: Vec<u8>) {
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        let filter_name = format_label(format);
-        let extension = format.extension();
-        wasm_bindgen_futures::spawn_local(async move {
-            let picked = rfd::AsyncFileDialog::new()
-                .add_filter(filter_name, &[extension])
-                .set_file_name(&file_name)
-                .save_file()
-                .await;
-            let event = match picked {
-                None => FileEvent::Cancelled,
-                Some(handle) => {
-                    let mut name = handle.file_name();
-                    if name.is_empty() {
-                        name = file_name;
-                    }
-                    match handle.write(&bytes).await {
-                        Ok(()) => FileEvent::Saved { name },
-                        Err(_) => FileEvent::Failed(FileFailure::Save {
-                            format,
-                            error: FileError::DiskWrite,
-                        }),
-                    }
+        let event = match download(&file_name, &bytes) {
+            Ok(url) => {
+                // The previous object URL is no longer needed: its download
+                // started a whole save ago.
+                if let Some(old) = self.last_url.replace(Some(url)) {
+                    let _ = web_sys::Url::revoke_object_url(&old);
                 }
-            };
-            send(&tx, &ctx, event);
-        });
+                FileEvent::Saved { name: file_name }
+            }
+            Err(()) => FileEvent::Failed(FileFailure::Save {
+                format,
+                error: FileError::DiskWrite,
+            }),
+        };
+        send(&self.tx, ctx, event);
     }
+}
+
+/// Starts the download of `bytes` as `file_name` and returns the object URL,
+/// to revoke later.
+#[cfg(target_arch = "wasm32")]
+fn download(file_name: &str, bytes: &[u8]) -> Result<String, ()> {
+    use eframe::wasm_bindgen::JsCast as _;
+
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type("application/octet-stream");
+    let blob =
+        web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options).map_err(|_| ())?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| ())?;
+    let anchor = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.create_element("a").ok())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlAnchorElement>().ok())
+        .ok_or(())?;
+    anchor.set_href(&url);
+    anchor.set_download(file_name);
+    anchor.click();
+    Ok(url)
 }
 
 impl Default for Files {

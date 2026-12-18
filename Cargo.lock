@@ -2817,12 +2817,14 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "env_logger",
+ "js-sys",
  "log",
  "rfd",
  "ricuci-doc",
  "ricuci-formats",
  "toml",
  "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

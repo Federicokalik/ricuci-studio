@@ -20,7 +20,7 @@ use crate::mesh::{self, StitchMesh};
 /// Smallest side of the hoop chosen for a design, in millimetres.
 pub const MIN_HOOP_MM: f64 = 100.0;
 /// Free border added around a design that does not fit the hoop of its file,
-/// in millimetres (half on each side).
+/// in millimetres (half on each side), before rounding.
 pub const HOOP_MARGIN_MM: f64 = 10.0;
 /// The hoop sides are rounded up to a multiple of this, in millimetres.
 pub const HOOP_STEP_MM: f64 = 10.0;
@@ -42,6 +42,10 @@ pub struct LoadedDesign {
     pub mesh: Arc<StitchMesh>,
     /// Width and height of the hoop, in millimetres, centred on the origin.
     pub hoop_mm: [f64; 2],
+    /// Shift that puts the centre of the design at the centre of the hoop, in
+    /// model millimetres. Only the preview moves: the saved bytes keep the
+    /// coordinates of the file.
+    pub offset_mm: [f64; 2],
     /// Changes with every design: the renderer uploads the mesh again when it
     /// sees a new value.
     pub generation: u64,
@@ -53,12 +57,15 @@ impl LoadedDesign {
     pub fn from_design(file_name: &str, format: Option<Format>, design: MachineDesign) -> Self {
         let mesh = Arc::new(mesh::build(&design));
         let hoop_mm = hoop_for(&design);
+        let offset_mm =
+            bounds_mm(&design).map_or([0.0, 0.0], |b| [-(b[0] + b[2]) / 2.0, -(b[1] + b[3]) / 2.0]);
         Self {
             file_name: file_name.to_owned(),
             format,
             design,
             mesh,
             hoop_mm,
+            offset_mm,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -139,29 +146,39 @@ pub fn save(
     )
 }
 
-/// The hoop of a design, in millimetres (ADR 0012, point 5).
-///
-/// - The hoop of the file, when every record fits in it.
-/// - Otherwise, for each axis: twice the largest distance from the centre,
-///   plus [`HOOP_MARGIN_MM`], rounded up to [`HOOP_STEP_MM`], at least
-///   [`MIN_HOOP_MM`].
+/// `[min_x, min_y, max_x, max_y]` of the records in model millimetres (y up),
+/// `End` excluded; `None` without records.
 #[must_use]
-pub fn hoop_for(design: &MachineDesign) -> [f64; 2] {
-    let mut reach = [0.0f64; 2];
+pub fn bounds_mm(design: &MachineDesign) -> Option<[f64; 4]> {
+    let mut bounds: Option<[f64; 4]> = None;
     for r in design.records.iter().filter(|r| r.command != Command::End) {
         let p = mesh::to_mm(r);
-        reach[0] = reach[0].max(p[0].abs());
-        reach[1] = reach[1].max(p[1].abs());
+        let b = bounds.get_or_insert([p[0], p[1], p[0], p[1]]);
+        b[0] = b[0].min(p[0]);
+        b[1] = b[1].min(p[1]);
+        b[2] = b[2].max(p[0]);
+        b[3] = b[3].max(p[1]);
     }
+    bounds
+}
+
+/// The hoop of a design, in millimetres (ADR 0012, point 5). The design is
+/// shown centred in it ([`LoadedDesign::offset_mm`]).
+///
+/// - The hoop of the file, when the design is not larger than it.
+/// - Otherwise, for each axis: the size of the design plus [`HOOP_MARGIN_MM`],
+///   rounded up to [`HOOP_STEP_MM`], at least [`MIN_HOOP_MM`].
+#[must_use]
+pub fn hoop_for(design: &MachineDesign) -> [f64; 2] {
+    let size = bounds_mm(design).map_or([0.0, 0.0], |b| [b[2] - b[0], b[3] - b[1]]);
     if let Some(hoop) = &design.hoop {
-        let size = [f64::from(hoop.width) / 10.0, f64::from(hoop.height) / 10.0];
-        if size[0] > 0.0 && size[1] > 0.0 && reach[0] * 2.0 <= size[0] && reach[1] * 2.0 <= size[1]
-        {
-            return size;
+        let hoop = [f64::from(hoop.width) / 10.0, f64::from(hoop.height) / 10.0];
+        if hoop[0] > 0.0 && hoop[1] > 0.0 && size[0] <= hoop[0] && size[1] <= hoop[1] {
+            return hoop;
         }
     }
-    reach.map(|r| {
-        let side = ((r * 2.0 + HOOP_MARGIN_MM) / HOOP_STEP_MM).ceil() * HOOP_STEP_MM;
+    size.map(|side| {
+        let side = ((side + HOOP_MARGIN_MM) / HOOP_STEP_MM).ceil() * HOOP_STEP_MM;
         side.max(MIN_HOOP_MM)
     })
 }
@@ -192,12 +209,22 @@ mod tests {
 
     #[test]
     fn a_large_design_gets_a_rounded_hoop_with_a_margin() {
-        // 61 mm from the centre on x: 122 + 10 = 132, rounded up to 140.
-        // 40 mm on y: 80 + 10 = 90, at least 100.
+        // 121 mm wide: 121 + 10 = 131, rounded up to 140.
+        // 40 mm high: 40 + 10 = 50, at least 100.
         assert_eq!(
-            hoop_for(&stitches(&[(610.0, 0.0), (0.0, -400.0)])),
+            hoop_for(&stitches(&[(1210.0, 0.0), (0.0, -400.0)])),
             [140.0, 100.0]
         );
+    }
+
+    #[test]
+    fn the_design_is_shown_centred_in_its_hoop() {
+        // From (10, -20) to (50, -80) mm: centre (30, -50).
+        let loaded =
+            LoadedDesign::from_design("a.pes", None, stitches(&[(100.0, 200.0), (500.0, 800.0)]));
+        assert_eq!(loaded.offset_mm, [-30.0, 50.0]);
+        assert_eq!(loaded.hoop_mm, [100.0, 100.0]);
+        assert_eq!(bounds_mm(&MachineDesign::default()), None);
     }
 
     #[test]
@@ -211,8 +238,9 @@ mod tests {
         assert_eq!(hoop_for(&design), [130.0, 180.0]);
         design
             .records
-            .push(Record::new(700.0, 0.0, Command::Stitch));
-        assert_eq!(hoop_for(&design), [150.0, 170.0]);
+            .push(Record::new(-1400.0, 0.0, Command::Stitch));
+        // 200 mm wide does not fit: 210 × 100 from the size of the design.
+        assert_eq!(hoop_for(&design), [210.0, 100.0]);
     }
 
     #[test]
