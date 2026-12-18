@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ricuci_doc::machine::{Command, MachineDesign};
-use ricuci_formats::{Format, ReadError, WriteError, Written};
+use ricuci_formats::{
+    Format, MAX_INPUT_LEN, READABLE, ReadError, TrimMode, WriteError, WriteOptions, Written,
+};
 
 use crate::mesh::{self, StitchMesh};
 
@@ -96,9 +98,19 @@ impl std::error::Error for OpenError {}
 /// [`OpenError`] when the format is unknown, the file is too large or the
 /// reader refuses it.
 pub fn open(file_name: &str, bytes: &[u8]) -> Result<LoadedDesign, OpenError> {
-    // Slice F fills this in (docs/plans/P4-specs/files.md).
-    let _ = (file_name, bytes);
-    Err(OpenError::UnknownFormat)
+    if bytes.len() > MAX_INPUT_LEN {
+        return Err(OpenError::TooLarge);
+    }
+    let from_extension = file_name
+        .rsplit_once('.')
+        .and_then(|(_, ext)| Format::from_name(ext))
+        .filter(|format| READABLE.contains(format));
+    let format = match from_extension.or_else(|| ricuci_formats::detect(bytes)) {
+        Some(format) => format,
+        None => return Err(OpenError::UnknownFormat),
+    };
+    let design = ricuci_formats::read(format, bytes).map_err(OpenError::Read)?;
+    Ok(LoadedDesign::from_design(file_name, Some(format), design))
 }
 
 /// Writes `design` in `format`.
@@ -115,9 +127,16 @@ pub fn save(
     name: &str,
     date: &str,
 ) -> Result<Written, WriteError> {
-    // Slice F fills this in (docs/plans/P4-specs/files.md).
-    let _ = (design, name, date);
-    Err(WriteError::NotWritable(format))
+    ricuci_formats::write(
+        format,
+        &design.design,
+        &WriteOptions {
+            label: Some(name.to_owned()),
+            date: Some(date.to_owned()),
+            hoop: None,
+            trims: TrimMode::default(),
+        },
+    )
 }
 
 /// The hoop of a design, in millimetres (ADR 0012, point 5).
