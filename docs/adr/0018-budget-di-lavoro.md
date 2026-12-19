@@ -67,6 +67,15 @@ costa nulla, gli stessi punti dipenderebbero da che cosa la cache contiene.
   all'apertura (misure nel piano della P6).
 - Forme molto pesanti (per esempio stelle da 1000 nodi usate come fori)
   possono restare senza punti, con il motivo: è il prezzo del limite.
+- Limite misurato alla chiusura della P6 (quarto giro della review): fino a
+  circa 1000 riempimenti forati a vicenda dentro un telaio tutto è cucito
+  (apertura 2,1 s); con 2000 riempimenti piccoli 625 restano senza punti e
+  l'apertura sale a 3,15 s. Il controllo ne elenca al più 100. Si migliora
+  con restringimenti più economici e un filtro sul foro ristretto (P9).
+- Ogni calcolo distinto si carica una volta per esportazione o per
+  controllo; la differenza con i fori si fa a passi; le voci della cache
+  confrontano i loro ingressi (una collisione di chiave costa un ricalcolo,
+  mai un risultato sbagliato).
 - I valori delle costanti si tarano sulle misure in release; cambiarli cambia
   quali oggetti di un documento estremo restano senza punti, non i punti
   degli altri.
