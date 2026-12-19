@@ -1017,7 +1017,20 @@ where
     };
     let value_text = value.map_or_else(|| tr("props.mixed").to_owned(), format_value);
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - 78.0).max(60.0);
+        // The name takes what the value leaves: a fixed share overflowed the
+        // panel with long units («4,50 linee/mm») and pushed it under the
+        // canvas.
+        let value_width = ui
+            .painter()
+            .layout_no_wrap(
+                value_text.clone(),
+                FontId::new(12.0, FontFamily::Monospace),
+                p.ink,
+            )
+            .size()
+            .x;
+        let spacing = ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - value_width - spacing).max(0.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::hover());
         ui.painter().text(
             rect.left_center(),

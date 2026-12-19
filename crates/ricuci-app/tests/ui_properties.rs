@@ -693,3 +693,53 @@ fn sequence_optimizes_moves_and_selects_rows() {
         [a, b, c]
     );
 }
+
+/// Found in the live run: in Esperto a slider row with a long unit
+/// («4,50 linee/mm») was wider than the panel and pushed it under the canvas.
+#[test]
+fn expert_properties_of_every_stitch_kind_fit_in_the_panel() {
+    let cases = [
+        (StitchKind::Running, open_line()),
+        (StitchKind::Satin, open_line()),
+        (StitchKind::Fill, rect((-20.0, -15.0), (20.0, 15.0))),
+    ];
+    for (kind, shape) in cases {
+        let bootstrap = egui::Context::default();
+        let app = RicuciApp::new(&bootstrap, StartOptions::default(), None);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_max_steps(32)
+            .with_context_setup(RicuciApp::install)
+            .build_ui_state(|ui, app: &mut RicuciApp| app.show(ui), app);
+        harness.run();
+        let id = add_object(
+            &mut harness,
+            shape_object("O", shape, StitchSpec::default_for(kind), None),
+        );
+        harness.state_mut().editor_mut().set_selection(vec![id]);
+        harness.state_mut().editor_mut().mode = Mode::Expert;
+        harness.run();
+
+        let right_edge = harness
+            .root()
+            .children_recursive()
+            .filter_map(|n| n.accesskit_node().bounding_box())
+            .map(|b| b.x1)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            right_edge <= 1280.0,
+            "{kind:?}: a control ends at {right_edge}"
+        );
+        let canvas = harness
+            .root()
+            .children_recursive()
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Canvas)
+            .and_then(|n| n.accesskit_node().bounding_box())
+            .unwrap();
+        assert!(
+            canvas.x1 <= 1280.0 - 340.0,
+            "{kind:?}: the canvas reaches {} under the panel",
+            canvas.x1
+        );
+    }
+}
