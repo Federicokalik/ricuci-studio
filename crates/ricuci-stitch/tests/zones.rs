@@ -283,11 +283,16 @@ fn last_row_at_90_degrees_reaches_the_edge() {
     assert_eq!(max - min, 300, "width in 0.1 mm");
 }
 
+/// Since P6 Z2: the travel runs only along the rings or inside unsewn
+/// zones, the underlay contour is the inset of the zone by rows, the object
+/// ends at its last row. Records, before and after: C 4993 → 4910, donut
+/// 4826 → 4159, star 1883 → 1657, heart 3137 → 2632; the same zones, the
+/// extent within 0.3 mm.
 const EXPECTED: [(&str, u64); 4] = [
-    ("C", 0xa2c3_cb08_1618_3ce2),
-    ("donut", 0x9eb1_77d8_1924_5b88),
-    ("star", 0x0c85_e9fc_348f_13b1),
-    ("heart", 0x61c2_9f9e_d0cb_a2eb),
+    ("C", 0x2435_b25c_d521_97b2),
+    ("donut", 0x1ad7_45d8_994b_d233),
+    ("star", 0x613b_51da_7a93_6245),
+    ("heart", 0x5c5f_5317_6e37_30f5),
 ];
 
 #[test]
@@ -297,5 +302,112 @@ fn zone_fills_are_deterministic() {
         let a = fill(region, &FillParams::default()).unwrap();
         assert_eq!(a, fill(region, &FillParams::default()).unwrap(), "{name}");
         assert_eq!(fnv1a(&a), *expected, "{name}");
+    }
+}
+
+/// Ellipse 120 × 80 mm with `count` round holes of radius 6 mm, on a grid of
+/// 6 columns and up to 3 rows, 18 mm apart.
+fn ellipse_with_holes(count: usize) -> Region {
+    let holes = (0..count)
+        .map(|i| {
+            let column = (i % 6) as f64;
+            let row = (i / 6) as f64;
+            Path::ellipse(v(-45.0 + 18.0 * column, -16.0 + 16.0 * row), 6.0, 6.0)
+        })
+        .collect();
+    Region {
+        outer: Path::ellipse(Vec2::ZERO, 60.0, 40.0),
+        holes,
+    }
+}
+
+/// Square of 100 mm with 8 × 8 holes, each a 16-sided polygon of radius 4 mm.
+fn square_with_polygon_holes() -> Region {
+    let holes = (0..64)
+        .map(|i| {
+            let center = v(
+                6.25 + 12.5 * f64::from(i % 8),
+                6.25 + 12.5 * f64::from(i / 8),
+            );
+            let points: Vec<Vec2> = (0..16)
+                .map(|k| {
+                    let (s, c) = sin_cos_deg(22.5 * f64::from(k));
+                    center + v(4.0 * c, 4.0 * s)
+                })
+                .collect();
+            Path::polygon(&points)
+        })
+        .collect();
+    Region {
+        outer: Path::rect(v(0.0, 0.0), v(100.0, 100.0)),
+        holes,
+    }
+}
+
+/// A comb of 1249 teeth, 4996 nodes: teeth `width` mm wide and 10 mm long,
+/// `width` mm apart, on a back 5 mm high. The outer sides of the first and
+/// the last tooth close the back.
+fn comb(width: f64) -> Region {
+    let mut points = Vec::with_capacity(4 * 1249);
+    for i in 0..1249 {
+        let x = 2.0 * width * f64::from(i);
+        points.push(v(x, if i == 0 { 0.0 } else { 5.0 }));
+        points.push(v(x, 15.0));
+        points.push(v(x + width, 15.0));
+        points.push(v(x + width, if i == 1248 { 0.0 } else { 5.0 }));
+    }
+    Region::new(Path::polygon(&points))
+}
+
+/// Run `fill` and check the time limit in release builds.
+fn timed(name: &str, region: &Region, limit_ms: u128) -> Vec<StitchPoint> {
+    let start = std::time::Instant::now();
+    let points = fill(region, &FillParams::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let elapsed = start.elapsed().as_millis();
+    eprintln!("{name}: {} points in {elapsed} ms", points.len());
+    if !cfg!(debug_assertions) {
+        assert!(
+            elapsed < limit_ms,
+            "{name}: {elapsed} ms, limit {limit_ms} ms"
+        );
+    }
+    points
+}
+
+#[test]
+fn many_holes_are_fast() {
+    for count in [1, 3, 8, 18] {
+        let region = ellipse_with_holes(count);
+        let points = timed(&format!("ellipse with {count} holes"), &region, 500);
+        assert_inside(
+            "ellipse with holes",
+            &region,
+            &points,
+            &FillParams::default(),
+        );
+        assert_no_jump("ellipse with holes", &points);
+    }
+    let square = square_with_polygon_holes();
+    let points = timed("square with 8 × 8 holes", &square, 1000);
+    assert_inside(
+        "square with holes",
+        &square,
+        &points,
+        &FillParams::default(),
+    );
+    assert_no_jump("square with holes", &points);
+}
+
+#[test]
+fn comb_is_fast() {
+    // Teeth of 0.25 mm: one zone per tooth. Teeth of 0.1 mm are thinner
+    // than the row spacing: the zones zigzag across the teeth.
+    for width in [0.25, 0.1] {
+        let points = timed(
+            &format!("comb with teeth of {width} mm"),
+            &comb(width),
+            1000,
+        );
+        assert_no_jump("comb", &points);
     }
 }
