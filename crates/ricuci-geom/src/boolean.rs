@@ -32,7 +32,7 @@
 //!   [`BooleanError`]. Time O((n + k) log n) with k intersections.
 //! - Only IEEE-exact arithmetic (ADR 0010): no `sin`, `cos`, `atan2`, …
 
-use std::fmt;
+use std::{cmp::Ordering, collections::BTreeMap, fmt};
 
 use crate::{Path, Region, Vec2, flatten};
 
@@ -327,6 +327,195 @@ fn side_windings(segments: &[GridSegment], edge: GridSegment, group: u8) -> (i32
     )
 }
 
+#[derive(Clone, Copy)]
+enum Operation {
+    Fill(FillRule),
+    Union,
+    Difference,
+    Intersection,
+}
+
+fn boundary_edges(segments: &[GridSegment], operation: Operation) -> Vec<(GridPoint, GridPoint)> {
+    let mut result = Vec::new();
+    let mut previous = None;
+    for &edge in segments {
+        if previous == Some((edge.start, edge.end)) {
+            continue;
+        }
+        previous = Some((edge.start, edge.end));
+        let a = side_windings(segments, edge, 0);
+        let b = match operation {
+            Operation::Fill(_) => (0, 0),
+            _ => side_windings(segments, edge, 1),
+        };
+        let inside = |a: i32, b: i32| match operation {
+            Operation::Fill(FillRule::NonZero) => a != 0,
+            Operation::Fill(FillRule::EvenOdd) => a % 2 != 0,
+            Operation::Union => a != 0 || b != 0,
+            Operation::Difference => a != 0 && b == 0,
+            Operation::Intersection => a != 0 && b != 0,
+        };
+        match (inside(a.0, b.0), inside(a.1, b.1)) {
+            (true, false) => result.push((edge.start, edge.end)),
+            (false, true) => result.push((edge.end, edge.start)),
+            _ => {}
+        }
+    }
+    result
+}
+
+/// Compare outgoing directions clockwise from the reverse of the incoming edge.
+fn turn_order(previous: GridPoint, vertex: GridPoint, a: GridPoint, b: GridPoint) -> Ordering {
+    let rx = i128::from(previous.x - vertex.x);
+    let ry = i128::from(previous.y - vertex.y);
+    let angle = |point: GridPoint| {
+        let x = i128::from(point.x - vertex.x);
+        let y = i128::from(point.y - vertex.y);
+        (rx * x + ry * y, -(rx * y - ry * x))
+    };
+    let (ax, ay) = angle(a);
+    let (bx, by) = angle(b);
+    let half = |x: i128, y: i128| u8::from(y < 0 || (y == 0 && x < 0));
+    half(ax, ay).cmp(&half(bx, by)).then_with(|| {
+        let cross = ax * by - ay * bx;
+        0_i128.cmp(&cross)
+    })
+}
+
+fn trace_rings(edges: &[(GridPoint, GridPoint)]) -> Vec<Vec<GridPoint>> {
+    let mut outgoing: BTreeMap<GridPoint, Vec<usize>> = BTreeMap::new();
+    for (index, &(start, _)) in edges.iter().enumerate() {
+        outgoing.entry(start).or_default().push(index);
+    }
+    let mut used = vec![false; edges.len()];
+    let mut rings = Vec::new();
+    for first in 0..edges.len() {
+        if used[first] {
+            continue;
+        }
+        let mut ring = Vec::new();
+        let mut current = first;
+        loop {
+            if used[current] {
+                break;
+            }
+            used[current] = true;
+            let (start, end) = edges[current];
+            ring.push(start);
+            if end == edges[first].0 {
+                if ring.len() >= 3 {
+                    rings.push(ring);
+                }
+                break;
+            }
+            let Some(next) = outgoing.get(&end).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|&i| !used[i])
+                    .min_by(|&a, &b| turn_order(start, end, edges[a].1, edges[b].1))
+            }) else {
+                break;
+            };
+            current = next;
+        }
+    }
+    rings
+}
+
+fn grid_area(ring: &[GridPoint]) -> i128 {
+    (0..ring.len())
+        .map(|i| {
+            let a = ring[i];
+            let b = ring[(i + 1) % ring.len()];
+            cross(a.x, a.y, b.x, b.y)
+        })
+        .sum()
+}
+
+fn clean_ring(mut ring: Vec<GridPoint>) -> Option<(i128, Ring)> {
+    loop {
+        let n = ring.len();
+        if n < 3 {
+            return None;
+        }
+        let filtered: Vec<_> = (0..n)
+            .filter(|&i| orientation(ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]) != 0)
+            .map(|i| ring[i])
+            .collect();
+        if filtered.len() == n {
+            break;
+        }
+        ring = filtered;
+    }
+    let area = grid_area(&ring);
+    if area == 0 {
+        return None;
+    }
+    let first = (0..ring.len()).min_by_key(|&i| (ring[i].y, ring[i].x))?;
+    ring.rotate_left(first);
+    Some((
+        area,
+        ring.into_iter()
+            .map(|p| Vec2::new(p.x as f64 * GRID_MM, p.y as f64 * GRID_MM))
+            .collect(),
+    ))
+}
+
+fn canonical_area(rings: Vec<Vec<GridPoint>>) -> Area {
+    let mut pieces = Vec::new();
+    let mut holes = Vec::new();
+    for (area, ring) in rings.into_iter().filter_map(clean_ring) {
+        if area > 0 {
+            pieces.push(Piece {
+                outer: ring,
+                holes: Vec::new(),
+            });
+        } else {
+            holes.push(ring);
+        }
+    }
+    let key = |ring: &Ring| ((ring[0].y / GRID_MM) as i64, (ring[0].x / GRID_MM) as i64);
+    pieces.sort_by_key(|piece| key(&piece.outer));
+    holes.sort_by_key(&key);
+    for hole in holes {
+        let parent = pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, piece)| ring_contains(&piece.outer, hole[0]))
+            .min_by(|(_, a), (_, b)| {
+                twice_signed_area(&a.outer).total_cmp(&twice_signed_area(&b.outer))
+            })
+            .map(|(index, _)| index);
+        if let Some(index) = parent {
+            pieces[index].holes.push(hole);
+        }
+    }
+    Area { pieces }
+}
+
+fn overlay(a: &[Ring], b: &[Ring], operation: Operation) -> Result<Area, BooleanError> {
+    let total = a
+        .iter()
+        .chain(b)
+        .try_fold(0_usize, |n, ring| n.checked_add(ring.len()))
+        .ok_or(BooleanError::TooManyVertices)?;
+    if total > MAX_BOOLEAN_VERTICES {
+        return Err(BooleanError::TooManyVertices);
+    }
+    let mut segments = grid_segments(a)?;
+    let mut other = grid_segments(b)?;
+    for segment in &mut other {
+        segment.group = 1;
+    }
+    segments.extend(other);
+    segments.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
+    let segments = split_segments(&segments);
+    Ok(canonical_area(trace_rings(&boundary_edges(
+        &segments, operation,
+    ))))
+}
+
 /// Twice the signed area of a ring (shoelace), positive when
 /// counter-clockwise.
 fn twice_signed_area(ring: &[Vec2]) -> f64 {
@@ -442,12 +631,7 @@ impl Area {
     ///
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
     pub fn from_rings(rings: &[Ring], rule: FillRule) -> Result<Self, BooleanError> {
-        let segments = split_segments(&grid_segments(rings)?);
-        if let Some(&segment) = segments.first() {
-            let _ = side_windings(&segments, segment, 0);
-        }
-        let _ = rule;
-        Err(BooleanError::NotImplemented)
+        overlay(rings, &[], Operation::Fill(rule))
     }
 
     /// Points in `self` or in `other`.
@@ -456,8 +640,11 @@ impl Area {
     ///
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
     pub fn union(&self, other: &Self) -> Result<Self, BooleanError> {
-        let _ = other;
-        Err(BooleanError::NotImplemented)
+        overlay(
+            &self.rings().cloned().collect::<Vec<_>>(),
+            &other.rings().cloned().collect::<Vec<_>>(),
+            Operation::Union,
+        )
     }
 
     /// Points in `self` and not in `other`.
@@ -466,8 +653,11 @@ impl Area {
     ///
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
     pub fn difference(&self, other: &Self) -> Result<Self, BooleanError> {
-        let _ = other;
-        Err(BooleanError::NotImplemented)
+        overlay(
+            &self.rings().cloned().collect::<Vec<_>>(),
+            &other.rings().cloned().collect::<Vec<_>>(),
+            Operation::Difference,
+        )
     }
 
     /// Points in both `self` and `other`.
@@ -476,8 +666,11 @@ impl Area {
     ///
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
     pub fn intersection(&self, other: &Self) -> Result<Self, BooleanError> {
-        let _ = other;
-        Err(BooleanError::NotImplemented)
+        overlay(
+            &self.rings().cloned().collect::<Vec<_>>(),
+            &other.rings().cloned().collect::<Vec<_>>(),
+            Operation::Intersection,
+        )
     }
 
     /// The union of every area in `areas`; empty for no area.
@@ -500,8 +693,34 @@ impl Area {
     ///
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
     pub fn touches_or_overlaps(&self, other: &Self) -> Result<bool, BooleanError> {
-        let _ = other;
-        Err(BooleanError::NotImplemented)
+        let total = self
+            .rings()
+            .chain(other.rings())
+            .try_fold(0_usize, |n, ring| n.checked_add(ring.len()))
+            .ok_or(BooleanError::TooManyVertices)?;
+        if total > MAX_BOOLEAN_VERTICES {
+            return Err(BooleanError::TooManyVertices);
+        }
+        let left = grid_segments(&self.rings().cloned().collect::<Vec<_>>())?;
+        let right = grid_segments(&other.rings().cloned().collect::<Vec<_>>())?;
+        for &a in &left {
+            for &b in &right {
+                if a.start.x <= b.end.x
+                    && b.start.x <= a.end.x
+                    && a.start.y.min(a.end.y) <= b.start.y.max(b.end.y)
+                    && b.start.y.min(b.end.y) <= a.start.y.max(a.end.y)
+                    && !intersections(a, b).is_empty()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(left
+            .iter()
+            .any(|s| winding(&right, i128::from(s.start.x), i128::from(s.start.y), 1, 0) != 0)
+            || right
+                .iter()
+                .any(|s| winding(&left, i128::from(s.start.x), i128::from(s.start.y), 1, 0) != 0))
     }
 }
 

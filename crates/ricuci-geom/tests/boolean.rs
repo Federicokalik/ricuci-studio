@@ -77,7 +77,6 @@ fn perimeter(area: &Area) -> f64 {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn shapes_touching_at_one_point_stay_two_pieces() {
     let a = area_of(&[square(0.0, 0.0, 1.0)]);
     let b = area_of(&[square(1.0, 1.0, 1.0)]);
@@ -91,7 +90,6 @@ fn shapes_touching_at_one_point_stay_two_pieces() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn shapes_sharing_an_edge_merge_without_a_seam() {
     let a = area_of(&[square(0.0, 0.0, 1.0)]);
     let b = area_of(&[square(1.0, 0.0, 1.0)]);
@@ -110,7 +108,6 @@ fn shapes_sharing_an_edge_merge_without_a_seam() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn identical_shapes() {
     let a = area_of(&[square(0.0, 0.0, 3.0)]);
     assert_eq!(a.union(&a).unwrap(), a);
@@ -124,7 +121,6 @@ fn identical_shapes() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn nested_shapes_and_islands() {
     let big = area_of(&[square(0.0, 0.0, 10.0)]);
     let small = area_of(&[square(2.0, 2.0, 2.0)]);
@@ -153,7 +149,6 @@ fn nested_shapes_and_islands() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn disjoint_shapes() {
     let a = area_of(&[square(0.0, 0.0, 1.0)]);
     let b = area_of(&[square(3.0, 0.0, 1.0)]);
@@ -168,7 +163,6 @@ fn disjoint_shapes() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn overlapping_collinear_edges() {
     let a = area_of(&[rect(0.0, 0.0, 4.0, 1.0)]);
     let b = area_of(&[rect(2.0, 0.0, 6.0, 1.0)]);
@@ -181,7 +175,6 @@ fn overlapping_collinear_edges() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn self_intersecting_rings() {
     // A bow tie: two triangles meeting at (1, 1).
     let bow = vec![v(0.0, 0.0), v(2.0, 2.0), v(2.0, 0.0), v(0.0, 2.0)];
@@ -205,7 +198,6 @@ fn self_intersecting_rings() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn zero_area_rings_give_nothing() {
     let flat = vec![v(0.0, 0.0), v(1.0, 0.0), v(2.0, 0.0)];
     assert!(area_of(&[flat]).is_empty());
@@ -217,7 +209,6 @@ fn zero_area_rings_give_nothing() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn input_off_the_grid_is_rounded() {
     let a = area_of(&[rect(0.0, 0.0, 1.0 + GRID_MM / 3.0, 1.0)]);
     assert_eq!(a, area_of(&[rect(0.0, 0.0, 1.0, 1.0)]));
@@ -244,7 +235,6 @@ fn random_polygon(rng: &mut Lcg, n: usize) -> Ring {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn areas_add_up_on_random_polygons() {
     let mut rng = Lcg(0x5EED);
     for case in 0..200 {
