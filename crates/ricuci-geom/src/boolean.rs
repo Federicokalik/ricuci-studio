@@ -173,6 +173,121 @@ fn grid_segments(rings: &[Ring]) -> Result<Vec<GridSegment>, BooleanError> {
     Ok(segments)
 }
 
+fn cross(ax: i64, ay: i64, bx: i64, by: i64) -> i128 {
+    i128::from(ax) * i128::from(by) - i128::from(ay) * i128::from(bx)
+}
+
+fn orientation(a: GridPoint, b: GridPoint, c: GridPoint) -> i128 {
+    cross(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y)
+}
+
+fn on_segment(p: GridPoint, segment: GridSegment) -> bool {
+    orientation(segment.start, segment.end, p) == 0
+        && p.x >= segment.start.x.min(segment.end.x)
+        && p.x <= segment.start.x.max(segment.end.x)
+        && p.y >= segment.start.y.min(segment.end.y)
+        && p.y <= segment.start.y.max(segment.end.y)
+}
+
+fn rounded_ratio(mut numerator: i128, mut denominator: i128) -> i64 {
+    if denominator < 0 {
+        numerator = -numerator;
+        denominator = -denominator;
+    }
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let rounded = if remainder.abs() * 2 >= denominator {
+        quotient + numerator.signum()
+    } else {
+        quotient
+    };
+    // Coordinates and their convex combinations are within the input limit.
+    rounded as i64
+}
+
+/// Intersections of two segments, including the ends of collinear overlaps.
+fn intersections(a: GridSegment, b: GridSegment) -> Vec<GridPoint> {
+    let (p, q) = (a.start, b.start);
+    let (rx, ry) = (a.end.x - p.x, a.end.y - p.y);
+    let (sx, sy) = (b.end.x - q.x, b.end.y - q.y);
+    let denominator = cross(rx, ry, sx, sy);
+    let (qx, qy) = (q.x - p.x, q.y - p.y);
+    if denominator == 0 {
+        if cross(qx, qy, rx, ry) != 0 {
+            return Vec::new();
+        }
+        let mut points = Vec::new();
+        for point in [a.start, a.end, b.start, b.end] {
+            if on_segment(point, a) && on_segment(point, b) {
+                points.push(point);
+            }
+        }
+        points.sort_unstable();
+        points.dedup();
+        return points;
+    }
+    let t = cross(qx, qy, sx, sy);
+    let u = cross(qx, qy, rx, ry);
+    let in_range = |n: i128| {
+        if denominator > 0 {
+            n >= 0 && n <= denominator
+        } else {
+            n <= 0 && n >= denominator
+        }
+    };
+    if !in_range(t) || !in_range(u) {
+        return Vec::new();
+    }
+    vec![GridPoint {
+        x: rounded_ratio(
+            i128::from(p.x) * denominator + i128::from(rx) * t,
+            denominator,
+        ),
+        y: rounded_ratio(
+            i128::from(p.y) * denominator + i128::from(ry) * t,
+            denominator,
+        ),
+    }]
+}
+
+/// Split at all intersections, using x-ordered bounding boxes as a sweep filter.
+fn split_segments(segments: &[GridSegment]) -> Vec<GridSegment> {
+    let mut points: Vec<Vec<GridPoint>> = segments.iter().map(|s| vec![s.start, s.end]).collect();
+    let mut active: Vec<usize> = Vec::new();
+    for (index, &segment) in segments.iter().enumerate() {
+        active.retain(|&other| segments[other].end.x >= segment.start.x);
+        let low = segment.start.y.min(segment.end.y);
+        let high = segment.start.y.max(segment.end.y);
+        for &other in &active {
+            let candidate = segments[other];
+            if candidate.start.y.min(candidate.end.y) > high
+                || candidate.start.y.max(candidate.end.y) < low
+            {
+                continue;
+            }
+            for point in intersections(segment, candidate) {
+                points[index].push(point);
+                points[other].push(point);
+            }
+        }
+        active.push(index);
+    }
+    let mut result = Vec::new();
+    for (segment, mut cuts) in segments.iter().zip(points) {
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            result.push(GridSegment {
+                start: pair[0],
+                end: pair[1],
+                forward: segment.forward,
+            });
+        }
+    }
+    result.sort_unstable_by_key(|s| (s.start, s.end, s.forward));
+    result
+}
+
 /// Twice the signed area of a ring (shoelace), positive when
 /// counter-clockwise.
 fn twice_signed_area(ring: &[Vec2]) -> f64 {
@@ -288,7 +403,7 @@ impl Area {
     ///
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
     pub fn from_rings(rings: &[Ring], rule: FillRule) -> Result<Self, BooleanError> {
-        let _ = (grid_segments(rings)?, rule);
+        let _ = (split_segments(&grid_segments(rings)?), rule);
         Err(BooleanError::NotImplemented)
     }
 
@@ -400,6 +515,30 @@ mod tests {
         assert_eq!(
             grid_segments(&[too_many]),
             Err(BooleanError::TooManyVertices)
+        );
+    }
+
+    #[test]
+    fn intersections_split_vertical_and_collinear_segments() {
+        let segment = |a, b| GridSegment {
+            start: a,
+            end: b,
+            forward: true,
+        };
+        let point = |x, y| GridPoint { x, y };
+        let horizontal = segment(point(0, 0), point(4, 0));
+        let vertical = segment(point(2, -2), point(2, 2));
+        assert_eq!(intersections(horizontal, vertical), vec![point(2, 0)]);
+        let overlap = segment(point(2, 0), point(6, 0));
+        assert_eq!(
+            intersections(horizontal, overlap),
+            vec![point(2, 0), point(4, 0)]
+        );
+        let pieces = split_segments(&[horizontal, vertical, overlap]);
+        assert!(
+            pieces
+                .iter()
+                .any(|s| s.start == point(0, 0) && s.end == point(2, 0))
         );
     }
 
