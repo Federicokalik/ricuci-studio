@@ -6,8 +6,8 @@ use crate::{
     ties, zones,
 };
 use ricuci_geom::{
-    bounds, divide_segment, flatten, horizontal_intersections, inset_polygon, is_convex,
-    rotate_closed, signed_area, sin_cos_deg,
+    Area, FillRule, bounds, divide_segment, flatten, horizontal_intersections, inset_polygon,
+    is_convex, offset, rotate_closed, signed_area, sin_cos_deg,
 };
 
 #[derive(Clone, Copy)]
@@ -95,6 +95,100 @@ fn sew_rows(out: &mut Vec<ModelPoint>, scan: &[Row], pitch: f64, freq: f64, sin:
     }
 }
 
+fn zone_inset(
+    zone: &[zones::Row],
+    p: &FillParams,
+    origin: Vec2,
+    sin: f64,
+    cos: f64,
+) -> Result<Area, StitchError> {
+    let points: Vec<_> = zone
+        .iter()
+        .map(|r| Vec2::new(r.left, r.y))
+        .chain(zone.iter().rev().map(|r| Vec2::new(r.right, r.y)))
+        .map(|point| point.rotated(sin, cos) + origin)
+        .collect();
+    let area = Area::from_rings(&[points], FillRule::EvenOdd).map_err(|_| StitchError::TooLarge)?;
+    offset(&area, -p.underlay_inset, 2.0).map_err(|_| StitchError::TooLarge)
+}
+
+fn sew_zone_underlay(
+    out: &mut Vec<ModelPoint>,
+    rings: &[Vec<Vec2>],
+    zone: &[zones::Row],
+    p: &FillParams,
+    origin: Vec2,
+    current: &mut Vec2,
+) -> Result<(), StitchError> {
+    if zone.len() < 2 {
+        return Ok(());
+    }
+    let (sin, cos) = sin_cos_deg(p.angle_deg);
+    let inset = zone_inset(zone, p, origin, sin, cos)?;
+    for piece in inset.pieces {
+        let mut contour: Vec<_> = piece.outer.iter().map(|point| *point - origin).collect();
+        if contour.len() < 3 {
+            continue;
+        }
+        contour.push(contour[0]);
+        for point in zones::travel(rings, *current, contour[0]).ok_or(StitchError::EmptyGeometry)? {
+            push(out, point, false);
+        }
+        for edge in contour.windows(2) {
+            segment(out, edge[0], edge[1], 2.5);
+        }
+        *current = contour[0];
+        let (s, c) = sin_cos_deg(p.angle_deg + 90.0);
+        let outer: Vec<_> = contour.iter().map(|v| v.rotated(-s, c)).collect();
+        let holes: Vec<Vec<Vec2>> = piece
+            .holes
+            .iter()
+            .map(|hole| {
+                let mut ring: Vec<_> = hole
+                    .iter()
+                    .map(|point| (*point - origin).rotated(-s, c))
+                    .collect();
+                if let Some(first) = ring.first().copied() {
+                    ring.push(first);
+                }
+                ring
+            })
+            .collect();
+        let scans = zones::decompose(&outer, &holes, p.underlay_spacing, 0.0)?;
+        for scan in scans {
+            for (i, row) in scan.iter().enumerate() {
+                let forward = i % 2 == 0;
+                let start =
+                    Vec2::new(if forward { row.left } else { row.right }, row.y).rotated(s, c);
+                for point in
+                    zones::travel(rings, *current, start).ok_or(StitchError::EmptyGeometry)?
+                {
+                    push(out, point, false);
+                }
+                let row = Row {
+                    y: row.y,
+                    left: row.left,
+                    right: row.right,
+                    index: row.index,
+                };
+                for point in row_points(row, 4.0, p.frequency, forward, true) {
+                    push(out, point.rotated(s, c), false);
+                }
+                if i == 0 {
+                    for point in row_points(row, 4.0, p.frequency, false, true) {
+                        push(out, point.rotated(s, c), false);
+                    }
+                }
+                *current = out.last().map_or(start, |point| point.point);
+                if out.len() > crate::MAX_STITCHES as usize {
+                    return Err(StitchError::TooLarge);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn generate_zones(
     region: &Region,
     p: &FillParams,
@@ -142,6 +236,9 @@ fn generate_zones(
             .map(|(i, _)| i)
             .ok_or(StitchError::EmptyGeometry)?;
         let zone = remaining.remove(selected);
+        if p.underlay {
+            sew_zone_underlay(&mut out, &rings, &zone, p, origin, &mut current)?;
+        }
         for (i, row) in zone.iter().enumerate() {
             let forward = i % 2 == 0;
             let start =

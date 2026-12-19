@@ -203,14 +203,14 @@ fn check(name: &str, region: &Region, params: &FillParams) -> Vec<StitchPoint> {
 }
 
 #[test]
-#[ignore = "P6 Z"]
 fn c_shape_is_filled_in_zones() {
-    check("C", &c_shape(), &FillParams::default());
+    let with_underlay = check("C", &c_shape(), &FillParams::default());
     let off = FillParams {
         underlay: false,
         ..FillParams::default()
     };
-    check("C without underlay", &c_shape(), &off);
+    let without_underlay = check("C without underlay", &c_shape(), &off);
+    assert!(with_underlay.len() > without_underlay.len());
     for angle in [0.0, 90.0, 135.0] {
         let params = FillParams {
             angle_deg: angle,
@@ -221,7 +221,6 @@ fn c_shape_is_filled_in_zones() {
 }
 
 #[test]
-#[ignore = "P6 Z"]
 fn donut_keeps_its_hole() {
     let points = check("donut", &donut(), &FillParams::default());
     // No needle inside the hole, 0.1 mm from its edge.
@@ -245,7 +244,6 @@ fn donut_keeps_its_hole() {
 }
 
 #[test]
-#[ignore = "P6 Z"]
 fn star_and_heart_are_filled() {
     check("star", &star(), &FillParams::default());
     check("heart", &heart(), &FillParams::default());
@@ -257,7 +255,6 @@ fn star_and_heart_are_filled() {
 }
 
 #[test]
-#[ignore = "P6 Z"]
 fn several_holes_and_a_thin_bridge() {
     let region = Region {
         outer: Path::rect(v(0.0, 0.0), v(60.0, 30.0)),
@@ -270,7 +267,6 @@ fn several_holes_and_a_thin_bridge() {
 }
 
 #[test]
-#[ignore = "P6 Z"]
 fn last_row_at_90_degrees_reaches_the_edge() {
     // P2, «Resta aperto»: the last row stopped 0.2 mm before the edge.
     let params = FillParams {
@@ -287,12 +283,14 @@ fn last_row_at_90_degrees_reaches_the_edge() {
     assert_eq!(max - min, 300, "width in 0.1 mm");
 }
 
-/// Slice Z replaces the zeros with the values of its first green run, after
-/// checking the stitches by hand (preview).
-const EXPECTED: [(&str, u64); 4] = [("C", 0), ("donut", 0), ("star", 0), ("heart", 0)];
+const EXPECTED: [(&str, u64); 4] = [
+    ("C", 0xa2c3_cb08_1618_3ce2),
+    ("donut", 0x9eb1_77d8_1924_5b88),
+    ("star", 0x0c85_e9fc_348f_13b1),
+    ("heart", 0x61c2_9f9e_d0cb_a2eb),
+];
 
 #[test]
-#[ignore = "P6 Z"]
 fn zone_fills_are_deterministic() {
     let regions = [c_shape(), donut(), star(), heart()];
     for ((name, expected), region) in EXPECTED.iter().zip(&regions) {
