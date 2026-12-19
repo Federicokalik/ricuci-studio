@@ -213,7 +213,6 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
 }
 
 #[test]
-#[ignore = "P5 D1"]
 fn every_command_undoes_and_redoes_exactly() {
     let before = sample();
     for command in one_of_each(&before) {
@@ -232,7 +231,6 @@ fn every_command_undoes_and_redoes_exactly() {
 }
 
 #[test]
-#[ignore = "P5 D1"]
 fn a_refused_command_changes_nothing() {
     let before = sample();
     let refused = [
@@ -277,7 +275,6 @@ fn a_refused_command_changes_nothing() {
 }
 
 #[test]
-#[ignore = "P5 D1"]
 fn a_gesture_preview_records_one_step() {
     let before = sample();
     let mut doc = before.clone();
@@ -317,7 +314,6 @@ fn a_gesture_preview_records_one_step() {
 }
 
 #[test]
-#[ignore = "P5 D1"]
 fn the_saved_state_follows_undo_and_redo() {
     let mut doc = sample();
     let mut history = History::new();
@@ -338,4 +334,256 @@ fn the_saved_state_follows_undo_and_redo() {
     assert!(!history.is_saved());
     history.redo(&mut doc).unwrap();
     assert!(history.is_saved());
+}
+
+#[test]
+fn transforms_and_pick_follow_geometry() {
+    let mut doc = sample();
+    let before = doc.objects[1].clone();
+    let rotated = before
+        .transformed(&TransformOp::Rotate {
+            center: Vec2::ZERO,
+            deg: 90.0,
+        })
+        .unwrap();
+    if let (ObjectBody::Shape { shape: a, .. }, ObjectBody::Shape { shape: b, stitch }) =
+        (&before.body, &rotated.body)
+    {
+        assert_eq!(
+            b.nodes[0].pos,
+            Vec2::new(-a.nodes[0].pos.y, a.nodes[0].pos.x)
+        );
+        if let (NodeKind::Curve { handle_out: x, .. }, NodeKind::Curve { handle_out: y, .. }) =
+            (a.nodes[0].kind, b.nodes[0].kind)
+        {
+            assert_eq!(y, Vec2::new(-x.y, x.x));
+        } else {
+            panic!("curve");
+        }
+        if let StitchSpec::Fill(p) = stitch {
+            assert_eq!(p.angle_deg, 135.0);
+        } else {
+            panic!("fill");
+        }
+    } else {
+        panic!("shape");
+    }
+    let mirrored = rotated
+        .transformed(&TransformOp::Mirror {
+            axis: MirrorAxis::Horizontal,
+            center: Vec2::ZERO,
+        })
+        .unwrap();
+    if let ObjectBody::Shape {
+        shape,
+        stitch: StitchSpec::Fill(p),
+    } = mirrored.body
+    {
+        assert_eq!(shape.nodes[0].pos, Vec2::new(0.0, 10.0));
+        assert_eq!(p.angle_deg, 45.0);
+    } else {
+        panic!("fill");
+    }
+    assert!(
+        doc.objects[3]
+            .transformed(&TransformOp::Scale {
+                center: Vec2::ZERO,
+                sx: 2.0,
+                sy: 2.0
+            })
+            .is_err()
+    );
+    assert_eq!(doc.pick(Vec2::new(-15.0, -10.0), 0.1), Some(ObjectId(0)));
+    doc.objects.push(doc.objects[0].clone());
+    doc.objects.last_mut().unwrap().id = ObjectId(4);
+    assert_eq!(doc.pick(Vec2::new(-15.0, -10.0), 0.1), Some(ObjectId(4)));
+    assert!(
+        doc.pick_rect(ricuci_doc::Bounds {
+            min: Vec2::new(-31.0, -21.0),
+            max: Vec2::new(1.0, 1.0)
+        })
+        .contains(&ObjectId(0))
+    );
+    let hit = doc
+        .pick_node(ObjectId(1), Vec2::new(10.0, 0.0), 0.1, true)
+        .unwrap();
+    assert_eq!(hit.part, ricuci_doc::NodePart::Node);
+    let handle = doc
+        .pick_node(
+            ObjectId(1),
+            Vec2::new(10.0, 5.522_847_498_307_934),
+            0.1,
+            true,
+        )
+        .unwrap();
+    assert_eq!(handle.part, ricuci_doc::NodePart::HandleOut);
+}
+
+#[test]
+fn history_discards_redo_and_limits_steps() {
+    let mut doc = sample();
+    let mut history = History::new();
+    for i in 0..501 {
+        history
+            .execute(
+                &mut doc,
+                Command::Rename {
+                    id: ObjectId(0),
+                    name: i.to_string(),
+                },
+            )
+            .unwrap();
+    }
+    for _ in 0..500 {
+        assert!(history.undo(&mut doc).unwrap().is_some());
+    }
+    assert_eq!(history.undo(&mut doc).unwrap(), None);
+    history
+        .preview(
+            &mut doc,
+            Command::Rename {
+                id: ObjectId(0),
+                name: "preview".into(),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut doc,
+            Command::Rename {
+                id: ObjectId(0),
+                name: "new".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(history.redo_kind(), None);
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.objects[0].name, "0");
+}
+
+#[test]
+fn command_errors_are_atomic() {
+    use ricuci_doc::CommandError as E;
+    let doc = sample();
+    let mut invalid = doc.objects[0].clone();
+    if let ObjectBody::Shape { shape, .. } = &mut invalid.body {
+        shape.nodes.clear();
+    }
+    let cases = vec![
+        (Command::RemoveObjects { ids: vec![] }, E::Empty),
+        (
+            Command::RemoveObjects {
+                ids: vec![ObjectId(0), ObjectId(0)],
+            },
+            E::DuplicateId(ObjectId(0)),
+        ),
+        (
+            Command::RemoveObjects {
+                ids: vec![ObjectId(99)],
+            },
+            E::UnknownObject(ObjectId(99)),
+        ),
+        (
+            Command::AddObjects {
+                index: 99,
+                objects: vec![doc.objects[0].clone()],
+            },
+            E::IndexOutOfRange,
+        ),
+        (
+            Command::Reorder {
+                order: vec![ObjectId(0)],
+            },
+            E::InvalidOrder,
+        ),
+        (
+            Command::SetNodes {
+                id: ObjectId(3),
+                nodes: vec![],
+                closed: false,
+            },
+            E::NotAShape(ObjectId(3)),
+        ),
+        (
+            Command::SetStitch {
+                ids: vec![ObjectId(2)],
+                stitch: StitchSpec::Fill(FillParams::default()),
+            },
+            E::StitchNotAllowed(ObjectId(2)),
+        ),
+        (
+            Command::Transform {
+                ids: vec![ObjectId(3)],
+                op: TransformOp::Scale {
+                    center: Vec2::ZERO,
+                    sx: 1.0,
+                    sy: 1.0,
+                },
+            },
+            E::ScaleStitchBlock(ObjectId(3)),
+        ),
+        (
+            Command::ReplaceObjects {
+                objects: vec![invalid],
+            },
+            E::TooFewNodes,
+        ),
+        (Command::SetNextId(0), E::InvalidParameter("next_id")),
+        (
+            Command::Transform {
+                ids: vec![ObjectId(0)],
+                op: TransformOp::Translate(Vec2::new(1e100, 0.0)),
+            },
+            E::OutOfRange,
+        ),
+        (
+            Command::AddObjects {
+                index: 0,
+                objects: vec![doc.objects[0].clone(); 10_001],
+            },
+            E::TooManyObjects,
+        ),
+        (
+            Command::SetNodes {
+                id: ObjectId(0),
+                nodes: vec![corner(0.0, 0.0); 200_001],
+                closed: true,
+            },
+            E::TooManyNodes,
+        ),
+    ];
+    for (command, error) in cases {
+        let mut copy = doc.clone();
+        assert_eq!(command.apply(&mut copy), Err(error));
+        assert_eq!(copy, doc);
+    }
+}
+
+#[test]
+fn running_and_satin_selection_uses_width() {
+    let mut doc = sample();
+    let shape = Shape {
+        nodes: vec![corner(0.0, 0.0), corner(10.0, 0.0)],
+        closed: false,
+    };
+    doc.objects = vec![Object {
+        id: ObjectId(0),
+        name: "line".into(),
+        thread: None,
+        body: ObjectBody::Shape {
+            shape: shape.clone(),
+            stitch: StitchSpec::Running(RunningParams::default()),
+        },
+    }];
+    assert_eq!(doc.pick(Vec2::new(5.0, 0.2), 0.3), Some(ObjectId(0)));
+    assert_eq!(doc.pick(Vec2::new(5.0, 1.0), 0.3), None);
+    doc.objects[0].body = ObjectBody::Shape {
+        shape,
+        stitch: StitchSpec::Satin(ricuci_doc::SatinParams {
+            width: 4.0,
+            ..Default::default()
+        }),
+    };
+    assert_eq!(doc.pick(Vec2::new(5.0, 1.9), 0.0), Some(ObjectId(0)));
+    assert_eq!(doc.pick(Vec2::new(5.0, 2.1), 0.0), None);
 }
