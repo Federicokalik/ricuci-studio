@@ -587,3 +587,51 @@ fn running_and_satin_selection_uses_width() {
     assert_eq!(doc.pick(Vec2::new(5.0, 1.9), 0.0), Some(ObjectId(0)));
     assert_eq!(doc.pick(Vec2::new(5.0, 2.1), 0.0), None);
 }
+
+#[test]
+fn edits_do_not_scan_or_copy_an_unrelated_million_point_block() {
+    use std::time::{Duration, Instant};
+    let mut doc = sample();
+    if let ObjectBody::StitchBlock { points, .. } = &mut doc.objects[3].body {
+        *points = vec![
+            BlockPoint {
+                pos: Vec2::ZERO,
+                kind: BlockKind::Stitch
+            };
+            1_000_000
+        ];
+    } else {
+        panic!("expected a stitch block");
+    }
+    let mut history = History::new();
+    let start = Instant::now();
+    for i in 0..200 {
+        history
+            .execute(
+                &mut doc,
+                Command::Rename {
+                    id: ObjectId(0),
+                    name: format!("name {i}"),
+                },
+            )
+            .unwrap();
+        history.undo(&mut doc).unwrap();
+    }
+    for _ in 0..200 {
+        history
+            .execute(
+                &mut doc,
+                Command::Transform {
+                    ids: vec![ObjectId(0)],
+                    op: TransformOp::Translate(Vec2::new(1.0, 0.0)),
+                },
+            )
+            .unwrap();
+        history.undo(&mut doc).unwrap();
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "unrelated block slowed edits to {elapsed:?}"
+    );
+}
