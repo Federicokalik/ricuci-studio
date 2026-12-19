@@ -157,6 +157,9 @@ pub struct Editor {
     /// Index of each refused object in `output.skipped`: the canvas asks for
     /// every object at every frame.
     errors: HashMap<ObjectId, usize>,
+    /// Stitches of each exported object (needle penetrations, as the Trama
+    /// and the status bar count them).
+    stitches: HashMap<ObjectId, usize>,
     mesh: Arc<StitchMesh>,
 }
 
@@ -197,6 +200,7 @@ impl Editor {
             generation: 0,
             output: Arc::default(),
             errors: HashMap::new(),
+            stitches: HashMap::new(),
             mesh: Arc::default(),
         };
         editor.refresh();
@@ -394,6 +398,23 @@ impl Editor {
             .enumerate()
             .map(|(index, skipped)| (skipped.id, index))
             .collect();
+        self.stitches = output
+            .spans
+            .iter()
+            .map(|span| {
+                let count = output
+                    .design
+                    .records
+                    .get(span.records.clone())
+                    .map_or(0, |records| {
+                        records
+                            .iter()
+                            .filter(|r| r.command == ricuci_doc::machine::Command::Stitch)
+                            .count()
+                    });
+                (span.id, count)
+            })
+            .collect();
         self.output = Arc::new(output);
         self.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         true
@@ -415,6 +436,13 @@ impl Editor {
     #[must_use]
     pub fn mesh(&self) -> &Arc<StitchMesh> {
         &self.mesh
+    }
+
+    /// Stitches of the object `id` in the export, as of the last refresh;
+    /// zero when it has none.
+    #[must_use]
+    pub fn stitch_count(&self, id: ObjectId) -> usize {
+        self.stitches.get(&id).copied().unwrap_or(0)
     }
 
     /// Why the shape `id` has no stitches, as of the last refresh.
@@ -473,6 +501,37 @@ mod tests {
         editor.stale = true;
         assert!(editor.refresh());
         assert_ne!(editor.generation(), first);
+    }
+
+    #[test]
+    fn the_stitch_count_of_an_object_matches_the_status_bar() {
+        use ricuci_doc::{Object, ObjectBody, Shape, StitchKind, StitchSpec, Vec2};
+        let mut editor = Editor::new();
+        let ids = editor.document().new_ids(2);
+        let objects = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let x = i as f64 * 30.0;
+                let shape = Shape::rect(Vec2::new(x - 40.0, -10.0), Vec2::new(x - 20.0, 10.0));
+                Object {
+                    id,
+                    name: format!("o{i}"),
+                    thread: None,
+                    body: ObjectBody::Shape {
+                        shape,
+                        stitch: StitchSpec::default_for(StitchKind::Fill),
+                    },
+                }
+            })
+            .collect();
+        editor
+            .execute(Command::AddObjects { index: 0, objects })
+            .unwrap();
+        editor.refresh();
+        let total: usize = ids.iter().map(|&id| editor.stitch_count(id)).sum();
+        assert!(editor.stitch_count(ids[0]) > 0);
+        assert_eq!(total, editor.mesh().stats.stitches);
     }
 
     #[test]

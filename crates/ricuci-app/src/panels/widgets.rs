@@ -220,12 +220,7 @@ pub fn object_type_name(obj: &Object) -> &'static str {
 /// Number of mesh instances of the object `id`, from the current mesh.
 #[must_use]
 pub fn object_points(editor: &Editor, id: ObjectId) -> usize {
-    editor
-        .mesh()
-        .spans
-        .iter()
-        .find(|span| span.id == id)
-        .map_or(0, |span| span.count)
+    editor.stitch_count(id)
 }
 
 /// A button with a colour swatch of `size` points and an accessible name.
