@@ -41,6 +41,7 @@ pub fn rule_title(rule: Rule) -> &'static str {
         Rule::OutsideHoop => tr("check.title_outside_hoop"),
         Rule::SeparateTwins => tr("check.title_separate_twins"),
         Rule::NotStitched => tr("check.title_not_stitched"),
+        Rule::Unfinished => tr("check.title_unfinished"),
     }
 }
 
@@ -54,8 +55,8 @@ pub fn rule_fix_label(rule: Rule) -> &'static str {
         Rule::ColorChanges => tr("check.fix_color_changes"),
         Rule::OutsideHoop => tr("check.fix_outside_hoop"),
         Rule::SeparateTwins => tr("check.fix_separate_twins"),
-        // NotStitched has no correction (ADR 0017, point 7).
-        Rule::NotStitched => "",
+        // NotStitched and Unfinished have no correction (ADR 0017, point 7).
+        Rule::NotStitched | Rule::Unfinished => "",
     }
 }
 
@@ -149,6 +150,10 @@ pub fn detail_text(issue: &Issue) -> String {
             &[("objects", &format::count(*objects))],
         ),
         Detail::NotStitched { error } => format::stitch_error_text(error),
+        Detail::Unfinished { rules } => {
+            let titles: Vec<&str> = rules.iter().map(|rule| rule_title(*rule)).collect();
+            tr_args("check.detail_unfinished", &[("rules", &titles.join(", "))])
+        }
     }
 }
 
@@ -158,6 +163,8 @@ pub fn no_fix_text(no_fix: NoFix) -> &'static str {
     match no_fix {
         NoFix::DesignTooLarge => tr("check.no_fix_design_too_large"),
         NoFix::EngineRefused => tr("check.no_fix_engine_refused"),
+        NoFix::TooMuchWork => tr("check.no_fix_too_much_work"),
+        NoFix::TooManyPoints => tr("check.no_fix_too_many_points"),
     }
 }
 
@@ -626,7 +633,7 @@ mod tests {
     fn every_rule_has_its_title_and_its_fix_label() {
         for rule in Rule::ALL {
             assert!(!rule_title(rule).is_empty(), "{rule:?}");
-            if rule == Rule::NotStitched {
+            if matches!(rule, Rule::NotStitched | Rule::Unfinished) {
                 assert!(rule_fix_label(rule).is_empty());
             } else {
                 assert!(!rule_fix_label(rule).is_empty(), "{rule:?}");
@@ -635,9 +642,33 @@ mod tests {
         for severity in [Severity::Error, Severity::Warning, Severity::Info] {
             assert!(!severity_label(severity).is_empty());
         }
-        for reason in [NoFix::DesignTooLarge, NoFix::EngineRefused] {
+        for reason in [
+            NoFix::DesignTooLarge,
+            NoFix::EngineRefused,
+            NoFix::TooMuchWork,
+            NoFix::TooManyPoints,
+        ] {
             assert!(!no_fix_text(reason).is_empty());
         }
+    }
+
+    #[test]
+    fn the_unfinished_detail_names_the_rules() {
+        let unfinished = issue(
+            Detail::Unfinished {
+                rules: vec![Rule::Layers, Rule::SeparateTwins],
+            },
+            Severity::Info,
+            Vec::new(),
+        );
+        assert_eq!(
+            detail_text(&unfinished),
+            format!(
+                "Disegno troppo complesso: si sono fermate le regole {}, {}.",
+                rule_title(Rule::Layers),
+                rule_title(Rule::SeparateTwins)
+            )
+        );
     }
 
     #[test]

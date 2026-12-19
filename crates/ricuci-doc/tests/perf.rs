@@ -493,3 +493,304 @@ fn dragging_a_shape_over_twenty_holed_fills() {
     );
     assert!(worst < limit(8), "worst frame {worst:?}");
 }
+
+// Second round of the review (N1, N2, N3, N5): the cases of its bench.
+
+/// A star fill of `nodes` corner nodes around `center`, the radii `outer`
+/// and `inner` in turn.
+fn star(id: u64, center: Vec2, outer: f64, inner: f64, nodes: u32, rgb: u32) -> Object {
+    let nodes = (0..nodes)
+        .map(|i| {
+            let (sin, cos) = ricuci_geom::sin_cos_deg(360.0 * f64::from(i) / f64::from(nodes));
+            let r = if i % 2 == 0 { outer } else { inner };
+            Node::new(center + Vec2::new(cos * r, sin * r), NodeKind::Corner)
+        })
+        .collect();
+    shape_object(
+        id,
+        Shape {
+            nodes,
+            closed: true,
+        },
+        StitchSpec::Fill(FillParams::default()),
+        rgb,
+    )
+}
+
+/// A fill of 170 × 170 mm with 64 knockouts: stars of 1001 nodes (radii 6
+/// and 2.5 mm) on a grid of 20 mm, all on the fill. With radii of 9 and
+/// 4 mm the stars alone reach the stitches of a document.
+fn fill_with_star_holes() -> Document {
+    let mut objects = vec![square(0, Vec2::new(-85.0, -85.0), 170.0, 0x00aa_0000)];
+    for k in 0..64u64 {
+        let center = Vec2::new((k % 8) as f64 * 20.0 - 70.0, (k / 8) as f64 * 20.0 - 70.0);
+        objects.push(star(k + 1, center, 6.0, 2.5, 1001, 0x0000_00aa));
+    }
+    if let ObjectBody::Shape { knockouts, .. } = &mut objects[0].body {
+        *knockouts = (1..=64).map(ObjectId).collect();
+    }
+    doc_of(objects)
+}
+
+/// What `Editor::refresh` does after a change: the export and the check.
+fn refresh(
+    doc: &Document,
+    cache: &mut StitchCache,
+) -> (ricuci_doc::MachineOutput, Vec<check::Issue>) {
+    let output = doc.to_machine(cache);
+    cache.retain(doc);
+    let issues = check::check(doc, &output, cache);
+    (output, issues)
+}
+
+fn translate(doc: &mut Document, id: u64, by: Vec2) {
+    Command::Transform {
+        ids: vec![ObjectId(id)],
+        op: ricuci_doc::TransformOp::Translate(by),
+    }
+    .apply(doc)
+    .unwrap();
+}
+
+#[test]
+fn a_fill_with_64_star_holes() {
+    let _serial = serial();
+    let mut doc = fill_with_star_holes();
+    assert_eq!(validate::document(&doc), Ok(()));
+    let mut cache = StitchCache::new();
+    let (output, _) = timed("64 star holes: open", 3_000, || refresh(&doc, &mut cache));
+    // The shrink of one star is too complex on its own (`TASK_UNITS`): the
+    // fill has no stitches. The stars need no boolean operation: they are
+    // sewn up to the stitches of a document.
+    assert_eq!(
+        output.skipped.first(),
+        Some(&ricuci_doc::SkippedObject {
+            id: ObjectId(0),
+            error: ricuci_doc::StitchError::TooLarge
+        })
+    );
+    let sewn = output.spans.len();
+    eprintln!("64 star holes: {sewn} stars sewn");
+    assert!(sewn == 64 || output.design.records.len() > ricuci_doc::MAX_DOCUMENT_STITCHES);
+    timed("64 star holes: move a hole on the fill", 3_000, || {
+        translate(&mut doc, 20, Vec2::new(1.0, 0.0));
+        refresh(&doc, &mut cache)
+    });
+    // Away from the fill the hole changes nothing of its stitches, and costs
+    // no boolean operation. The stitches of the star itself (15 ms in
+    // `ricuci-stitch`) are generated before the timed refresh, which
+    // measures the work of the document.
+    translate(&mut doc, 20, Vec2::new(500.0, 0.0));
+    let (away, _) = refresh(&doc, &mut cache);
+    let start = Instant::now();
+    translate(&mut doc, 20, Vec2::new(1.0, 0.0));
+    let _ = cache.stitches(&doc, &doc.objects[20]);
+    let restitch = start.elapsed();
+    let (moved, _) = timed("64 star holes: move a hole away from the fill", 50, || {
+        refresh(&doc, &mut cache)
+    });
+    eprintln!("64 star holes: the stitches of the moved star took {restitch:?}");
+    assert_eq!(away.spans[0], moved.spans[0]);
+    assert_eq!(
+        away.design.records[away.spans[0].records.clone()],
+        moved.design.records[moved.spans[0].records.clone()]
+    );
+}
+
+/// A comb fill: a spine along x and `teeth` teeth half the `pitch` wide,
+/// as long as the spine; `turned` swaps x and y.
+fn comb(id: u64, origin: Vec2, teeth: u32, pitch: f64, turned: bool, rgb: u32) -> Object {
+    let length = f64::from(teeth) * pitch;
+    let spine = 1.0;
+    let mut points = vec![(0.0, 0.0), (length, 0.0), (length, spine)];
+    for t in (0..teeth).rev() {
+        let (x0, x1) = (f64::from(t) * pitch, (f64::from(t) + 0.5) * pitch);
+        points.extend([
+            (x1, spine),
+            (x1, spine + length),
+            (x0, spine + length),
+            (x0, spine),
+        ]);
+    }
+    let nodes = points
+        .into_iter()
+        .map(|(x, y)| {
+            let p = if turned {
+                Vec2::new(y, x)
+            } else {
+                Vec2::new(x, y)
+            };
+            Node::new(origin + p, NodeKind::Corner)
+        })
+        .collect();
+    shape_object(
+        id,
+        Shape {
+            nodes,
+            closed: true,
+        },
+        StitchSpec::Fill(FillParams::default()),
+        rgb,
+    )
+}
+
+/// 40 pairs of crossed combs of `teeth` teeth on 60 mm, in two
+/// alternating colours.
+fn crossed_combs(teeth: u32) -> Document {
+    let mut objects = Vec::new();
+    let pitch = 60.0 / f64::from(teeth);
+    for k in 0..40u64 {
+        let origin = Vec2::new((k % 8) as f64 * 70.0 - 280.0, (k / 8) as f64 * 70.0 - 175.0);
+        objects.push(comb(2 * k, origin, teeth, pitch, false, 0x00aa_0000));
+        objects.push(comb(2 * k + 1, origin, teeth, pitch, true, 0x0000_00aa));
+    }
+    doc_of(objects)
+}
+
+#[test]
+fn crossed_combs_are_checked_within_the_budget() {
+    let _serial = serial();
+    // 50 teeth: every pair fits in the budget; 240 teeth: the budget runs
+    // out and the check says so.
+    for (teeth, stops) in [(50, false), (240, true)] {
+        let doc = crossed_combs(teeth);
+        assert_eq!(validate::document(&doc), Ok(()));
+        let mut cache = StitchCache::new();
+        let output = doc.to_machine(&mut cache);
+        let first = timed(
+            &format!("40 crossed comb pairs of {teeth} teeth: first check"),
+            1_500,
+            || check::check(&doc, &output, &mut cache),
+        );
+        let unfinished: Vec<_> = first
+            .iter()
+            .filter(|i| i.rule() == Rule::Unfinished)
+            .map(|i| &i.detail)
+            .collect();
+        let layers = first.iter().filter(|i| i.rule() == Rule::Layers).count();
+        eprintln!("40 crossed comb pairs of {teeth} teeth: {layers} layers, {unfinished:?}");
+        assert_eq!(unfinished.len(), usize::from(stops));
+        let again = timed(
+            &format!("40 crossed comb pairs of {teeth} teeth: refresh without changes"),
+            50,
+            || {
+                let output = doc.to_machine(&mut cache);
+                check::check(&doc, &output, &mut cache)
+            },
+        );
+        assert_eq!(first, again);
+        // A cold cache finds the same issues.
+        let mut cold = StitchCache::new();
+        let output = doc.to_machine(&mut cold);
+        assert_eq!(check::check(&doc, &output, &mut cold), first);
+    }
+}
+
+#[test]
+fn separate_stars_are_checked_quickly() {
+    let _serial = serial();
+    let mut doc = doc_of(
+        (0..40u64)
+            .map(|k| {
+                let center = Vec2::new((k % 8) as f64 * 25.0 - 90.0, (k / 8) as f64 * 25.0 - 60.0);
+                star(k, center, 10.0, 5.0, 1001, 0x0011_2233)
+            })
+            .collect(),
+    );
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    timed("40 separate stars: first check", 1_500, || {
+        check::check(&doc, &output, &mut cache)
+    });
+    timed("40 separate stars: move all", 1_500, || {
+        Command::Transform {
+            ids: doc.objects.iter().map(|o| o.id).collect(),
+            op: ricuci_doc::TransformOp::Translate(Vec2::new(1.0, 1.0)),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        refresh(&doc, &mut cache)
+    });
+}
+
+#[test]
+fn fix_all_on_stacked_fills() {
+    let _serial = serial();
+    // The 250 squares of `overlapping_squares_are_checked_quickly`.
+    let doc = doc_of(
+        (0..250u64)
+            .map(|id| {
+                let shift = id as f64 * 0.01;
+                square(
+                    id,
+                    Vec2::new(shift, shift),
+                    10.0,
+                    if id.is_multiple_of(2) {
+                        0x00AA_0000
+                    } else {
+                        0x0000_00AA
+                    },
+                )
+            })
+            .collect(),
+    );
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    let issues = check::check(&doc, &output, &mut cache);
+    let command = timed("250 stacked fills: fix_all", 1_000, || {
+        check::fix_all(&doc, &issues)
+    })
+    .unwrap();
+    let mut fixed = doc.clone();
+    command.apply(&mut fixed).unwrap();
+    let mut cache = StitchCache::new();
+    let (_, after) = refresh(&fixed, &mut cache);
+    // The first square takes the 64 knockouts it can hold
+    // (`MAX_KNOCKOUTS`): 64 of the squares up to the 100th (the issues
+    // before the fix) no longer make layers.
+    let early = |issues: &[check::Issue]| {
+        issues
+            .iter()
+            .filter(|i| i.rule() == Rule::Layers && i.objects[0].0 <= 100)
+            .count()
+    };
+    eprintln!(
+        "250 stacked fills: layers of the first 100 squares, {} before, {} after",
+        early(&issues),
+        early(&after)
+    );
+    assert_eq!(early(&issues), 100);
+    assert_eq!(early(&after), 100 - 64);
+}
+
+/// Same document, same records and issues: with a cold cache, and after
+/// moves and their Undo with a warm one (the budget depends on the
+/// document only).
+#[test]
+fn results_do_not_depend_on_the_cache() {
+    let _serial = serial();
+    let mut doc = fill_with_star_holes();
+    let mut cache = StitchCache::new();
+    let start = refresh(&doc, &mut cache);
+    let mut history = ricuci_doc::History::new();
+    for (id, by) in [(3, 1.0), (20, -2.0), (0, 0.5), (40, 300.0), (40, 1.0)] {
+        history
+            .execute(
+                &mut doc,
+                Command::Transform {
+                    ids: vec![ObjectId(id)],
+                    op: ricuci_doc::TransformOp::Translate(Vec2::new(by, 0.0)),
+                },
+            )
+            .unwrap();
+        let _ = refresh(&doc, &mut cache);
+    }
+    while history.undo(&mut doc).unwrap().is_some() {
+        let _ = refresh(&doc, &mut cache);
+    }
+    assert_eq!(doc, fill_with_star_holes());
+    let warm = refresh(&doc, &mut cache);
+    assert_eq!(warm, start);
+    let cold = refresh(&doc, &mut StitchCache::new());
+    assert_eq!(cold, start);
+}

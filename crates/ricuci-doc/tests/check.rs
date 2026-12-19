@@ -10,7 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ricuci_doc::check::{self, Issue, NoFix, Rule, Severity};
+use ricuci_doc::check::{self, Detail, Issue, NoFix, Rule, Severity};
 use ricuci_doc::{
     Command, Document, FillParams, HoopSize, Object, ObjectBody, ObjectId, RunningParams,
     SatinParams, Shape, StitchCache, StitchSpec, Thread, Vec2,
@@ -38,11 +38,19 @@ fn issues(doc: &Document) -> Vec<Issue> {
     check::check(doc, &output, &mut cache)
 }
 
+/// Units of boolean work of the check of the [`Rule::Unfinished`] case: less
+/// than any test of two covers.
+const SMALL_BUDGET: u64 = 1;
+
 fn of_rule(doc: &Document, rule: Rule) -> Vec<Issue> {
-    issues(doc)
-        .into_iter()
-        .filter(|i| i.rule() == rule)
-        .collect()
+    let found = if rule == Rule::Unfinished {
+        let mut cache = StitchCache::new();
+        let output = doc.to_machine(&mut cache);
+        check::check_within(doc, &output, &mut cache, SMALL_BUDGET)
+    } else {
+        issues(doc)
+    };
+    found.into_iter().filter(|i| i.rule() == rule).collect()
 }
 
 fn satin(width: f64, split_mm: Option<f64>) -> StitchSpec {
@@ -173,6 +181,22 @@ fn case(rule: Rule) -> (Document, Document) {
             };
             (block(false), block(true))
         }
+        Rule::Unfinished => {
+            // Checked with `SMALL_BUDGET`: two fills that overlap need a
+            // test of their covers, two apart need none.
+            let fill = |id, x| {
+                object(
+                    id,
+                    Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0)),
+                    StitchSpec::Fill(FillParams::default()),
+                    0x112233 + id as u32,
+                )
+            };
+            (
+                doc_of(vec![fill(0, 0.0), fill(1, 5.0)]),
+                doc_of(vec![fill(0, 0.0), fill(1, 20.0)]),
+            )
+        }
         Rule::SeparateTwins => {
             let fill = |id, x| {
                 object(
@@ -255,10 +279,32 @@ fn separate_twins() {
     assert_rule(Rule::SeparateTwins);
 }
 
+#[test]
+fn unfinished() {
+    assert_rule(Rule::Unfinished);
+    let (positive, _) = case(Rule::Unfinished);
+    let found = of_rule(&positive, Rule::Unfinished);
+    assert_eq!(
+        found[0].detail,
+        Detail::Unfinished {
+            rules: vec![Rule::Layers]
+        }
+    );
+    assert_eq!(found[0].severity, Severity::Info);
+    assert_eq!(found[0].no_fix, Some(NoFix::TooMuchWork));
+    assert!(found[0].objects.is_empty());
+    // With the budget of the check the same document is checked in full.
+    assert!(
+        issues(&positive)
+            .iter()
+            .all(|i| i.rule() != Rule::Unfinished)
+    );
+}
+
 /// Every rule has its case: the list of tests above covers [`Rule::ALL`].
 #[test]
 fn every_rule_has_a_test() {
-    assert_eq!(Rule::ALL.len(), 7);
+    assert_eq!(Rule::ALL.len(), 8);
 }
 
 /// «Correggi tutto» is one step and leaves no fixable issue of the W0 rules.
@@ -387,7 +433,8 @@ fn fix_all_covers_every_rule() {
     }
     let doc = doc_of(objects);
     let found = issues(&doc);
-    for rule in Rule::ALL {
+    // `Unfinished` needs a smaller budget: its own test.
+    for (rule, _) in fixtures {
         assert!(
             found.iter().any(|issue| issue.rule() == rule),
             "missing {rule:?}"
@@ -399,4 +446,37 @@ fn fix_all_covers_every_rule() {
         .apply(&mut fixed)
         .unwrap();
     assert!(issues(&fixed).iter().all(|issue| issue.fix.is_none()));
+}
+
+/// N8: the trims of a block that would pass `MAX_BLOCK_POINTS` are no
+/// correction, with the reason.
+#[test]
+fn jump_fix_within_the_records_of_a_document() {
+    use ricuci_doc::{BlockKind, BlockPoint, MAX_BLOCK_POINTS};
+    let block = |count: usize| {
+        let mut points = vec![
+            BlockPoint {
+                pos: Vec2::new(20.0, 0.0),
+                kind: BlockKind::Stitch,
+            };
+            count
+        ];
+        points[0].pos = Vec2::ZERO;
+        points[1].kind = BlockKind::Jump;
+        doc_of(vec![Object {
+            id: ObjectId(0),
+            name: String::new(),
+            thread: Some(Thread::rgb(1)),
+            body: ObjectBody::StitchBlock {
+                points,
+                color_change_at: None,
+            },
+        }])
+    };
+    // One run of jumps: one trim more.
+    let fits = of_rule(&block(MAX_BLOCK_POINTS - 1), Rule::JumpWithoutTrim);
+    assert!(fits[0].fix.is_some() && fits[0].no_fix.is_none());
+    let full = of_rule(&block(MAX_BLOCK_POINTS), Rule::JumpWithoutTrim);
+    assert_eq!(full[0].fix, None);
+    assert_eq!(full[0].no_fix, Some(NoFix::TooManyPoints));
 }

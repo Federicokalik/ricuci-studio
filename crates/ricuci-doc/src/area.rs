@@ -10,23 +10,35 @@
 //!   - running stitch and stitch blocks: no cover (`None`).
 //! - **Sewn area** of a fill ([`Document::sewn_area`]): its cover minus the
 //!   union of the covers of its knockouts, each shrunk by
-//!   [`DocSettings::overlap_mm`]. Knockouts that are missing, or not after
-//!   the object in the sewing order, are ignored.
+//!   [`DocSettings::overlap_mm`]. Knockouts that are missing, not after the
+//!   object in the sewing order, or whose box cannot reach the box of the
+//!   object ([`reaches`]) are ignored.
 //! - Curves are flattened within [`AREA_TOLERANCE_MM`].
 //! - Deterministic: only the operations of `ricuci-geom` (ADR 0016).
+//! - **Work**: one cover, one shrunk cover and one difference are each a
+//!   task of at most [`TASK_UNITS`] units of boolean work, whatever the
+//!   budget of the caller ([`crate::stitching`]).
 //!
 //! [`DocSettings::overlap_mm`]: crate::DocSettings::overlap_mm
 
-use ricuci_geom::{Area, BooleanError, FillRule, Vec2, flatten, offset, ring_from_path, stroke};
+use ricuci_geom::{
+    Area, BooleanError, FillRule, GRID_MM, Vec2, Work, flatten, offset_within, ring_from_path,
+    stroke_within,
+};
 
 use crate::document::Document;
-use crate::object::{ContourRole, Object, ObjectBody, ObjectId, Shape, StitchSpec};
+use crate::object::{Bounds, ContourRole, Object, ObjectBody, ObjectId, Shape, StitchSpec};
 
 /// Flattening tolerance of curves before boolean operations, mm.
 pub const AREA_TOLERANCE_MM: f64 = 0.01;
 
 /// Mitre limit of the shrink of a knockout.
 pub const KNOCKOUT_MITER_LIMIT: f64 = 2.0;
+
+/// Most units of boolean work of one task (a cover, a shrunk cover, a
+/// difference, a test of two covers): the budget of one operation of
+/// `ricuci-geom` before the shared budget.
+pub const TASK_UNITS: u64 = Work::DEFAULT_UNITS;
 
 impl Object {
     /// The area the object covers (see the module contract); `None` for a
@@ -36,6 +48,11 @@ impl Object {
     ///
     /// [`BooleanError`] from the geometry (limits of untrusted input).
     pub fn coverage(&self) -> Result<Option<Area>, BooleanError> {
+        self.coverage_within(&mut Work::new(TASK_UNITS))
+    }
+
+    /// As [`Self::coverage`], charging `work`.
+    pub(crate) fn coverage_within(&self, work: &mut Work) -> Result<Option<Area>, BooleanError> {
         let ObjectBody::Shape {
             shape,
             stitch,
@@ -55,7 +72,7 @@ impl Object {
                     return Err(BooleanError::OutOfRange);
                 };
                 let points: Vec<Vec2> = vertices.into_iter().map(|v| v.point).collect();
-                stroke(&points, shape.closed, p.width / 2.0).map(Some)
+                stroke_within(&points, shape.closed, p.width / 2.0, work).map(Some)
             }
             StitchSpec::Fill(_) => {
                 let added = std::iter::once(shape).chain(
@@ -68,12 +85,12 @@ impl Object {
                     .iter()
                     .filter(|c| c.role == ContourRole::Cut)
                     .map(|c| &c.shape);
-                let cover = union_of(added)?;
-                let holes = union_of(cut)?;
+                let cover = union_of(added, work)?;
+                let holes = union_of(cut, work)?;
                 if holes.is_empty() {
                     Ok(Some(cover))
                 } else {
-                    cover.difference(&holes).map(Some)
+                    cover.difference_within(&holes, work).map(Some)
                 }
             }
         }
@@ -82,20 +99,78 @@ impl Object {
 
 /// The union of the closed `shapes`, each on its own: the orientation of a
 /// shape never turns it into a hole of another.
-fn union_of<'a>(shapes: impl Iterator<Item = &'a Shape>) -> Result<Area, BooleanError> {
+fn union_of<'a>(
+    shapes: impl Iterator<Item = &'a Shape>,
+    work: &mut Work,
+) -> Result<Area, BooleanError> {
     let mut areas = Vec::new();
     for shape in shapes {
         let Some(path) = shape.to_path() else {
             continue;
         };
         if let Some(ring) = ring_from_path(&path, AREA_TOLERANCE_MM) {
-            areas.push(Area::from_rings(&[ring], FillRule::NonZero)?);
+            areas.push(Area::from_rings_within(&[ring], FillRule::NonZero, work)?);
         }
     }
     match areas.len() {
         0 => Ok(Area::empty()),
         1 => Ok(areas.pop().unwrap_or_default()),
-        _ => Area::union_all(&areas),
+        _ => Area::union_all_within(&areas, work),
+    }
+}
+
+/// The cover of a knockout shrunk by `overlap_mm`.
+pub(crate) fn shrunk_within(
+    cover: &Area,
+    overlap_mm: f64,
+    work: &mut Work,
+) -> Result<Area, BooleanError> {
+    offset_within(cover, -overlap_mm, KNOCKOUT_MITER_LIMIT, work)
+}
+
+/// The sewn area: `cover` minus the union of `cuts`.
+pub(crate) fn sewn_within(
+    cover: &Area,
+    cuts: &[&Area],
+    work: &mut Work,
+) -> Result<Area, BooleanError> {
+    let cuts: Vec<&Area> = cuts.iter().copied().filter(|c| !c.is_empty()).collect();
+    match cuts.as_slice() {
+        [] => Ok(cover.clone()),
+        [one] => cover.difference_within(one, work),
+        _ => {
+            let all: Vec<Area> = cuts.into_iter().cloned().collect();
+            cover.difference_within(&Area::union_all_within(&all, work)?, work)
+        }
+    }
+}
+
+/// The box that surely holds the cover of `object` when its bounds are
+/// `bounds`: a satin stroke reaches its mitre limit (twice the half width,
+/// the bounds hold one) and the grid rounds by half a cell.
+pub(crate) fn cover_box(object: &Object, bounds: Option<Bounds>) -> Option<Bounds> {
+    let ObjectBody::Shape { stitch, .. } = &object.body else {
+        return bounds;
+    };
+    let extra = match stitch {
+        StitchSpec::Satin(p) => p.width / 2.0,
+        _ => 0.0,
+    } + 4.0 * GRID_MM;
+    bounds.map(|b| Bounds {
+        min: b.min - Vec2::new(extra, extra),
+        max: b.max + Vec2::new(extra, extra),
+    })
+}
+
+/// Whether the cover of a knockout whose [`cover_box`] is `knockout` can
+/// reach an object whose bounds are `own`: their boxes meet. An object
+/// without bounds (nothing to flatten) is never reached.
+pub(crate) fn reaches(own: Option<Bounds>, knockout: Option<Bounds>) -> bool {
+    match (own, knockout) {
+        (Some(a), Some(b)) => {
+            a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+        }
+        _ => false,
     }
 }
 
@@ -122,22 +197,26 @@ impl Document {
         let Some(cover) = object.coverage()? else {
             return Ok(None);
         };
+        let own = object.bounds();
         let mut cuts = Vec::new();
         for knockout in knockouts {
             let Some(above) = self.index_of(*knockout).filter(|&i| i > index) else {
                 continue;
             };
-            if let Some(area) = self.objects[above].coverage()? {
-                let shrunk = offset(&area, -self.settings.overlap_mm, KNOCKOUT_MITER_LIMIT)?;
-                if !shrunk.is_empty() {
-                    cuts.push(shrunk);
-                }
+            let above = &self.objects[above];
+            if !reaches(own, cover_box(above, above.bounds())) {
+                continue;
+            }
+            if let Some(area) = above.coverage()? {
+                cuts.push(shrunk_within(
+                    &area,
+                    self.settings.overlap_mm,
+                    &mut Work::new(TASK_UNITS),
+                )?);
             }
         }
-        if cuts.is_empty() {
-            return Ok(Some(cover));
-        }
-        cover.difference(&Area::union_all(&cuts)?).map(Some)
+        let cuts: Vec<&Area> = cuts.iter().collect();
+        sewn_within(&cover, &cuts, &mut Work::new(TASK_UNITS)).map(Some)
     }
 }
 

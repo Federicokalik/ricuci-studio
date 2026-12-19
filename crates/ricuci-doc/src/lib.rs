@@ -46,7 +46,7 @@ pub use document::{
     DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_CONTOURS, MAX_DOCUMENT_STITCHES,
     MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
 };
-pub use export::{MachineOutput, ObjectSpan, SkippedObject};
+pub use export::{DOC_WORK_UNITS, MachineOutput, ObjectSpan, SkippedObject};
 pub use history::History;
 pub use import::ImportError;
 pub use machine::{DesignInfo, Extents, Hoop, MachineDesign, Record, Thread};
@@ -55,7 +55,7 @@ pub use object::{
     ObjectId, Quality, Shape, StitchKind, StitchSpec,
 };
 pub use pick::{NodeHit, NodePart};
-pub use stitching::{Fingerprint, StitchCache, Stitched};
+pub use stitching::{Fingerprint, MAX_CACHED_VERTICES, StitchCache, Stitched};
 pub use transform::{MirrorAxis, TransformOp};
 
 pub use ricuci_geom::{Area, BooleanError, Path, Piece, Ring, Seg, Vec2, Vertex, flatten};

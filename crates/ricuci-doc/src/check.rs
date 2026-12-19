@@ -14,11 +14,18 @@
 //!   why ([`NoFix`]).
 //! - Bounded work (P6 security review): at most [`MAX_ISSUES_PER_RULE`]
 //!   issues per rule. The rules that compare covers take the pairs of
-//!   touching boxes and the work budget of [`crate::order`]; a rule whose
-//!   budget runs out stops there. An object whose cover fails (limits of the
-//!   geometry) is left out of the rules that read covers.
-//! - The covers and the bounding boxes come from the [`StitchCache`] of the
-//!   export: a second check of the same document computes none.
+//!   touching boxes; only the objects of such a pair get a cover. An object
+//!   whose cover fails (limits of the geometry) is left out of the rules that
+//!   read covers.
+//! - **Budget** (second round of the review): one budget of
+//!   [`CHECK_WORK_UNITS`] for the covers, the layers, the order and the
+//!   twins, in this order; the same document charges the same units,
+//!   whatever the cache holds ([`crate::stitching`]). A rule whose budget
+//!   runs out stops there, and the check ends with one [`Rule::Unfinished`]
+//!   issue that names the rules that stopped.
+//! - The covers, the bounding boxes and the tests of two covers come from
+//!   the [`StitchCache`] of the export: a second check of the same document
+//!   computes none.
 //! - Rules and thresholds (our values, to be checked with S1):
 //!
 //! | Rule | When | Severity | Correction |
@@ -30,8 +37,17 @@
 //! | [`Rule::OutsideHoop`] | a record outside the hoop | error | the design moved to the centre, if it fits |
 //! | [`Rule::SeparateTwins`] | fills with the same thread and parameters that touch, with no overlapping object sewn between them | information | merge |
 //! | [`Rule::NotStitched`] | the engine refused an object, also for the document budget | error | none |
+//! | [`Rule::Unfinished`] | the budget of the check ran out | information | none |
+//!
+//! - [`fix_all`]: at most [`MAX_FIX_PASSES`] passes, on one budget of
+//!   [`CHECK_WORK_UNITS`] for its checks and exports. A pass applies the
+//!   corrections of one check that still apply, then checks again. The
+//!   knockouts of a layers correction are added to those the fill has then;
+//!   a correction that replaces what an earlier one of the same pass
+//!   changed (records of a block, a merge) waits for the next pass.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ricuci_geom::{GRID_MM, Vec2};
 use ricuci_stitch::{FillParams, StitchError};
@@ -40,9 +56,16 @@ use crate::command::Command;
 use crate::document::Document;
 use crate::export::MachineOutput;
 use crate::object::{Bounds, Object, ObjectBody, ObjectId, StitchSpec};
-use crate::order::{BoxPairs, Budget, Spent, common_box, common_disc, intersection, overlap};
-use crate::stitching::{Cover, Covered, StitchCache};
+use crate::order::{BoxPairs, Geometry, Spent, common_box};
+use crate::stitching::{Budget, Cover, StitchCache};
 use crate::transform::TransformOp;
+
+/// Units of boolean work of one check, about 0.7 s in a release build
+/// (module contract).
+pub const CHECK_WORK_UNITS: u64 = 200_000_000;
+
+/// Most passes of [`fix_all`].
+pub const MAX_FIX_PASSES: usize = 3;
 
 /// Smallest overlap area that counts as an extra layer, mm².
 pub const LAYER_MIN_AREA_MM2: f64 = 4.0;
@@ -73,11 +96,13 @@ pub enum Rule {
     SeparateTwins,
     /// Objects without stitches.
     NotStitched,
+    /// The check stopped some rules: the design needs too much work.
+    Unfinished,
 }
 
 impl Rule {
     /// Every rule, in the order of the issues.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Layers,
         Self::WideSatin,
         Self::JumpWithoutTrim,
@@ -85,6 +110,7 @@ impl Rule {
         Self::OutsideHoop,
         Self::SeparateTwins,
         Self::NotStitched,
+        Self::Unfinished,
     ];
 }
 
@@ -143,6 +169,11 @@ pub enum Detail {
         /// Why the engine refused the object.
         error: StitchError,
     },
+    /// [`Rule::Unfinished`].
+    Unfinished {
+        /// The rules that stopped, in the order of [`Rule::ALL`].
+        rules: Vec<Rule>,
+    },
 }
 
 impl Detail {
@@ -157,6 +188,7 @@ impl Detail {
             Self::OutsideHoop { .. } => Rule::OutsideHoop,
             Self::SeparateTwins { .. } => Rule::SeparateTwins,
             Self::NotStitched { .. } => Rule::NotStitched,
+            Self::Unfinished { .. } => Rule::Unfinished,
         }
     }
 }
@@ -168,6 +200,11 @@ pub enum NoFix {
     DesignTooLarge,
     /// The engine refused the object: its shape or parameters must change.
     EngineRefused,
+    /// The check has a limit of work: simpler shapes need less.
+    TooMuchWork,
+    /// The block would have more than [`crate::MAX_BLOCK_POINTS`] records
+    /// with the trims.
+    TooManyPoints,
 }
 
 /// One finding of the check.
@@ -200,17 +237,58 @@ impl Issue {
 /// module contract).
 #[must_use]
 pub fn check(doc: &Document, output: &MachineOutput, cache: &mut StitchCache) -> Vec<Issue> {
-    let covers: Vec<Covered> = doc.objects.iter().map(|o| cache.coverage(o)).collect();
+    check_within(doc, output, cache, CHECK_WORK_UNITS)
+}
+
+/// As [`check`], with `units` of boolean work instead of
+/// [`CHECK_WORK_UNITS`].
+#[must_use]
+pub fn check_within(
+    doc: &Document,
+    output: &MachineOutput,
+    cache: &mut StitchCache,
+    units: u64,
+) -> Vec<Issue> {
+    check_in(doc, output, cache, &mut Budget::new(units))
+}
+
+/// As [`check`], charging `budget`.
+fn check_in(
+    doc: &Document,
+    output: &MachineOutput,
+    cache: &mut StitchCache,
+    budget: &mut Budget,
+) -> Vec<Issue> {
     let bounds: Vec<Option<Bounds>> = doc.objects.iter().map(|o| cache.bounds(o)).collect();
     let pairs = BoxPairs::of(&bounds);
     let mut issues = Vec::new();
-    layers(doc, &covers, &pairs, &mut issues);
+    let mut unfinished = Vec::new();
+    {
+        let mut geo = Geometry::new(doc, cache, budget);
+        if layers(&mut geo, &pairs, &mut issues).is_err() {
+            unfinished.push(Rule::Layers);
+        }
+        if color_changes_rule(&mut geo, &pairs, &mut issues).is_err() {
+            unfinished.push(Rule::ColorChanges);
+        }
+        if separate_twins(&mut geo, &pairs, &mut issues).is_err() {
+            unfinished.push(Rule::SeparateTwins);
+        }
+    }
     wide_satin(doc, &mut issues);
     jump_without_trim(doc, output, &mut issues);
-    color_changes_rule(doc, &covers, &pairs, &mut issues);
-    separate_twins(doc, &covers, &pairs, &mut issues);
     outside_hoop(doc, output, &mut issues);
     not_stitched(doc, output, &mut issues);
+    if !unfinished.is_empty() {
+        issues.push(Issue {
+            detail: Detail::Unfinished { rules: unfinished },
+            severity: Severity::Info,
+            objects: Vec::new(),
+            at: doc.bounds().map_or(Vec2::ZERO, |b| b.center()),
+            fix: None,
+            no_fix: Some(NoFix::TooMuchWork),
+        });
+    }
     let positions: HashMap<ObjectId, usize> = doc
         .objects
         .iter()
@@ -229,39 +307,53 @@ pub fn check(doc: &Document, output: &MachineOutput, cache: &mut StitchCache) ->
 }
 
 /// «Correggi tutto»: the corrections of `issues` that still apply one after
-/// the other, as one [`Command::Batch`]; `None` when none applies.
+/// the other, as one [`Command::Batch`]; `None` when none applies (see the
+/// module contract).
 #[must_use]
 pub fn fix_all(doc: &Document, issues: &[Issue]) -> Option<Command> {
     let mut scratch = doc.clone();
     let mut applied = Vec::new();
-    let reorder = issues
-        .iter()
-        .any(|i| matches!(i.fix, Some(Command::Reorder { .. })));
     let mut cache = StitchCache::new();
-    for issue in issues
-        .iter()
-        .filter(|i| i.fix.is_some() && i.rule() != Rule::ColorChanges)
-    {
-        let output = scratch.to_machine(&mut cache);
-        let current = check(&scratch, &output, &mut cache);
-        let fix = current
-            .iter()
-            .find(|candidate| {
-                candidate.rule() == issue.rule()
-                    && candidate.objects.first() == issue.objects.first()
-            })
-            .and_then(|candidate| candidate.fix.as_ref());
-        if let Some(fix) = fix
-            && fix.apply(&mut scratch).is_ok()
-        {
-            applied.push(fix.clone());
+    let mut budget = Budget::new(CHECK_WORK_UNITS);
+    let mut reorder = false;
+    let mut current: Vec<Issue> = Vec::new();
+    for pass in 0..MAX_FIX_PASSES {
+        let list = if pass == 0 { issues } else { &current };
+        let mut pass_state = Pass::default();
+        let mut changed = false;
+        for issue in list {
+            let Some(fix) = &issue.fix else {
+                continue;
+            };
+            if let Command::Reorder { .. } = fix {
+                reorder = true;
+                continue;
+            }
+            if let Some(command) = pass_state.admit(&scratch, issue.rule(), fix)
+                && command.apply(&mut scratch).is_ok()
+            {
+                pass_state.record(&command);
+                applied.push(command);
+                changed = true;
+            }
         }
+        if !changed || pass + 1 == MAX_FIX_PASSES || budget.left() == 0 {
+            break;
+        }
+        let output = scratch.to_machine_within(&mut cache, &mut budget);
+        current = check_in(&scratch, &output, &mut cache, &mut budget);
     }
     if reorder {
-        let order = crate::order::optimal_order_with(&scratch, &mut cache);
+        let bounds: Vec<Option<Bounds>> = scratch.objects.iter().map(|o| cache.bounds(o)).collect();
+        let pairs = BoxPairs::of(&bounds);
+        let order = crate::order::order_of(
+            &mut Geometry::new(&scratch, &mut cache, &mut budget),
+            &pairs,
+        );
         let now: Vec<_> = scratch.objects.iter().map(|o| o.id).collect();
-        if crate::order::color_changes(&scratch, &order)
-            < crate::order::color_changes(&scratch, &now)
+        if let Ok(order) = order
+            && crate::order::color_changes(&scratch, &order)
+                < crate::order::color_changes(&scratch, &now)
         {
             let command = Command::Reorder { order };
             if command.apply(&mut scratch).is_ok() {
@@ -270,6 +362,98 @@ pub fn fix_all(doc: &Document, issues: &[Issue]) -> Option<Command> {
         }
     }
     (!applied.is_empty()).then_some(Command::Batch(applied))
+}
+
+/// What the corrections of one pass of [`fix_all`] changed.
+#[derive(Default)]
+struct Pass {
+    /// Objects whose geometry, records, knockouts or existence changed.
+    touched: std::collections::HashSet<ObjectId>,
+    /// The knockouts of the fills as the issues of the pass saw them.
+    knockouts: HashMap<ObjectId, Vec<ObjectId>>,
+}
+
+impl Pass {
+    /// The command to apply for the correction `fix` of a `rule` issue, or
+    /// `None` when it waits for the next pass.
+    fn admit(&mut self, scratch: &Document, rule: Rule, fix: &Command) -> Option<Command> {
+        match (rule, fix) {
+            // Knockouts to add: on top of the knockouts of now.
+            (Rule::Layers, Command::Batch(commands)) => {
+                let mut rebased = Vec::with_capacity(commands.len());
+                for command in commands {
+                    let Command::SetKnockouts { id, knockouts } = command else {
+                        return None;
+                    };
+                    let Some(ObjectBody::Shape { knockouts: now, .. }) =
+                        scratch.object(*id).map(|o| &o.body)
+                    else {
+                        return None;
+                    };
+                    let seen = self.knockouts.entry(*id).or_insert_with(|| now.clone());
+                    let mut next = now.clone();
+                    for k in knockouts {
+                        if !seen.contains(k) && !next.contains(k) {
+                            next.push(*k);
+                        }
+                    }
+                    if next != *now {
+                        rebased.push(Command::SetKnockouts {
+                            id: *id,
+                            knockouts: next,
+                        });
+                    }
+                }
+                (!rebased.is_empty()).then_some(Command::Batch(rebased))
+            }
+            // Changes on top of what is there: a move, a stitch type.
+            (_, Command::Transform { .. } | Command::SetStitch { .. }) => Some(fix.clone()),
+            (_, Command::SetSettings { settings }) => {
+                (*settings != scratch.settings).then(|| fix.clone())
+            }
+            // Replacements: only on objects that this pass did not change.
+            _ => {
+                let mut written = Vec::new();
+                written_ids(fix, &mut written);
+                written
+                    .iter()
+                    .all(|id| !self.touched.contains(id))
+                    .then(|| fix.clone())
+            }
+        }
+    }
+
+    /// Notes what `command`, applied, changed.
+    fn record(&mut self, command: &Command) {
+        let mut written = Vec::new();
+        written_ids(command, &mut written);
+        self.touched.extend(written);
+    }
+}
+
+/// The objects a correction changes.
+fn written_ids(command: &Command, out: &mut Vec<ObjectId>) {
+    match command {
+        Command::Batch(commands) => {
+            for command in commands {
+                written_ids(command, out);
+            }
+        }
+        Command::Transform { ids, .. }
+        | Command::SetStitch { ids, .. }
+        | Command::RemoveObjects { ids }
+        | Command::SetThread { ids, .. } => out.extend(ids),
+        Command::SetNodes { id, .. }
+        | Command::SetContours { id, .. }
+        | Command::SetKnockouts { id, .. }
+        | Command::SetBlockPoints { id, .. }
+        | Command::Rename { id, .. } => out.push(*id),
+        Command::AddObjects { objects, .. } | Command::ReplaceObjects { objects } => {
+            out.extend(objects.iter().map(|o| o.id));
+        }
+        Command::Reorder { order } => out.extend(order),
+        Command::SetHoop { .. } | Command::SetSettings { .. } | Command::SetNextId(_) => {}
+    }
 }
 
 fn center_of(object: &Object) -> Vec2 {
@@ -365,81 +549,94 @@ fn sure_area(radius: f64) -> f64 {
     std::f64::consts::PI * r * r
 }
 
-/// A lower fill under an upper object, with their intersection once it is
-/// computed.
+/// A lower fill under an upper object, with its cover and their
+/// intersection once it is computed.
 struct Under {
     index: usize,
-    common: Option<Cover>,
+    base: Arc<Cover>,
+    common: Option<Arc<Cover>>,
 }
 
-fn layers(doc: &Document, covers: &[Covered], pairs: &BoxPairs, issues: &mut Vec<Issue>) {
-    let mut lowers: Vec<Vec<usize>> = vec![Vec::new(); doc.objects.len()];
-    for &(lower, upper) in &pairs.pairs {
-        lowers[upper].push(lower);
-    }
-    let mut budget = Budget::new();
-    let mut emitted = 0;
-    for (u, cover) in covers.iter().enumerate() {
-        if emitted >= MAX_ISSUES_PER_RULE {
-            return;
-        }
-        let Ok(Some(top)) = cover else { continue };
-        match layer_issue(doc, covers, u, top, &lowers[u], &mut budget) {
-            Ok(Some(issue)) => {
-                emitted += 1;
-                issues.push(issue);
-            }
-            Ok(None) => {}
-            Err(Spent) => return,
-        }
-    }
-}
-
-/// The issue of the layers under the object `u` of cover `top`, if any.
-fn layer_issue(
-    doc: &Document,
-    covers: &[Covered],
-    u: usize,
-    top: &Cover,
-    lowers: &[usize],
-    budget: &mut Budget,
-) -> Result<Option<Issue>, Spent> {
-    let upper = &doc.objects[u];
-    let mut overlaps: Vec<Under> = Vec::new();
-    for &l in lowers {
-        let ObjectBody::Shape {
+/// The lower object `lower` is a fill that does not knock `upper` out.
+fn fill_under(doc: &Document, lower: usize, upper: usize) -> bool {
+    matches!(
+        &doc.objects[lower].body,
+        ObjectBody::Shape {
             stitch: StitchSpec::Fill(_),
             knockouts,
             ..
-        } = &doc.objects[l].body
-        else {
-            continue;
-        };
-        if knockouts.contains(&upper.id) {
+        } if !knockouts.contains(&doc.objects[upper].id)
+    )
+}
+
+fn layers(geo: &mut Geometry<'_>, pairs: &BoxPairs, issues: &mut Vec<Issue>) -> Result<(), Spent> {
+    let doc = geo.doc;
+    let mut lowers: Vec<Vec<usize>> = vec![Vec::new(); doc.objects.len()];
+    for &(lower, upper) in &pairs.pairs {
+        if fill_under(doc, lower, upper) {
+            lowers[upper].push(lower);
+        }
+    }
+    let mut emitted = 0;
+    for (u, under) in lowers.iter().enumerate() {
+        if emitted >= MAX_ISSUES_PER_RULE {
+            return Ok(());
+        }
+        if under.is_empty() {
             continue;
         }
-        let Ok(Some(base)) = &covers[l] else { continue };
+        let Ok(Some(top)) = geo.cover(u)? else {
+            continue;
+        };
+        if let Some(issue) = layer_issue(geo, u, &top, under)? {
+            emitted += 1;
+            issues.push(issue);
+        }
+    }
+    Ok(())
+}
+
+/// The issue of the layers under the object `u` of cover `top`, if any;
+/// `lowers` are the fills under it that do not knock it out.
+fn layer_issue(
+    geo: &mut Geometry<'_>,
+    u: usize,
+    top: &Arc<Cover>,
+    lowers: &[usize],
+) -> Result<Option<Issue>, Spent> {
+    let doc = geo.doc;
+    let upper = &doc.objects[u];
+    let mut overlaps: Vec<Under> = Vec::new();
+    for &l in lowers {
+        let Ok(Some(base)) = geo.cover(l)? else {
+            continue;
+        };
         // The overlap is at most the common box.
-        let Some((lo, hi)) = common_box(&[base, top]) else {
+        let Some((lo, hi)) = common_box(&[&base, top]) else {
             continue;
         };
         if (hi.x - lo.x) * (hi.y - lo.y) <= LAYER_MIN_AREA_MM2 {
             continue;
         }
         // A disc of more than the minimum in both: surely an overlap.
-        if common_disc(&[base, top], budget)?.is_some_and(|r| sure_area(r) > LAYER_MIN_AREA_MM2) {
+        if geo
+            .common_disc(&[&base, top])?
+            .is_some_and(|r| sure_area(r) > LAYER_MIN_AREA_MM2)
+        {
             overlaps.push(Under {
                 index: l,
+                base,
                 common: None,
             });
             continue;
         }
-        if let Ok(area) = intersection(base, top, budget)?
-            && area.area() > LAYER_MIN_AREA_MM2
+        if let Ok(common) = geo.intersection(&base, top)?
+            && common.area.area() > LAYER_MIN_AREA_MM2
         {
             overlaps.push(Under {
                 index: l,
-                common: Some(Cover::new(area)),
+                base,
+                common: Some(common),
             });
         }
     }
@@ -462,7 +659,7 @@ fn layer_issue(
             {
                 continue;
             }
-            if three_layers(covers, top, &mut overlaps, a, b, budget)? {
+            if three_layers(geo, top, &mut overlaps, a, b)? {
                 triple = true;
                 break 'pairs;
             }
@@ -471,7 +668,7 @@ fn layer_issue(
     if !is_fill && !triple {
         return Ok(None);
     }
-    let Some(first) = common_of(covers, top, &mut overlaps[0], budget)? else {
+    let Some(first) = common_of(geo, top, &mut overlaps[0])? else {
         return Ok(None);
     };
     let (area_mm2, at) = (
@@ -511,63 +708,53 @@ fn layer_issue(
 
 /// The intersection of a lower fill with `top`, computed once; `None` when
 /// the geometry fails.
-fn common_of<'a>(
-    covers: &[Covered],
+fn common_of(
+    geo: &mut Geometry<'_>,
     top: &Cover,
-    under: &'a mut Under,
-    budget: &mut Budget,
-) -> Result<Option<&'a Cover>, Spent> {
-    if under.common.is_none() {
-        let Ok(Some(base)) = &covers[under.index] else {
-            return Ok(None);
-        };
-        if let Ok(area) = intersection(base, top, budget)? {
-            under.common = Some(Cover::new(area));
-        }
+    under: &mut Under,
+) -> Result<Option<Arc<Cover>>, Spent> {
+    if under.common.is_none()
+        && let Ok(common) = geo.intersection(&under.base, top)?
+    {
+        under.common = Some(common);
     }
-    Ok(under.common.as_ref())
+    Ok(under.common.clone())
 }
 
 /// The lower fills `a` and `b` of `overlaps` and `top` overlap, all three.
 fn three_layers(
-    covers: &[Covered],
+    geo: &mut Geometry<'_>,
     top: &Cover,
     overlaps: &mut [Under],
     a: usize,
     b: usize,
-    budget: &mut Budget,
 ) -> Result<bool, Spent> {
-    let (Ok(Some(first)), Ok(Some(second))) =
-        (&covers[overlaps[a].index], &covers[overlaps[b].index])
-    else {
-        return Ok(false);
-    };
-    if common_box(&[first, second, top]).is_none() {
+    let (first, second) = (Arc::clone(&overlaps[a].base), Arc::clone(&overlaps[b].base));
+    if common_box(&[&first, &second, top]).is_none() {
         return Ok(false);
     }
-    if common_disc(&[first, second, top], budget)?.is_some() {
+    if geo.common_disc(&[&first, &second, top])?.is_some() {
         return Ok(true);
     }
-    let (left, right) = overlaps.split_at_mut(b);
-    let Some(one) = common_of(covers, top, &mut left[a], budget)? else {
+    let Some(one) = common_of(geo, top, &mut overlaps[a])? else {
         return Ok(false);
     };
-    let Some(two) = common_of(covers, top, &mut right[0], budget)? else {
+    let Some(two) = common_of(geo, top, &mut overlaps[b])? else {
         return Ok(false);
     };
-    Ok(overlap(one, two, budget)?.unwrap_or(false))
+    Ok(geo.overlap(&one, &two)?.unwrap_or(false))
 }
 
 fn color_changes_rule(
-    doc: &Document,
-    covers: &[Covered],
+    geo: &mut Geometry<'_>,
     pairs: &BoxPairs,
     issues: &mut Vec<Issue>,
-) {
+) -> Result<(), Spent> {
+    let doc = geo.doc;
     let now_order: Vec<_> = doc.objects.iter().map(|o| o.id).collect();
-    let order = crate::order::order_of(doc, covers, pairs);
+    let order = crate::order::order_of(geo, pairs)?;
     if order == now_order {
-        return;
+        return Ok(());
     }
     let now = crate::order::color_changes(doc, &now_order);
     let best = crate::order::color_changes(doc, &order);
@@ -590,6 +777,7 @@ fn color_changes_rule(
             no_fix: None,
         });
     }
+    Ok(())
 }
 
 /// The jumps without a trim of one object.
@@ -669,11 +857,18 @@ fn jump_without_trim(doc: &Document, output: &MachineOutput, issues: &mut Vec<Is
         }
     }
     let objects: HashMap<ObjectId, &Object> = doc.objects.iter().map(|o| (o.id, o)).collect();
+    // The trims count against the records of every block of the document.
+    let block_points = doc.block_point_count();
     for jumps in found {
         let Some(object) = objects.get(&jumps.id) else {
             continue;
         };
         let fix = match &object.body {
+            ObjectBody::StitchBlock { .. }
+                if block_points.saturating_add(jumps.runs.len()) > crate::MAX_BLOCK_POINTS =>
+            {
+                None
+            }
             ObjectBody::StitchBlock { points, .. } => {
                 // A trim before every run, in one step.
                 let mut fixed = Vec::with_capacity(points.len().saturating_add(jumps.runs.len()));
@@ -702,6 +897,7 @@ fn jump_without_trim(doc: &Document, output: &MachineOutput, issues: &mut Vec<Is
             }
             ObjectBody::Shape { .. } => None,
         };
+        let too_many = fix.is_none() && matches!(object.body, ObjectBody::StitchBlock { .. });
         issues.push(Issue {
             detail: Detail::JumpWithoutTrim {
                 length_mm: jumps.length_mm,
@@ -711,7 +907,7 @@ fn jump_without_trim(doc: &Document, output: &MachineOutput, issues: &mut Vec<Is
             objects: vec![jumps.id],
             at: jumps.at,
             fix,
-            no_fix: None,
+            no_fix: too_many.then_some(NoFix::TooManyPoints),
         });
     }
 }
@@ -746,19 +942,23 @@ fn same_fill(a: &FillParams, b: &FillParams) -> bool {
     bits(a) == bits(b)
 }
 
-fn separate_twins(doc: &Document, covers: &[Covered], pairs: &BoxPairs, issues: &mut Vec<Issue>) {
+fn separate_twins(
+    geo: &mut Geometry<'_>,
+    pairs: &BoxPairs,
+    issues: &mut Vec<Issue>,
+) -> Result<(), Spent> {
     // A merge must not jump over an overlapping object: every pair is needed.
     if !pairs.complete {
-        return;
+        return Ok(());
     }
+    let doc = geo.doc;
     let n = doc.objects.len();
     let neighbours = pairs.neighbours(n);
-    let mut budget = Budget::new();
     let mut used = vec![false; n];
     let mut emitted = 0;
     for i in 0..n {
         if emitted >= MAX_ISSUES_PER_RULE {
-            return;
+            return Ok(());
         }
         if used[i] {
             continue;
@@ -770,13 +970,16 @@ fn separate_twins(doc: &Document, covers: &[Covered], pairs: &BoxPairs, issues: 
         else {
             continue;
         };
-        if doc.objects[i].thread.is_none() || !matches!(&covers[i], Ok(Some(_))) {
+        // Twins come after it, among the objects whose boxes touch its own.
+        if doc.objects[i].thread.is_none()
+            || !neighbours[i]
+                .iter()
+                .any(|&j| j > i && twin_candidate(doc, i, j, params))
+            || !matches!(geo.cover(i)?, Ok(Some(_)))
+        {
             continue;
         }
-        let Ok(group) = twins_of(doc, covers, &neighbours, i, params, &mut used, &mut budget)
-        else {
-            return;
-        };
+        let group = twins_of(geo, &neighbours, i, params, &mut used)?;
         if group.len() > 1 {
             let ids: Vec<ObjectId> = group.iter().map(|&index| doc.objects[index].id).collect();
             emitted += 1;
@@ -790,45 +993,50 @@ fn separate_twins(doc: &Document, covers: &[Covered], pairs: &BoxPairs, issues: 
             });
         }
     }
+    Ok(())
+}
+
+/// The object `j` is a fill with the parameters `params` and the thread of
+/// the object `i`.
+fn twin_candidate(doc: &Document, i: usize, j: usize, params: &FillParams) -> bool {
+    matches!(
+        &doc.objects[j].body,
+        ObjectBody::Shape {
+            stitch: StitchSpec::Fill(other),
+            ..
+        } if same_fill(params, other)
+    ) && doc.objects[i].thread == doc.objects[j].thread
 }
 
 /// The group of the fill `i`: the fills after it with the same thread and
 /// parameters that touch a member, with no overlapping object sewn between
 /// them; in sewing order.
 fn twins_of(
-    doc: &Document,
-    covers: &[Covered],
+    geo: &mut Geometry<'_>,
     neighbours: &[Vec<usize>],
     i: usize,
     params: &FillParams,
     used: &mut [bool],
-    budget: &mut Budget,
 ) -> Result<Vec<usize>, Spent> {
+    let doc = geo.doc;
     let mut group = vec![i];
     used[i] = true;
     let mut cursor = 0;
     while cursor < group.len() {
         let member = group[cursor];
         cursor += 1;
-        let Ok(Some(a)) = &covers[member] else {
+        let Ok(Some(a)) = geo.cover(member)? else {
             continue;
         };
         for &j in &neighbours[member] {
             if j <= i || used[j] {
                 continue;
             }
-            let ObjectBody::Shape {
-                stitch: StitchSpec::Fill(other),
-                ..
-            } = &doc.objects[j].body
-            else {
-                continue;
-            };
-            if !same_fill(params, other) || doc.objects[i].thread != doc.objects[j].thread {
+            if !twin_candidate(doc, i, j, params) {
                 continue;
             }
-            let Ok(Some(b)) = &covers[j] else { continue };
-            if !matches!(crate::order::touches(a, b, budget)?, Ok(true)) {
+            let Ok(Some(b)) = geo.cover(j)? else { continue };
+            if !matches!(geo.touches(&a, &b)?, Ok(true)) {
                 continue;
             }
             let (lo, hi) = (member.min(j), member.max(j));
@@ -837,11 +1045,10 @@ fn twins_of(
                 if k <= lo || k >= hi {
                     continue;
                 }
-                blocked = match &covers[k] {
+                blocked = match geo.cover(k)? {
                     // An error of the geometry blocks, as no cover does.
                     Ok(Some(c)) => {
-                        overlap(c, a, budget)?.unwrap_or(true)
-                            || overlap(c, b, budget)?.unwrap_or(true)
+                        geo.overlap(&c, &a)?.unwrap_or(true) || geo.overlap(&c, &b)?.unwrap_or(true)
                     }
                     _ => true,
                 };
@@ -1200,6 +1407,129 @@ mod tests {
         }
         doc.next_id = count;
         doc
+    }
+
+    /// A star fill of `nodes` corner nodes, radii `outer` and `inner` in turn.
+    fn star(id: u64, center: Vec2, outer: f64, inner: f64, nodes: u32) -> Object {
+        let nodes = (0..nodes)
+            .map(|i| {
+                let (sin, cos) = ricuci_geom::sin_cos_deg(360.0 * f64::from(i) / f64::from(nodes));
+                let r = if i % 2 == 0 { outer } else { inner };
+                corner(center.x + cos * r, center.y + sin * r)
+            })
+            .collect();
+        Object {
+            id: ObjectId(id),
+            name: String::new(),
+            thread: Some(Thread::rgb(9)),
+            body: ObjectBody::shape(
+                Shape {
+                    nodes,
+                    closed: true,
+                },
+                StitchSpec::Fill(FillParams::default()),
+            ),
+        }
+    }
+
+    /// Three fills with three star knockouts each, and a fill over the
+    /// first without a knockout.
+    fn budget_doc() -> Document {
+        let mut doc = Document::new();
+        for f in 0..3u64 {
+            let x = f as f64 * 40.0;
+            doc.objects.push(Object {
+                id: ObjectId(f),
+                name: String::new(),
+                thread: Some(Thread::rgb(f as u32 + 1)),
+                body: ObjectBody::Shape {
+                    shape: Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 30.0, 30.0)),
+                    stitch: StitchSpec::Fill(FillParams::default()),
+                    contours: Vec::new(),
+                    knockouts: (0..3).map(|k| ObjectId(10 + 3 * f + k)).collect(),
+                },
+            });
+        }
+        doc.objects.push(Object {
+            id: ObjectId(3),
+            name: String::new(),
+            thread: Some(Thread::rgb(7)),
+            body: ObjectBody::shape(
+                Shape::rect(Vec2::new(20.0, 20.0), Vec2::new(50.0, 50.0)),
+                StitchSpec::Fill(FillParams::default()),
+            ),
+        });
+        for f in 0..3u64 {
+            for k in 0..3u64 {
+                let center = Vec2::new(f as f64 * 40.0 + 6.0 + k as f64 * 9.0, 8.0);
+                doc.objects.push(star(10 + 3 * f + k, center, 4.0, 1.5, 61));
+            }
+        }
+        doc.next_id = 19;
+        doc
+    }
+
+    /// Units that `run` spends on `doc` with a budget without end.
+    fn cost(run: impl FnOnce(&mut Budget)) -> u64 {
+        let all = u64::MAX / 4;
+        let mut budget = Budget::new(all);
+        run(&mut budget);
+        all - budget.left()
+    }
+
+    /// Same document, same records and issues, whatever the cache holds:
+    /// the budgets run out in the middle of the export and of the check.
+    #[test]
+    fn budgets_depend_on_the_document_only() {
+        let original = budget_doc();
+        let export = cost(|b| {
+            original.to_machine_within(&mut StitchCache::new(), b);
+        });
+        let output = original.to_machine(&mut StitchCache::new());
+        let checking = cost(|b| {
+            check_in(&original, &output, &mut StitchCache::new(), b);
+        });
+        let (export_units, check_units) = (export / 2, checking / 2);
+        let run = |doc: &Document, cache: &mut StitchCache| {
+            let output = doc.to_machine_within(cache, &mut Budget::new(export_units));
+            cache.retain(doc);
+            let issues = check_in(doc, &output, cache, &mut Budget::new(check_units));
+            (output, issues)
+        };
+        let cold = run(&original, &mut StitchCache::new());
+        let skipped: Vec<_> = cold.0.skipped.iter().map(|s| s.id).collect();
+        assert!(
+            !skipped.is_empty() && !skipped.contains(&ObjectId(0)),
+            "{skipped:?}"
+        );
+        assert!(cold.1.iter().any(|i| i.rule() == Rule::Unfinished));
+        let mut doc = original.clone();
+        let mut cache = StitchCache::new();
+        assert_eq!(run(&doc, &mut cache), cold);
+        let mut history = crate::History::new();
+        for (id, by) in [(11, 1.0), (3, -0.5), (17, 300.0), (0, 2.0), (17, 1.0)] {
+            history
+                .execute(
+                    &mut doc,
+                    Command::Transform {
+                        ids: vec![ObjectId(id)],
+                        op: TransformOp::Translate(Vec2::new(by, 0.0)),
+                    },
+                )
+                .unwrap();
+            let warm = run(&doc, &mut cache);
+            assert_eq!(
+                warm,
+                run(&doc, &mut StitchCache::new()),
+                "after moving {id}"
+            );
+        }
+        while history.undo(&mut doc).unwrap().is_some() {
+            let warm = run(&doc, &mut cache);
+            assert_eq!(warm, run(&doc, &mut StitchCache::new()), "after an undo");
+        }
+        assert_eq!(doc, original);
+        assert_eq!(run(&doc, &mut cache), cold);
     }
 
     #[test]
