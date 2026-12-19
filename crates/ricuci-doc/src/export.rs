@@ -182,6 +182,15 @@ fn stitch_record(p: &StitchPoint) -> Record {
 
 /// A colour change separates the objects unless both have the same thread.
 fn new_colour_block(before: &Object, next: &Object) -> bool {
+    if matches!(
+        next.body,
+        ObjectBody::StitchBlock {
+            color_change_at: Some(_),
+            ..
+        }
+    ) {
+        return true;
+    }
     match (&before.thread, &next.thread) {
         (Some(a), Some(b)) => a != b,
         _ => true,
@@ -213,6 +222,25 @@ mod tests {
     use super::*;
     use crate::object::BlockPoint;
     use ricuci_geom::Vec2;
+
+    #[test]
+    fn imported_colour_change_is_preserved_even_for_identical_threads() {
+        let mut doc = Document::new();
+        let first = block(0, Some(0x123456), &[(0.0, 0.0, BlockKind::Stitch)]);
+        let mut second = block(1, Some(0x123456), &[(1.0, 0.0, BlockKind::Stitch)]);
+        if let ObjectBody::StitchBlock {
+            color_change_at, ..
+        } = &mut second.body
+        {
+            *color_change_at = Some(Vec2::new(0.5, 0.0));
+        }
+        doc.objects = vec![first, second];
+        let out = doc.to_machine(&mut StitchCache::new());
+        assert_eq!(
+            out.design.records[1],
+            Record::new(5.0, 0.0, Command::ColorChange)
+        );
+    }
 
     fn block(id: u64, thread: Option<u32>, points: &[(f64, f64, BlockKind)]) -> Object {
         Object {
