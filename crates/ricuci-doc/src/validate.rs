@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What a valid object and a valid document are (ADR 0013, point 11;
+//! ADR 0014). Commands check the objects they bring in; the native file checks
+//! the whole document it reads.
+//!
+//! # Rules
+//!
+//! - Every coordinate finite and within [`MAX_COORDINATE_MM`], handles
+//!   included (node + handle).
+//! - A shape has at least [`Shape::MIN_OPEN_NODES`] nodes, or
+//!   [`Shape::MIN_CLOSED_NODES`] if closed; its stitch type suits it.
+//! - Stitch parameters in the ranges below ([`stitch`]).
+//! - Texts (names, thread fields, design info) at most [`MAX_TEXT_BYTES`].
+//! - A document has unique ids, `next_id` above every id, at most
+//!   [`MAX_OBJECTS`] objects, [`MAX_NODES`] nodes and [`MAX_BLOCK_POINTS`]
+//!   block records, a hoop with finite sides in (0, 2 ·
+//!   [`MAX_COORDINATE_MM`]], and a trim distance in [0, 1000] mm.
+
+use std::collections::HashSet;
+
+use ricuci_geom::Vec2;
+use ricuci_stitch::{MAX_COORDINATE_MM, MIN_STEP_MM, MIN_TOLERANCE_MM};
+
+use crate::command::CommandError;
+use crate::document::{Document, MAX_BLOCK_POINTS, MAX_NODES, MAX_OBJECTS};
+use crate::machine::{DesignInfo, Thread};
+use crate::object::{NodeKind, Object, ObjectBody, Shape, StitchSpec};
+
+/// Longest text of a name or a thread field, bytes.
+pub const MAX_TEXT_BYTES: usize = 1024;
+
+/// Widest satin column, mm.
+pub const MAX_SATIN_WIDTH_MM: f64 = 50.0;
+
+/// Largest pull compensation and underlay inset, mm.
+pub const MAX_OFFSET_MM: f64 = 10.0;
+
+/// Largest running stitch length and fill pitch, mm.
+pub const MAX_PITCH_MM: f64 = 50.0;
+
+fn point(p: Vec2) -> Result<(), CommandError> {
+    if p.x.is_finite()
+        && p.y.is_finite()
+        && p.x.abs() <= MAX_COORDINATE_MM
+        && p.y.abs() <= MAX_COORDINATE_MM
+    {
+        Ok(())
+    } else {
+        Err(CommandError::OutOfRange)
+    }
+}
+
+fn text(s: &str) -> Result<(), CommandError> {
+    if s.len() <= MAX_TEXT_BYTES {
+        Ok(())
+    } else {
+        Err(CommandError::InvalidParameter("text"))
+    }
+}
+
+fn optional_text(s: Option<&String>) -> Result<(), CommandError> {
+    s.map_or(Ok(()), |s| text(s))
+}
+
+/// `min ≤ value ≤ max`, finite.
+fn within(name: &'static str, value: f64, min: f64, max: f64) -> Result<(), CommandError> {
+    if value.is_finite() && value >= min && value <= max {
+        Ok(())
+    } else {
+        Err(CommandError::InvalidParameter(name))
+    }
+}
+
+/// A thread: texts within [`MAX_TEXT_BYTES`], colour within 24 bits.
+///
+/// # Errors
+///
+/// [`CommandError::InvalidParameter`] naming the field.
+pub fn thread(t: &Thread) -> Result<(), CommandError> {
+    if t.rgb > 0x00FF_FFFF {
+        return Err(CommandError::InvalidParameter("rgb"));
+    }
+    optional_text(t.catalog.as_ref())?;
+    optional_text(t.description.as_ref())?;
+    optional_text(t.brand.as_ref())?;
+    optional_text(t.chart.as_ref())
+}
+
+/// Stitch parameters within their ranges:
+///
+/// - running: `pitch` in [[`MIN_STEP_MM`], [`MAX_PITCH_MM`]], `passes` 1 or
+///   3, `curve_tolerance` in [[`MIN_TOLERANCE_MM`], 1];
+/// - satin: `width` in [[`MIN_STEP_MM`], [`MAX_SATIN_WIDTH_MM`]], `density`
+///   in (0, 1 / [`MIN_STEP_MM`]];
+/// - fill: `density` as satin, `angle_deg` in [0, 180), `pitch` in
+///   [[`MIN_STEP_MM`], [`MAX_PITCH_MM`]], `frequency` in [0, 1),
+///   `pull_comp` and `underlay_inset` in [0, [`MAX_OFFSET_MM`]],
+///   `underlay_spacing` in [[`MIN_STEP_MM`], [`MAX_PITCH_MM`]].
+///
+/// # Errors
+///
+/// [`CommandError::InvalidParameter`] naming the field.
+pub fn stitch(spec: &StitchSpec) -> Result<(), CommandError> {
+    let max_density = 1.0 / MIN_STEP_MM;
+    match spec {
+        StitchSpec::Running(p) => {
+            within("pitch", p.pitch, MIN_STEP_MM, MAX_PITCH_MM)?;
+            if p.passes != 1 && p.passes != 3 {
+                return Err(CommandError::InvalidParameter("passes"));
+            }
+            within("curve_tolerance", p.curve_tolerance, MIN_TOLERANCE_MM, 1.0)
+        }
+        StitchSpec::Satin(p) => {
+            within("width", p.width, MIN_STEP_MM, MAX_SATIN_WIDTH_MM)?;
+            positive_at_most("density", p.density, max_density)
+        }
+        StitchSpec::Fill(p) => {
+            positive_at_most("density", p.density, max_density)?;
+            if !(p.angle_deg.is_finite() && p.angle_deg >= 0.0 && p.angle_deg < 180.0) {
+                return Err(CommandError::InvalidParameter("angle_deg"));
+            }
+            within("pitch", p.pitch, MIN_STEP_MM, MAX_PITCH_MM)?;
+            if !(p.frequency.is_finite() && p.frequency >= 0.0 && p.frequency < 1.0) {
+                return Err(CommandError::InvalidParameter("frequency"));
+            }
+            within("pull_comp", p.pull_comp, 0.0, MAX_OFFSET_MM)?;
+            within(
+                "underlay_spacing",
+                p.underlay_spacing,
+                MIN_STEP_MM,
+                MAX_PITCH_MM,
+            )?;
+            within("underlay_inset", p.underlay_inset, 0.0, MAX_OFFSET_MM)
+        }
+    }
+}
+
+fn positive_at_most(name: &'static str, value: f64, max: f64) -> Result<(), CommandError> {
+    if value.is_finite() && value > 0.0 && value <= max {
+        Ok(())
+    } else {
+        Err(CommandError::InvalidParameter(name))
+    }
+}
+
+/// A shape: enough nodes, every point and handle in range.
+///
+/// # Errors
+///
+/// [`CommandError::TooFewNodes`], [`CommandError::OutOfRange`].
+pub fn shape(s: &Shape) -> Result<(), CommandError> {
+    let min = if s.closed {
+        Shape::MIN_CLOSED_NODES
+    } else {
+        Shape::MIN_OPEN_NODES
+    };
+    if s.nodes.len() < min {
+        return Err(CommandError::TooFewNodes);
+    }
+    for node in &s.nodes {
+        point(node.pos)?;
+        if let NodeKind::Curve {
+            handle_in,
+            handle_out,
+        } = node.kind
+        {
+            point(node.pos + handle_in)?;
+            point(node.pos + handle_out)?;
+        }
+    }
+    Ok(())
+}
+
+/// One object on its own (no limits that need the whole document).
+///
+/// # Errors
+///
+/// The first rule the object breaks.
+pub fn object(o: &Object) -> Result<(), CommandError> {
+    text(&o.name)?;
+    if let Some(t) = &o.thread {
+        thread(t)?;
+    }
+    match &o.body {
+        ObjectBody::Shape {
+            shape: s,
+            stitch: spec,
+        } => {
+            shape(s)?;
+            if !spec.allowed_on(s.closed) {
+                return Err(CommandError::StitchNotAllowed(o.id));
+            }
+            stitch(spec)
+        }
+        ObjectBody::StitchBlock {
+            points,
+            color_change_at,
+        } => {
+            if points.len() > MAX_BLOCK_POINTS {
+                return Err(CommandError::TooManyNodes);
+            }
+            for p in points {
+                point(p.pos)?;
+            }
+            color_change_at.map_or(Ok(()), point)
+        }
+    }
+}
+
+fn info(i: &DesignInfo) -> Result<(), CommandError> {
+    optional_text(i.name.as_ref())?;
+    optional_text(i.category.as_ref())?;
+    optional_text(i.author.as_ref())?;
+    optional_text(i.keywords.as_ref())?;
+    optional_text(i.comments.as_ref())
+}
+
+/// The whole document (see the module rules).
+///
+/// # Errors
+///
+/// The first rule the document breaks.
+pub fn document(doc: &Document) -> Result<(), CommandError> {
+    if doc.objects.len() > MAX_OBJECTS {
+        return Err(CommandError::TooManyObjects);
+    }
+    if doc.node_count() > MAX_NODES {
+        return Err(CommandError::TooManyNodes);
+    }
+    if doc.block_point_count() > MAX_BLOCK_POINTS {
+        return Err(CommandError::TooManyNodes);
+    }
+    let mut ids = HashSet::with_capacity(doc.objects.len());
+    for o in &doc.objects {
+        if !ids.insert(o.id) {
+            return Err(CommandError::DuplicateId(o.id));
+        }
+        if o.id.0 >= doc.next_id {
+            return Err(CommandError::InvalidParameter("next_id"));
+        }
+        object(o)?;
+    }
+    within(
+        "hoop",
+        doc.hoop.width_mm,
+        f64::MIN_POSITIVE,
+        2.0 * MAX_COORDINATE_MM,
+    )?;
+    within(
+        "hoop",
+        doc.hoop.height_mm,
+        f64::MIN_POSITIVE,
+        2.0 * MAX_COORDINATE_MM,
+    )?;
+    optional_text(doc.hoop.name.as_ref())?;
+    within("trim_jump_mm", doc.settings.trim_jump_mm, 0.0, 1000.0)?;
+    info(&doc.info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{Node, ObjectId, StitchKind};
+    use ricuci_stitch::FillParams;
+
+    fn square(id: u64) -> Object {
+        let corner = |x, y| Node::new(Vec2::new(x, y), NodeKind::Corner);
+        Object {
+            id: ObjectId(id),
+            name: "q".into(),
+            thread: Some(Thread::rgb(0x0012_3456)),
+            body: ObjectBody::Shape {
+                shape: Shape {
+                    nodes: vec![
+                        corner(0.0, 0.0),
+                        corner(0.0, 1.0),
+                        corner(1.0, 1.0),
+                        corner(1.0, 0.0),
+                    ],
+                    closed: true,
+                },
+                stitch: StitchSpec::default_for(StitchKind::Fill),
+            },
+        }
+    }
+
+    #[test]
+    fn a_valid_document_passes() {
+        let mut doc = Document::new();
+        doc.objects = vec![square(0), square(3)];
+        doc.next_id = 4;
+        assert_eq!(document(&doc), Ok(()));
+        for kind in StitchKind::ALL {
+            assert_eq!(stitch(&StitchSpec::default_for(kind)), Ok(()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn broken_rules_are_named() {
+        let mut doc = Document::new();
+        doc.objects = vec![square(0), square(0)];
+        doc.next_id = 1;
+        assert_eq!(document(&doc), Err(CommandError::DuplicateId(ObjectId(0))));
+        doc.objects.pop();
+        doc.next_id = 0;
+        assert_eq!(
+            document(&doc),
+            Err(CommandError::InvalidParameter("next_id"))
+        );
+
+        let mut far = square(0);
+        if let ObjectBody::Shape { shape, .. } = &mut far.body {
+            shape.nodes[0].pos.x = 1e9;
+        }
+        assert_eq!(object(&far), Err(CommandError::OutOfRange));
+
+        let mut open_fill = square(0);
+        if let ObjectBody::Shape { shape, .. } = &mut open_fill.body {
+            shape.closed = false;
+        }
+        assert_eq!(
+            object(&open_fill),
+            Err(CommandError::StitchNotAllowed(ObjectId(0)))
+        );
+
+        let angle = StitchSpec::Fill(FillParams {
+            angle_deg: 180.0,
+            ..FillParams::default()
+        });
+        assert_eq!(
+            stitch(&angle),
+            Err(CommandError::InvalidParameter("angle_deg"))
+        );
+        let nan = StitchSpec::Fill(FillParams {
+            density: f64::NAN,
+            ..FillParams::default()
+        });
+        assert_eq!(stitch(&nan), Err(CommandError::InvalidParameter("density")));
+    }
+}

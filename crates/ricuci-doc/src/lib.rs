@@ -29,6 +29,7 @@ mod pick;
 mod shape;
 mod stitching;
 mod transform;
+pub mod validate;
 
 pub use command::{Command, CommandError, CommandKind};
 pub use document::{DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_NODES, MAX_OBJECTS};
