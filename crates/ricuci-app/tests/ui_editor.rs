@@ -768,3 +768,49 @@ fn canvas_name_gives_the_object_and_selection_counts() {
     );
     harness.get_by_label(&label);
 }
+
+/// Found in the live run: after nodes placed in a quick rhythm, egui counts
+/// the double click that ends a line as a triple click; the line went on
+/// with the last node twice (a loop in the smooth curve).
+#[test]
+fn a_quick_double_click_ends_the_line_without_a_duplicate_node() {
+    let bootstrap = egui::Context::default();
+    let app = RicuciApp::new(&bootstrap, StartOptions::default(), None);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .with_max_steps(32)
+        .with_step_dt(1.0 / 60.0)
+        .with_context_setup(RicuciApp::install)
+        .build_ui_state(|ui, app: &mut RicuciApp| app.show(ui), app);
+    harness.run();
+    let viewport = canvas_rect(&harness);
+    harness.state_mut().editor_mut().tool = Tool::Line;
+    harness.run();
+
+    let press = |harness: &mut Harness<'static, RicuciApp>, pos: Pos2| {
+        harness.event(button(pos, true, Modifiers::NONE));
+        harness.step();
+        harness.event(button(pos, false, Modifiers::NONE));
+        harness.step();
+    };
+    // Three clicks, each well within egui's 0,3 s double-click delay of the
+    // one before: the last two are a double click on the end point.
+    let points = [
+        viewport.center() + egui::vec2(-100.0, 0.0),
+        viewport.center() + egui::vec2(0.0, -60.0),
+        viewport.center() + egui::vec2(100.0, 0.0),
+    ];
+    for pos in points {
+        harness.hover_at(pos);
+        harness.step();
+        press(&mut harness, pos);
+    }
+    press(&mut harness, points[2]);
+    harness.run();
+
+    let editor = harness.state().editor();
+    assert!(!editor.in_preview(), "the line is finished");
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Add));
+    let (shape, _) = shape_of(editor, 0);
+    assert_eq!(shape.nodes.len(), 3, "no duplicate end node");
+}

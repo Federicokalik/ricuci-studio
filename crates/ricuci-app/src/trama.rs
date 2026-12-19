@@ -255,6 +255,30 @@ fn estimated_minutes(stitches: usize) -> usize {
     }
 }
 
+/// Estimated sewing time in whole seconds at [`STITCHES_PER_MINUTE`].
+fn estimated_seconds(stitches: usize) -> u64 {
+    let seconds = (stitches as f64 * 60.0 / STITCHES_PER_MINUTE).round();
+    if seconds.is_finite() && seconds >= 0.0 {
+        seconds as u64
+    } else {
+        0
+    }
+}
+
+/// A time tick: «2'» on the minute, «1'30"» otherwise.
+fn tick_text(seconds: u64) -> String {
+    let minutes = (seconds / 60).to_string();
+    let rest = seconds % 60;
+    if rest == 0 {
+        tr_args("trama.tick", &[("minutes", &minutes)])
+    } else {
+        tr_args(
+            "trama.tick_seconds",
+            &[("minutes", &minutes), ("seconds", &format!("{rest:02}"))],
+        )
+    }
+}
+
 /// The target of «Colore precedente»: the start of the current colour group,
 /// or of the previous group when the playhead already sits on a group start.
 fn previous_color_target(starts: &[u32], playhead: Option<u32>, total: u32) -> Option<u32> {
@@ -289,9 +313,12 @@ fn next_color_target(starts: &[u32], playhead: Option<u32>, total: u32) -> Optio
 
 /// The stats text of the Trama header.
 fn stats_text(mesh: &StitchMesh, blocks: &[TramaBlock]) -> String {
-    let stitches = format::count(mesh.stats.stitches);
-    let colors = distinct_colors(blocks).to_string();
-    let changes = group_starts(blocks).len().saturating_sub(1).to_string();
+    let stitches = format::counted(mesh.stats.stitches, format::Counted::Stitches);
+    let colors = format::counted(distinct_colors(blocks), format::Counted::Colors);
+    let changes = format::counted(
+        group_starts(blocks).len().saturating_sub(1),
+        format::Counted::Changes,
+    );
     let minutes = estimated_minutes(mesh.stats.stitches).to_string();
     tr_args(
         "trama.stats",
@@ -442,7 +469,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
     let blocks = build_blocks(editor, &mesh, total);
     let starts = group_starts(&blocks);
     let stats = stats_text(&mesh, &blocks);
-    let minutes = estimated_minutes(mesh.stats.stitches);
+    let seconds = estimated_seconds(mesh.stats.stitches);
     let selected: Vec<ObjectId> = editor.selection().to_vec();
 
     let mut play_clicked = false;
@@ -596,9 +623,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
                 }
                 // Time ticks below the bar.
                 for fraction in TICK_FRACTIONS {
+                    if seconds == 0 {
+                        break;
+                    }
                     let x = bar.left() + bar.width() * fraction;
-                    let label_minutes = (fraction * minutes as f32).round() as usize;
-                    let label = tr_args("trama.tick", &[("minutes", &label_minutes.to_string())]);
+                    let label = tick_text((f64::from(fraction) * seconds as f64).round() as u64);
                     let x = x.min(lane_rect.right() - 18.0).max(lane_rect.left());
                     painter.text(
                         Pos2::new(x, bar.bottom() + 3.0),
@@ -677,6 +706,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_ticks_show_seconds_when_needed() {
+        assert_eq!(tick_text(0), "0'");
+        assert_eq!(tick_text(120), "2'");
+        assert_eq!(tick_text(90), "1'30\"");
+        assert_eq!(tick_text(5), "0'05\"");
+        // 1507 stitches at 700 per minute: 2 minutes and 9 seconds.
+        assert_eq!(estimated_seconds(1507), 129);
+    }
 
     fn block(id: u64, first: u32, count: u32, rgb: [u8; 3]) -> TramaBlock {
         TramaBlock {

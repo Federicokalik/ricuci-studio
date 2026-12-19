@@ -37,7 +37,7 @@ canvas_label_design = "Telaio {width} × {height} mm, {file}, {stitches} punti"
 
 [status]
 hoop_size = "Telaio {width} × {height} mm"
-design = "{stitches} punti · {colors} colori"
+design = "{stitches} · {colors}"
 cursor = "X {x} mm · Y {y} mm"
 zoom = "{value} %"
 unsaved = "Il disegno ha modifiche non salvate"
@@ -148,6 +148,8 @@ shape_ellipse = "Ellisse"
 shape_polygon = "Poligono"
 polygon_sides = "Lati del poligono"
 smooth_curves = "Curve morbide"
+# Caption under the icon in the Simple tool bar, where the full text does not fit.
+smooth_curves_short = "Morbide"
 
 [thread]
 coral = "Corallo"
@@ -245,7 +247,7 @@ title = "Trama · ordine di cucitura"
 name = "Trama, ordine di cucitura"
 # Stitches, distinct threads, colour changes and estimated minutes at 700
 # stitches per minute.
-stats = "{stitches} punti · {colors} colori · {changes} cambi · ≈ {minutes} min"
+stats = "{stitches} · {colors} · {changes} · ≈ {minutes} min"
 play = "Riproduci la cucitura"
 pause = "Pausa"
 prev_color = "Colore precedente"
@@ -254,6 +256,8 @@ next_color = "Colore successivo"
 seek = "Sposta la riproduzione"
 # Time tick below the lane; minutes is a whole number.
 tick = "{minutes}'"
+# Time tick with seconds: minutes and two-digit seconds.
+tick_seconds = "{minutes}'{seconds}\""
 
 [hint]
 select = "Clicca un oggetto per sceglierlo · trascina per spostarlo"
@@ -275,3 +279,12 @@ delta_x = "dx {value} mm"
 delta_y = "dy {value} mm"
 angle = "Angolo {value}°"
 summary = "{distance} · {dx} · {dy} · {angle}"
+
+[count]
+# Counted nouns, singular and plural; n is already formatted.
+stitches_one = "{n} punto"
+stitches_many = "{n} punti"
+colors_one = "{n} colore"
+colors_many = "{n} colori"
+changes_one = "{n} cambio"
+changes_many = "{n} cambi"

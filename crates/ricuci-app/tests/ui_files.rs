@@ -54,7 +54,10 @@ fn an_opened_file_names_the_document_and_the_hoop() {
     // The status bar gives the figures of the design.
     let status = ricuci_app::i18n::tr_args(
         "status.design",
-        &[("stitches", "9302"), ("colors", &stats.colors.to_string())],
+        &[
+            ("stitches", "9302 punti"),
+            ("colors", &format!("{} colori", stats.colors)),
+        ],
     );
     harness.get_by_label(&status);
 }

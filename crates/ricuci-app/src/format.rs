@@ -57,6 +57,33 @@ pub fn count(value: usize) -> String {
     out
 }
 
+/// The noun of a count, singular for one: «1 punto», «9302 punti».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counted {
+    /// Stitches.
+    Stitches,
+    /// Thread colours.
+    Colors,
+    /// Colour changes.
+    Changes,
+}
+
+/// `value` with its noun, in the singular for one and the plural otherwise.
+#[must_use]
+pub fn counted(value: usize, noun: Counted) -> String {
+    use crate::i18n::tr_args;
+    let n = count(value);
+    let args = [("n", n.as_str())];
+    match (noun, value == 1) {
+        (Counted::Stitches, true) => tr_args("count.stitches_one", &args),
+        (Counted::Stitches, false) => tr_args("count.stitches_many", &args),
+        (Counted::Colors, true) => tr_args("count.colors_one", &args),
+        (Counted::Colors, false) => tr_args("count.colors_many", &args),
+        (Counted::Changes, true) => tr_args("count.changes_one", &args),
+        (Counted::Changes, false) => tr_args("count.changes_many", &args),
+    }
+}
+
 /// Drops a trailing `,0`, so that a round value reads as a whole number.
 fn trim_decimal(text: &str) -> String {
     text.strip_suffix(",0").unwrap_or(text).to_owned()
@@ -65,6 +92,14 @@ fn trim_decimal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_are_singular_only_for_one() {
+        assert_eq!(counted(1, Counted::Colors), "1 colore");
+        assert_eq!(counted(0, Counted::Colors), "0 colori");
+        assert_eq!(counted(1, Counted::Changes), "1 cambio");
+        assert_eq!(counted(12_345, Counted::Stitches), "12.345 punti");
+    }
 
     #[test]
     fn decimals_use_a_comma() {

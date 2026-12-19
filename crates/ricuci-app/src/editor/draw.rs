@@ -251,6 +251,17 @@ fn handle_stroke_click(
         return finish_drawing(editor, state);
     }
     let kind = node_kind(editor);
+    // A click on the last node adds nothing: two nodes in the same place make
+    // a loop in a smooth curve (the first click of a double click that ends
+    // the line lands there too).
+    if let Some(drawing) = state.drawing.as_ref()
+        && drawing
+            .nodes
+            .last()
+            .is_some_and(|last| (click - last.pos).length() <= tolerance_mm(camera))
+    {
+        return false;
+    }
     if let Some(drawing) = state.drawing.as_mut() {
         drawing.nodes.push(Node::new(click, kind));
         drawing.hover = Some(click);

@@ -350,19 +350,21 @@ fn measure_summary(measure: &Measure) -> String {
     )
 }
 
-/// Draws the hint at the top centre and the measurement card.
+/// Draws the hint at the top centre of `free` (the part of the canvas the
+/// floating panels leave visible) and the measurement card.
 pub fn show_hud(
     ctx: &egui::Context,
     editor: &Editor,
     camera: &Camera,
     viewport: egui::Rect,
+    free: egui::Rect,
     state: &ToolState,
     p: &Palette,
 ) {
     let hint = hint_text(editor, state);
     egui::Area::new(egui::Id::unique("ricuci_tool_hint"))
         .order(Order::Foreground)
-        .fixed_pos(Pos2::new(viewport.center().x, viewport.top() + 54.0))
+        .fixed_pos(Pos2::new(free.center().x, free.top() + 54.0))
         .pivot(Align2::CENTER_TOP)
         .interactable(false)
         .show(ctx, |ui| {
@@ -393,10 +395,8 @@ pub fn show_hud(
             (measure.a.y + measure.b.y) / 2.0,
         );
         let mid = to_screen(camera, viewport, mid_model);
-        let x = mid
-            .x
-            .clamp(viewport.left() + 120.0, viewport.right() - 120.0);
-        let y = (mid.y - 14.0).clamp(viewport.top() + 100.0, viewport.bottom() - 8.0);
+        let x = mid.x.clamp(free.left() + 120.0, free.right() - 120.0);
+        let y = (mid.y - 14.0).clamp(free.top() + 100.0, free.bottom() - 8.0);
         egui::Area::new(egui::Id::unique("ricuci_measure"))
             .order(Order::Foreground)
             .fixed_pos(Pos2::new(x, y))

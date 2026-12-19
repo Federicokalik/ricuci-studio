@@ -154,15 +154,30 @@ impl Camera {
     /// Frames `model` (millimetres) in `viewport`, leaving at least `margin`
     /// points on every side.
     pub fn fit(&mut self, model: Rect, viewport: Rect, margin: f32) {
+        self.fit_in(model, viewport, viewport, margin);
+    }
+
+    /// Frames `model` (millimetres) inside `area`, a part of `viewport` not
+    /// covered by floating panels: the zoom fits `area` and the model centre
+    /// lands on the centre of `area`.
+    pub fn fit_in(&mut self, model: Rect, viewport: Rect, area: Rect, margin: f32) {
         if !model.is_positive() || model.width() <= f32::EPSILON || model.height() <= f32::EPSILON {
             return;
         }
+        let area = if area.is_positive() { area } else { viewport };
         let margin = margin.max(0.0);
-        let width = (viewport.width() - 2.0 * margin).max(1.0);
-        let height = (viewport.height() - 2.0 * margin).max(1.0);
+        let width = (area.width() - 2.0 * margin).max(1.0);
+        let height = (area.height() - 2.0 * margin).max(1.0);
         let scale = (width / model.width()).min(height / model.height());
         self.set_zoom(scale / ZOOM_100);
-        self.center = model.center().to_vec2();
+        let scale = self.points_per_mm();
+        let offset = area.center() - viewport.center();
+        let center = model.center().to_vec2();
+        self.center = if offset.is_finite() && scale > 0.0 {
+            Vec2::new(center.x - offset.x / scale, center.y + offset.y / scale)
+        } else {
+            center
+        };
     }
 
     /// Like [`Camera::zoom_about`], eased over [`ZOOM_ANIMATION_S`]: the model
@@ -189,8 +204,13 @@ impl Camera {
 
     /// Like [`Camera::fit`], eased over [`ZOOM_ANIMATION_S`].
     pub fn fit_smooth(&mut self, model: Rect, viewport: Rect, margin: f32) {
+        self.fit_in_smooth(model, viewport, viewport, margin);
+    }
+
+    /// Like [`Camera::fit_in`], eased over [`ZOOM_ANIMATION_S`].
+    pub fn fit_in_smooth(&mut self, model: Rect, viewport: Rect, area: Rect, margin: f32) {
         let mut target = *self;
-        target.fit(model, viewport, margin);
+        target.fit_in(model, viewport, area, margin);
         self.animation = Some(Animation {
             start: None,
             from_zoom: self.zoom,
@@ -430,5 +450,20 @@ mod tests {
         // A different window keeps the same model point in the middle.
         let before = camera.to_model(small.center(), small);
         assert!(close(before.x, 0.0) && close(before.y, 0.0));
+    }
+
+    #[test]
+    fn fit_in_centres_the_model_in_the_free_area() {
+        let view = viewport();
+        // The free lane between floating panels: off the viewport centre.
+        let area = Rect::from_min_max(Pos2::new(140.0, 90.0), Pos2::new(560.0, 480.0));
+        let model = Rect::from_center_size(Pos2::new(10.0, -5.0), Vec2::new(100.0, 100.0));
+        let mut camera = Camera::new();
+        camera.fit_in(model, view, area, 20.0);
+
+        let centre = camera.to_screen(model.center().to_vec2(), view);
+        assert!(close(centre.x, area.center().x) && close(centre.y, area.center().y));
+        let corner = camera.to_screen(Vec2::new(model.max.x, model.max.y), view);
+        assert!(corner.x <= area.right() - 19.9 && corner.y >= area.top() + 19.9);
     }
 }

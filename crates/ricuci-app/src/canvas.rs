@@ -105,6 +105,10 @@ pub struct Scene {
     /// The Trama playhead: instances before it are sewn, the others are drawn
     /// faded. `None` draws every instance sewn.
     pub playhead: Option<u32>,
+    /// The part of the screen the floating panels leave free, in screen
+    /// points. The overlays of the canvas and «Adatta» use it; `None` is the
+    /// whole canvas.
+    pub free: Option<Rect>,
 }
 
 /// The field of a hoop of `hoop_mm` in model millimetres.
@@ -234,8 +238,11 @@ pub fn show(
     let (viewport, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let time = ui.input(|i| i.time);
 
+    let free = free_area(viewport, scene.free);
     if std::mem::take(&mut state.fit_pending) {
-        state.camera.fit(fit_rect(hoop_mm), viewport, FIT_MARGIN_PT);
+        state
+            .camera
+            .fit_in(fit_rect(hoop_mm), viewport, free, FIT_MARGIN_PT);
     }
 
     // Before painting, so that the frame shows the view the input just asked for.
@@ -352,20 +359,21 @@ pub fn show(
     }
 
     // Controls above the stitches.
-    let chosen = view_switch(ui.ctx(), state.view, viewport, &palette);
+    let chosen = view_switch(ui.ctx(), state.view, free, &palette);
     if let Some(view) = chosen
         && state.bench.is_none()
     {
         state.view = view;
     }
     if counter_visible {
-        frame_counter(ui.ctx(), &state.frame_stats, viewport, &palette);
+        frame_counter(ui.ctx(), &state.frame_stats, free, &palette);
     }
     overlay::show_hud(
         ui.ctx(),
         editor,
         &state.camera,
         viewport,
+        free,
         &state.tools,
         &palette,
     );
@@ -417,6 +425,16 @@ fn apply_bench_camera(camera: &mut Camera, view_time: f64, viewport: Rect, hoop_
 
     camera.set_zoom(fit_zoom * zoom_factor);
     camera.set_center(center);
+}
+
+/// The part of `viewport` that `free` leaves visible; the whole viewport when
+/// `free` is `None` or too small to hold the overlays.
+#[must_use]
+pub fn free_area(viewport: Rect, free: Option<Rect>) -> Rect {
+    match free.map(|f| f.intersect(viewport)) {
+        Some(area) if area.width() >= 160.0 && area.height() >= 120.0 => area,
+        _ => viewport,
+    }
 }
 
 /// The segmented switch of the three views, at the top centre of the canvas.

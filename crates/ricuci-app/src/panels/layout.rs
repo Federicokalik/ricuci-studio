@@ -367,7 +367,9 @@ pub fn tool_bar(ui: &mut Ui, palette: &Palette, editor: &mut Editor) {
         if matches!(editor.tool, Tool::Line | Tool::Column | Tool::Fill) {
             ui.add_space(OPTION_GAP - TOOL_GAP);
             let label = tr("tool.smooth_curves");
-            let caption = with_caption.then_some(label);
+            // The full label does not fit under the icon: a short caption,
+            // the full label stays the name and the tooltip.
+            let caption = with_caption.then_some(tr("tool.smooth_curves_short"));
             let response = icons::icon_button(
                 ui,
                 palette,

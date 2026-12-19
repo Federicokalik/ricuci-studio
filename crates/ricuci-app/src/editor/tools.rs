@@ -475,7 +475,12 @@ pub fn interact(
         modifiers,
         space_down,
         clicked: response.clicked_by(PointerButton::Primary) && !space_down,
-        double_clicked: response.double_clicked_by(PointerButton::Primary) && !space_down,
+        // egui counts a third quick click as a triple click, not a double:
+        // after nodes placed in a quick rhythm the double click that ends a
+        // line is a «triple» one.
+        double_clicked: (response.double_clicked_by(PointerButton::Primary)
+            || response.triple_clicked_by(PointerButton::Primary))
+            && !space_down,
         drag_started: response.drag_started_by(PointerButton::Primary) && !space_down,
         dragged: response.dragged_by(PointerButton::Primary) && !space_down,
         drag_stopped: response.drag_stopped_by(PointerButton::Primary) || primary_released,

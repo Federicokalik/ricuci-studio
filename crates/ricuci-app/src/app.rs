@@ -235,6 +235,9 @@ pub struct RicuciApp {
     cursor_mm: Option<Vec2>,
     /// The last rectangle of the canvas, for the shortcuts of the status bar.
     viewport: Rect,
+    /// The part of the canvas the floating panels leave free; `None` when the
+    /// panels are docked.
+    free_area: Option<Rect>,
     /// Zoom steps are eased (see [`canvas::smooth_zoom`]).
     smooth_zoom: bool,
     files: Files,
@@ -321,6 +324,7 @@ impl RicuciApp {
             document_name: tr("header.untitled").to_owned(),
             cursor_mm: None,
             viewport: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+            free_area: None,
             smooth_zoom: true,
             files: Files::new(),
             message: None,
@@ -691,6 +695,7 @@ impl RicuciApp {
             cpu_s: self.cpu_s,
             glass: self.editor.panels == PanelStyle::Floating,
             playhead: self.trama.playhead(),
+            free: self.free_area,
         };
         let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
         self.viewport = output.viewport;
@@ -698,6 +703,7 @@ impl RicuciApp {
     }
 
     fn show_docked(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        self.free_area = None;
         egui::Panel::top("top_bar")
             .exact_size(layout::HEADER_HEIGHT)
             .resizable(false)
@@ -746,6 +752,16 @@ impl RicuciApp {
         let tools_height =
             layout::tool_bar_height(self.editor.mode, self.editor.tool, self.editor.shape_kind);
         let rects = layout::floating_rects(window, self.editor.mode, tools_height);
+        self.free_area = Some(Rect::from_min_max(
+            egui::pos2(
+                rects.status.left(),
+                rects.status.bottom() + layout::FLOAT_MARGIN,
+            ),
+            egui::pos2(
+                rects.status.right(),
+                rects.trama.top() - layout::FLOAT_MARGIN,
+            ),
+        ));
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(p.stage))
@@ -1277,8 +1293,8 @@ impl RicuciApp {
             );
             if !self.editor.document().objects.is_empty() {
                 let stats = self.editor.mesh().stats;
-                let stitches = format::count(stats.stitches);
-                let colors = stats.colors.to_string();
+                let stitches = format::counted(stats.stitches, format::Counted::Stitches);
+                let colors = format::counted(stats.colors, format::Counted::Colors);
                 let text = tr_args(
                     "status.design",
                     &[("stitches", &stitches), ("colors", &colors)],
@@ -1430,11 +1446,12 @@ impl RicuciApp {
             return;
         }
         let hoop = canvas::fit_rect(self.hoop_mm());
+        let free = canvas::free_area(self.viewport, self.free_area);
         let camera = &mut self.canvas.camera;
         if self.smooth_zoom {
-            camera.fit_smooth(hoop, self.viewport, canvas::FIT_MARGIN_PT);
+            camera.fit_in_smooth(hoop, self.viewport, free, canvas::FIT_MARGIN_PT);
         } else {
-            camera.fit(hoop, self.viewport, canvas::FIT_MARGIN_PT);
+            camera.fit_in(hoop, self.viewport, free, canvas::FIT_MARGIN_PT);
         }
     }
 
@@ -1443,11 +1460,12 @@ impl RicuciApp {
         if self.viewport.width() < 1.0 || self.viewport.height() < 1.0 {
             return;
         }
+        let anchor = canvas::free_area(self.viewport, self.free_area).center();
         let camera = &mut self.canvas.camera;
         if self.smooth_zoom {
-            camera.zoom_about_smooth(factor, self.viewport.center(), self.viewport);
+            camera.zoom_about_smooth(factor, anchor, self.viewport);
         } else {
-            camera.zoom_about(factor, self.viewport.center(), self.viewport);
+            camera.zoom_about(factor, anchor, self.viewport);
         }
     }
 
