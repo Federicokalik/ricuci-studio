@@ -814,6 +814,18 @@ impl Area {
     ///
     /// As [`Self::union`].
     pub fn union_all(areas: &[Self]) -> Result<Self, BooleanError> {
+        let mut count = 0_usize;
+        for ring in areas.iter().flat_map(Self::rings) {
+            count = count
+                .checked_add(ring.len())
+                .ok_or(BooleanError::TooManyVertices)?;
+            if count > MAX_BOOLEAN_VERTICES {
+                return Err(BooleanError::TooManyVertices);
+            }
+        }
+        for point in areas.iter().flat_map(Self::rings).flatten() {
+            grid_point(*point)?;
+        }
         let mut result = Self::empty();
         for area in areas {
             result = result.union(area)?;
@@ -904,6 +916,16 @@ mod tests {
         let too_many = vec![Vec2::ZERO; MAX_BOOLEAN_VERTICES + 1];
         assert_eq!(
             grid_segments(&[too_many]),
+            Err(BooleanError::TooManyVertices)
+        );
+        let half = Area {
+            pieces: vec![Piece {
+                outer: vec![Vec2::ZERO; MAX_BOOLEAN_VERTICES / 2 + 1],
+                holes: Vec::new(),
+            }],
+        };
+        assert_eq!(
+            Area::union_all(&[half.clone(), half]),
             Err(BooleanError::TooManyVertices)
         );
     }
