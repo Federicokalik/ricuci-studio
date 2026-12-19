@@ -12,3 +12,4 @@ pub mod glass;
 pub mod layout;
 pub mod properties;
 pub mod sequence;
+pub mod widgets;
