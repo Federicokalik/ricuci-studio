@@ -238,6 +238,7 @@ pub(crate) struct Row {
 }
 
 /// Adjacency at split and merge boundaries, ordered by zone index.
+#[allow(dead_code)] // Used by the zone traversal in the next step.
 pub(crate) fn adjacency(zones: &[Vec<Row>]) -> Vec<Vec<usize>> {
     use std::collections::BTreeMap;
 
@@ -280,54 +281,6 @@ pub(crate) fn adjacency(zones: &[Vec<Row>]) -> Vec<Vec<usize>> {
         neighbors.dedup();
     }
     graph
-}
-
-/// Select an unsewn zone at the exit boundary first, then the closest zone.
-/// The returned flag means that its rows must be sewn in reverse order.
-pub(crate) fn next_zone(
-    zones: &[Vec<Row>],
-    graph: &[Vec<usize>],
-    sewn: &[bool],
-    previous: Option<(usize, usize)>,
-    current: Vec2,
-) -> Option<(usize, bool)> {
-    let adjacent = |id: usize| {
-        previous.is_some_and(|(last, exit)| {
-            graph[last].binary_search(&id).is_ok()
-                && zones[id]
-                    .first()
-                    .zip(zones[id].last())
-                    .is_some_and(|(a, b)| {
-                        a.index == exit.saturating_add(1) || b.index.saturating_add(1) == exit
-                    })
-        })
-    };
-    let has_adjacent = (0..zones.len()).any(|i| !sewn[i] && adjacent(i));
-    let mut best: Option<(usize, bool, f64)> = None;
-    for (id, zone) in zones.iter().enumerate() {
-        if sewn[id] || (has_adjacent && !adjacent(id)) {
-            continue;
-        }
-        for (reverse, row) in [(false, zone.first()), (true, zone.last())] {
-            let Some(row) = row else { continue };
-            if has_adjacent
-                && previous.is_some_and(|(_, exit)| {
-                    if reverse {
-                        row.index.saturating_add(1) != exit
-                    } else {
-                        row.index != exit.saturating_add(1)
-                    }
-                })
-            {
-                continue;
-            }
-            let distance = current.distance(Vec2::new(row.left, row.y));
-            if best.is_none_or(|(_, _, d)| distance < d) {
-                best = Some((id, reverse, distance));
-            }
-        }
-    }
-    best.map(|(id, reverse, _)| (id, reverse))
 }
 
 /// A split or merge terminates every involved zone; one-to-one links extend it.
@@ -435,30 +388,6 @@ mod tests {
             adjacency(&zones),
             vec![vec![1, 2], vec![0, 3], vec![0, 3], vec![1, 2]]
         );
-        let graph = adjacency(&zones);
-        let mut sewn = vec![false; zones.len()];
-        sewn[0] = true;
-        let exit = zones[0].last().unwrap();
-        let choice = next_zone(
-            &zones,
-            &graph,
-            &sewn,
-            Some((0, exit.index)),
-            Vec2::new(0.0, exit.y),
-        )
-        .unwrap();
-        assert_eq!(choice, (1, false));
-        sewn[1] = true;
-        let exit = zones[1].last().unwrap();
-        let choice = next_zone(
-            &zones,
-            &graph,
-            &sewn,
-            Some((1, exit.index)),
-            Vec2::new(0.0, exit.y),
-        )
-        .unwrap();
-        assert_eq!(choice, (3, false));
         let e = ring(&[
             (0., 0.),
             (6., 0.),

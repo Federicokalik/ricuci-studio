@@ -209,12 +209,10 @@ fn generate_zones(
         .iter()
         .map(|ring| ring.iter().map(|v| v.rotated(-sin, cos)).collect())
         .collect();
-    let zones = zones::decompose(&rotated[0], &rotated[1..], 1.0 / p.density, 0.0)?;
-    if zones.is_empty() {
+    let mut remaining = zones::decompose(&rotated[0], &rotated[1..], 1.0 / p.density, 0.0)?;
+    if remaining.is_empty() {
         return Err(StitchError::EmptyGeometry);
     }
-    let graph = zones::adjacency(&zones);
-    let mut sewn = vec![false; zones.len()];
     let (edge, entry) = ties::entry(poly).ok_or(StitchError::EmptyGeometry)?;
     let direction = (poly[edge + 1] - entry)
         .normalized()
@@ -229,15 +227,18 @@ fn generate_zones(
         push(&mut out, point, true);
     }
     let mut current = entry;
-    let mut previous = None;
-    for _ in 0..zones.len() {
-        let (selected, reverse) =
-            zones::next_zone(&zones, &graph, &sewn, previous, current.rotated(-sin, cos))
-                .ok_or(StitchError::EmptyGeometry)?;
-        let mut zone = zones[selected].clone();
-        if reverse {
-            zone.reverse();
-        }
+    while !remaining.is_empty() {
+        let selected = remaining
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let a = Vec2::new(a[0].left, a[0].y).rotated(sin, cos);
+                let b = Vec2::new(b[0].left, b[0].y).rotated(sin, cos);
+                current.distance(a).total_cmp(&current.distance(b))
+            })
+            .map(|(i, _)| i)
+            .ok_or(StitchError::EmptyGeometry)?;
+        let zone = remaining.remove(selected);
         if p.underlay {
             sew_zone_underlay(&mut out, &travel_index, &zone, p, origin, &mut current)?;
         }
@@ -280,8 +281,6 @@ fn generate_zones(
                 return Err(StitchError::TooLarge);
             }
         }
-        sewn[selected] = true;
-        previous = zone.last().map(|row| (selected, row.index));
     }
     let path = zones::travel(&travel_index, current, entry).ok_or(StitchError::EmptyGeometry)?;
     for point in path {
