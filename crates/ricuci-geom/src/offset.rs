@@ -17,11 +17,21 @@
 //! - `delta == 0` returns the area made canonical.
 //! - `stroke` is the band alone along a polyline, square at open ends: the
 //!   cover of a satin column.
+//! - **Budget**: `offset_within` and `stroke_within` charge every step (the
+//!   canonical area, the bands, the final union or difference) and the
+//!   vertices of the bands to one [`Work`]; `offset` and `stroke` give them a
+//!   new budget of [`Work::DEFAULT_UNITS`], one for all the steps. Invalid
+//!   parameters and input are refused before any unit is spent; the bands
+//!   can still exceed [`MAX_BOOLEAN_VERTICES`] after the first step.
 
 use crate::Vec2;
 use crate::boolean::{
-    Area, BooleanError, FillRule, MAX_BOOLEAN_COORDINATE_MM, MAX_BOOLEAN_VERTICES, Ring,
+    Area, BooleanError, FillRule, MAX_BOOLEAN_COORDINATE_MM, MAX_BOOLEAN_VERTICES, Ring, Work,
 };
+
+/// Units for one vertex of a band ring, for its memory (16 bytes, kept until
+/// the bands are united): the boolean operation charges its own work.
+const BAND_VERTEX_MEMORY: u64 = 4;
 
 fn valid_point(point: Vec2) -> bool {
     point.x.is_finite()
@@ -129,6 +139,25 @@ fn band_rings(
 /// # Errors
 /// Returns a boolean input or parameter limit error.
 pub fn offset(area: &Area, delta: f64, miter_limit: f64) -> Result<Area, BooleanError> {
+    offset_within(
+        area,
+        delta,
+        miter_limit,
+        &mut Work::new(Work::DEFAULT_UNITS),
+    )
+}
+
+/// As [`offset`], charging `work` for every step.
+///
+/// # Errors
+/// As [`offset`]; [`BooleanError::TooComplex`] when `work` runs out, and then
+/// it stays spent.
+pub fn offset_within(
+    area: &Area,
+    delta: f64,
+    miter_limit: f64,
+    work: &mut Work,
+) -> Result<Area, BooleanError> {
     if !delta.is_finite()
         || !miter_limit.is_finite()
         || miter_limit < 1.0
@@ -146,22 +175,26 @@ pub fn offset(area: &Area, delta: f64, miter_limit: f64) -> Result<Area, Boolean
     if area.rings().flatten().any(|&point| !valid_point(point)) {
         return Err(BooleanError::OutOfRange);
     }
-    let original = Area::from_rings(
+    let original = Area::from_rings_within(
         &area.rings().cloned().collect::<Vec<_>>(),
         FillRule::NonZero,
+        work,
     )?;
     if delta == 0.0 || original.is_empty() {
         return Ok(original);
     }
     let mut bands = Vec::new();
     for ring in original.rings() {
-        bands.extend(band_rings(ring, true, delta.abs(), miter_limit)?);
+        let rings = band_rings(ring, true, delta.abs(), miter_limit)?;
+        work.spend_each(rings.iter().map(Vec::len).sum(), BAND_VERTEX_MEMORY)?;
+        bands.extend(rings);
     }
-    let band = Area::from_rings(&bands, FillRule::NonZero)?;
+    let band = Area::from_rings_within(&bands, FillRule::NonZero, work)?;
+    drop(bands);
     if delta > 0.0 {
-        original.union(&band)
+        original.union_within(&band, work)
     } else {
-        original.difference(&band)
+        original.difference_within(&band, work)
     }
 }
 
@@ -170,11 +203,29 @@ pub fn offset(area: &Area, delta: f64, miter_limit: f64) -> Result<Area, Boolean
 /// # Errors
 /// Returns a boolean input or parameter limit error.
 pub fn stroke(points: &[Vec2], closed: bool, half_width: f64) -> Result<Area, BooleanError> {
+    stroke_within(
+        points,
+        closed,
+        half_width,
+        &mut Work::new(Work::DEFAULT_UNITS),
+    )
+}
+
+/// As [`stroke`], charging `work`.
+///
+/// # Errors
+/// As [`stroke`]; [`BooleanError::TooComplex`] when `work` runs out, and then
+/// it stays spent.
+pub fn stroke_within(
+    points: &[Vec2],
+    closed: bool,
+    half_width: f64,
+    work: &mut Work,
+) -> Result<Area, BooleanError> {
     if !half_width.is_finite() || half_width <= 0.0 || half_width > MAX_BOOLEAN_COORDINATE_MM {
         return Err(BooleanError::OutOfRange);
     }
-    Area::from_rings(
-        &band_rings(points, closed, half_width, 2.0)?,
-        FillRule::NonZero,
-    )
+    let bands = band_rings(points, closed, half_width, 2.0)?;
+    work.spend_each(bands.iter().map(Vec::len).sum(), BAND_VERTEX_MEMORY)?;
+    Area::from_rings_within(&bands, FillRule::NonZero, work)
 }

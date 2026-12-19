@@ -6,10 +6,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use ricuci_geom::{
-    Area, BooleanError, FillRule, GRID_MM, MAX_BOOLEAN_VERTICES, Piece, Ring, Vec2, offset, stroke,
+    Area, BooleanError, FillRule, GRID_MM, MAX_BOOLEAN_VERTICES, Piece, Ring, Vec2, Work, offset,
+    offset_within, stroke, stroke_within,
 };
 
 fn v(x: f64, y: f64) -> Vec2 {
@@ -776,4 +779,309 @@ fn pathological_layouts_are_bounded() {
     let union = big(0.0).union(&big(30.0)).unwrap();
     assert_fast("union of two rings of 99,000 vertices", start, 1000.0);
     assert_eq!(union.pieces.len(), 1);
+}
+
+// Shared work budget (second round of the P6 security review, N4). Peaks
+// are measured by a counting allocator: the bytes allocated and not yet
+// freed by the whole test binary, from the start of the measured call. The
+// measuring tests take `TIMED`; the other tests of the binary allocate a few
+// megabytes at most.
+
+/// The system allocator, counting the bytes in use and their peak.
+struct Counting;
+
+static IN_USE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn grew(bytes: usize) {
+    let now = IN_USE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+#[allow(unsafe_code)]
+// SAFETY: every method forwards to `System` with the arguments it received,
+// so the contract of `GlobalAlloc` holds as it does for `System`; the
+// counters are atomics and never touch the memory.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller upholds the contract of `alloc` for `layout`.
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            grew(layout.size());
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: `pointer` was allocated by `System` with `layout`.
+        unsafe { System.dealloc(pointer, layout) };
+        IN_USE.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `pointer` was allocated by `System` with `layout`, and the
+        // caller upholds the contract of `realloc` for `new_size`.
+        let moved = unsafe { System.realloc(pointer, layout, new_size) };
+        if !moved.is_null() {
+            if new_size >= layout.size() {
+                grew(new_size - layout.size());
+            } else {
+                IN_USE.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+            }
+        }
+        moved
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// The result of `f` and the peak of the memory it added, bytes.
+fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let base = IN_USE.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    let result = f();
+    (result, PEAK.load(Ordering::Relaxed).saturating_sub(base))
+}
+
+const MB: f64 = 1_000_000.0;
+
+/// A star of 1001 nodes, alternately 50 and 20 mm from the origin, turned
+/// by `turn` degrees.
+fn turned_star(turn: f64) -> Ring {
+    (0..1001)
+        .map(|i| {
+            let (s, c) = ricuci_geom::sin_cos_deg(turn + 360.0 * f64::from(i) / 1001.0);
+            let r = if i % 2 == 0 { 50.0 } else { 20.0 };
+            v(r * c, r * s)
+        })
+        .collect()
+}
+
+/// `count` stars, each turned by 0.05° more than the previous one: the
+/// added contours of a fill in the review (N4).
+fn turned_stars(count: u32) -> Vec<Area> {
+    (0..count)
+        .map(|k| area_of(&[turned_star(0.05 * f64::from(k))]))
+        .collect()
+}
+
+#[test]
+fn union_all_of_49_turned_stars_runs_out_quickly() {
+    let _timed = timed();
+    let stars = turned_stars(49);
+    let start = Instant::now();
+    let (result, peak) = peak_of(|| Area::union_all(&stars));
+    assert_fast("union_all of 49 stars of 1001 nodes", start, 1000.0);
+    eprintln!("union_all of 49 stars: peak {:.1} MB", peak as f64 / MB);
+    assert_eq!(result, Err(BooleanError::TooComplex));
+    assert!((peak as f64) < 300.0 * MB, "{:.1} MB", peak as f64 / MB);
+    // The same with a shared budget: all of it is spent.
+    let mut work = Work::new(Work::DEFAULT_UNITS);
+    assert_eq!(
+        Area::union_all_within(&stars, &mut work),
+        Err(BooleanError::TooComplex)
+    );
+    assert_eq!((work.spent(), work.left()), (Work::DEFAULT_UNITS, 0));
+}
+
+#[test]
+fn union_all_of_10_turned_stars_is_fast() {
+    let _timed = timed();
+    let stars = turned_stars(10);
+    let start = Instant::now();
+    let (result, peak) = peak_of(|| Area::union_all(&stars));
+    assert_fast("union_all of 10 stars of 1001 nodes", start, 1000.0);
+    eprintln!("union_all of 10 stars: peak {:.1} MB", peak as f64 / MB);
+    assert!((peak as f64) < 300.0 * MB, "{:.1} MB", peak as f64 / MB);
+    match result {
+        Ok(union) => {
+            assert_eq!(union.pieces.len(), 1);
+            assert_canonical(&union);
+            for star in &stars {
+                assert!(union.area() >= star.area());
+            }
+        }
+        Err(error) => assert_eq!(error, BooleanError::TooComplex),
+    }
+}
+
+#[test]
+fn union_all_of_one_or_no_area() {
+    assert!(Area::union_all(&[]).unwrap().is_empty());
+    // One area is made canonical, as before the balanced tree.
+    let mut reversed = square(0.0, 0.0, 2.0);
+    reversed.reverse();
+    let one = Area {
+        pieces: vec![Piece {
+            outer: reversed,
+            holes: vec![],
+        }],
+    };
+    assert_eq!(
+        Area::union_all(&[one]).unwrap(),
+        area_of(&[square(0.0, 0.0, 2.0)])
+    );
+    // Three disjoint squares, in pieces order.
+    let squares: Vec<Area> = (0..3)
+        .map(|i| area_of(&[square(f64::from(i) * 3.0, 0.0, 1.0)]))
+        .collect();
+    let union = Area::union_all(&squares).unwrap();
+    assert_eq!(union.pieces.len(), 3);
+    assert_eq!(union.area(), 3.0);
+}
+
+#[test]
+fn two_operations_share_one_small_budget() {
+    let a = area_of(&[circle(v(0.0, 0.0), 50.0, 2000)]);
+    let b = area_of(&[circle(v(10.0, 0.0), 50.0, 2000)]);
+    // What each operation costs alone, with the result of today.
+    let mut alone = Work::new(Work::DEFAULT_UNITS);
+    let union = a.union_within(&b, &mut alone).unwrap();
+    let union_units = alone.spent();
+    assert_eq!(union, a.union(&b).unwrap());
+    let mut alone = Work::new(Work::DEFAULT_UNITS);
+    let inter = a.intersection_within(&b, &mut alone).unwrap();
+    let inter_units = alone.spent();
+    assert_eq!(inter, a.intersection(&b).unwrap());
+    assert!(union_units > 0 && inter_units > 0);
+
+    // Enough for both, exactly: the second spends what the first left.
+    let mut work = Work::new(union_units + inter_units);
+    assert_eq!(a.union_within(&b, &mut work).unwrap(), union);
+    assert_eq!(work.left(), inter_units);
+    assert_eq!(a.intersection_within(&b, &mut work).unwrap(), inter);
+    assert_eq!((work.spent(), work.left()), (union_units + inter_units, 0));
+
+    // Enough for either alone, not for both: the second runs out, and the
+    // budget stays spent.
+    let small = union_units.max(inter_units);
+    let mut work = Work::new(small);
+    assert_eq!(a.union_within(&b, &mut work).unwrap(), union);
+    assert_eq!(
+        a.intersection_within(&b, &mut work),
+        Err(BooleanError::TooComplex)
+    );
+    assert_eq!((work.spent(), work.left()), (small, 0));
+    assert_eq!(
+        a.difference_within(&b, &mut work),
+        Err(BooleanError::TooComplex)
+    );
+    assert_eq!(
+        a.intersection_within(&b, &mut Work::new(small)).unwrap(),
+        inter
+    );
+}
+
+#[test]
+fn invalid_input_spends_nothing() {
+    let mut work = Work::new(1000);
+    let nan = vec![v(0.0, 0.0), v(f64::NAN, 0.0), v(0.0, 1.0)];
+    assert_eq!(
+        Area::from_rings_within(&[nan], FillRule::NonZero, &mut work),
+        Err(BooleanError::OutOfRange)
+    );
+    let many = vec![v(0.0, 0.0); MAX_BOOLEAN_VERTICES + 1];
+    assert_eq!(
+        Area::from_rings_within(&[many], FillRule::NonZero, &mut work),
+        Err(BooleanError::TooManyVertices)
+    );
+    let a = area_of(&[square(0.0, 0.0, 1.0)]);
+    assert_eq!(
+        offset_within(&a, f64::NAN, 2.0, &mut work),
+        Err(BooleanError::OutOfRange)
+    );
+    assert_eq!(work.spent(), 0);
+    // An empty budget refuses any work.
+    assert_eq!(
+        a.union_within(&a, &mut Work::new(0)),
+        Err(BooleanError::TooComplex)
+    );
+}
+
+/// Inputs whose memory grows faster than their work: a grid of crossing
+/// bars (two fragments per crossing) and random long edges. Work alone let
+/// the grid reach 245 MB; the memory charges stop both near 150 MB at most.
+#[test]
+fn memory_stays_bounded_when_the_budget_runs_out() {
+    let _timed = timed();
+    let mut bars: Vec<Ring> = (0..300)
+        .map(|i| {
+            let x = f64::from(i) * 0.5;
+            rect(x, 0.0, x + 0.2, 150.0)
+        })
+        .collect();
+    bars.extend((0..300).map(|i| {
+        let y = f64::from(i) * 0.5;
+        rect(0.0, y, 150.0, y + 0.2)
+    }));
+    let mut rng = Lcg(0x77 + 1500);
+    let random: Ring = (0..1500)
+        .map(|_| v(rng.next() * 100.0, rng.next() * 100.0))
+        .collect();
+    for (label, rings) in [
+        ("300 × 300 bars", bars),
+        ("1500 random edges", vec![random]),
+    ] {
+        let start = Instant::now();
+        let mut work = Work::new(Work::DEFAULT_UNITS);
+        let (result, peak) =
+            peak_of(|| Area::from_rings_within(&rings, FillRule::NonZero, &mut work));
+        assert_fast(label, start, 1000.0);
+        eprintln!("{label}: peak {:.1} MB", peak as f64 / MB);
+        assert_eq!(result, Err(BooleanError::TooComplex), "{label}");
+        assert_eq!(work.left(), 0);
+        assert!(
+            (peak as f64) < 300.0 * MB,
+            "{label}: {:.1} MB",
+            peak as f64 / MB
+        );
+    }
+}
+
+/// Every `_within` variant on one budget: the editor's heart, its satin
+/// cover, the shrink of the cover, a contact test and a union.
+fn heart_steps(work: &mut Work) -> (Area, Area, bool) {
+    let ring = flat_points(&heart_path());
+    let heart =
+        Area::from_rings_within(std::slice::from_ref(&ring), FillRule::NonZero, work).unwrap();
+    let cover = stroke_within(&ring, true, 3.0, work).unwrap();
+    let shrunk = offset_within(&cover, -0.4, 2.0, work).unwrap();
+    let touches = heart.touches_or_overlaps_within(&shrunk, work).unwrap();
+    let union = Area::union_all_within(&[heart, cover, shrunk.clone()], work).unwrap();
+    (shrunk, union, touches)
+}
+
+/// Units of `heart_steps`, fixed like the hash above: a change of the
+/// charges changes where a document runs out of budget, so it changes on
+/// purpose only.
+const HEART_UNITS: u64 = 5_580_993;
+
+#[test]
+fn spent_units_depend_only_on_the_input() {
+    let mut first = Work::new(Work::DEFAULT_UNITS);
+    let one = heart_steps(&mut first);
+    let mut second = Work::new(Work::DEFAULT_UNITS);
+    let two = heart_steps(&mut second);
+    assert_eq!(one, two);
+    assert_eq!(first.spent(), second.spent());
+    assert_eq!(first.spent() + first.left(), Work::DEFAULT_UNITS);
+    eprintln!("heart steps: {} units", first.spent());
+    assert_eq!(first.spent(), HEART_UNITS);
+    // The shapes of the editor use about 1 % of the budget of one operation:
+    // here seven operations.
+    assert!(first.spent() < Work::DEFAULT_UNITS / 10);
+    assert!(one.2);
+    // The same results as the functions with a budget each.
+    let ring = flat_points(&heart_path());
+    let cover = stroke(&ring, true, 3.0).unwrap();
+    assert_eq!(one.0, offset(&cover, -0.4, 2.0).unwrap());
+    // The same input again gives the same units.
+    let stars = turned_stars(10);
+    let units = |areas: &[Area]| {
+        let mut work = Work::new(Work::DEFAULT_UNITS);
+        let result = Area::union_all_within(areas, &mut work);
+        (result, work.spent())
+    };
+    assert_eq!(units(&stars), units(&stars));
 }
