@@ -9,7 +9,7 @@ mod common;
 
 use common::cases::rect_30x20;
 use common::metrics::{metrics, within_ratio};
-use ricuci_stitch::{Kind, SatinParams, satin_line};
+use ricuci_stitch::{Kind, Path, SatinParams, StitchError, Vec2, satin_line};
 
 #[test]
 fn case_20_satin_base() {
@@ -113,7 +113,6 @@ fn relation_satin_underlay() {
 /// Satin wider than the split length (ADR 0017, point 6): no stitch longer
 /// than the limit, and the split points alternate between two positions.
 #[test]
-#[ignore = "P6 Z"]
 fn wide_satin_is_split() {
     let wide = SatinParams {
         width: 10.0,
@@ -146,4 +145,37 @@ fn wide_satin_is_split() {
         ..wide
     };
     assert_eq!(satin_line(&rect_30x20(), &loose).unwrap(), whole);
+}
+
+#[test]
+fn split_penetrations_are_staggered_on_a_straight_column() {
+    let path = Path::polyline(&[Vec2::ZERO, Vec2::new(8.0, 0.0)]);
+    let params = SatinParams {
+        width: 10.0,
+        density: 1.0,
+        underlay: false,
+        split_mm: Some(7.0),
+        ..SatinParams::default()
+    };
+    let points = satin_line(&path, &params).unwrap();
+    let middle: Vec<_> = points
+        .iter()
+        .filter(|p| p.x > 0 && (1..20).contains(&p.y.abs()))
+        .collect();
+    assert!(middle.len() >= 2);
+    assert!(middle[0].y * middle[1].y < 0, "{middle:?}");
+}
+
+#[test]
+fn split_limit_must_be_finite_and_positive() {
+    for limit in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let params = SatinParams {
+            split_mm: Some(limit),
+            ..SatinParams::default()
+        };
+        assert_eq!(
+            satin_line(&rect_30x20(), &params),
+            Err(StitchError::InvalidParameter { name: "split_mm" })
+        );
+    }
 }
