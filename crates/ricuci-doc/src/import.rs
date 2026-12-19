@@ -94,7 +94,19 @@ impl Document {
         }
 
         let mut doc = Self {
-            info: design.info.clone(),
+            info: {
+                let mut info = design.info.clone();
+                for field in [
+                    &mut info.name,
+                    &mut info.category,
+                    &mut info.author,
+                    &mut info.keywords,
+                    &mut info.comments,
+                ] {
+                    truncate_option(field);
+                }
+                info
+            },
             hoop: HoopSize {
                 declared: false,
                 ..HoopSize::default()
@@ -105,6 +117,8 @@ impl Document {
             if let Some(h) = &design.hoop
                 && h.width > 0
                 && h.height > 0
+                && h.width <= 40_000
+                && h.height <= 40_000
             {
                 doc.hoop = file_hoop(h);
             }
@@ -113,7 +127,7 @@ impl Document {
 
         let size = [(e[2] - e[0]) / 10.0, (e[3] - e[1]) / 10.0];
         doc.hoop = match &design.hoop {
-            Some(h) if h.width > 0 && h.height > 0 => {
+            Some(h) if h.width > 0 && h.height > 0 && h.width <= 40_000 && h.height <= 40_000 => {
                 let hoop = file_hoop(h);
                 if size[0] <= hoop.width_mm && size[1] <= hoop.height_mm {
                     hoop
@@ -138,7 +152,11 @@ impl Document {
         let to_model = |x: f64, y: f64| Vec2::new((x + shift[0]) / 10.0, -(y + shift[1]) / 10.0);
         let limit = ricuci_stitch::MAX_COORDINATE_MM;
         for corner in [to_model(e[0], e[1]), to_model(e[2], e[3])] {
-            if corner.x.abs() > limit || corner.y.abs() > limit {
+            if !corner.x.is_finite()
+                || !corner.y.is_finite()
+                || corner.x.abs() > limit
+                || corner.y.abs() > limit
+            {
                 return Err(ImportError::OutOfRange);
             }
         }
@@ -168,7 +186,23 @@ impl Document {
             points.push(BlockPoint { pos, kind });
         }
         push_block(&mut doc, design, &block_name, points, color_change_at);
+        crate::validate::document(&doc).map_err(|_| ImportError::OutOfRange)?;
         Ok(doc)
+    }
+}
+
+fn truncate(mut value: String) -> String {
+    let mut end = value.len().min(crate::validate::MAX_TEXT_BYTES);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+    value
+}
+
+fn truncate_option(value: &mut Option<String>) {
+    if let Some(text) = value.take() {
+        *value = Some(truncate(text));
     }
 }
 
@@ -183,8 +217,19 @@ fn push_block(
     let index = doc.objects.len();
     doc.objects.push(Object {
         id: ObjectId(doc.next_id),
-        name: block_name(index + 1),
-        thread: design.threads.get(index).cloned(),
+        name: truncate(block_name(index + 1)),
+        thread: design.threads.get(index).cloned().map(|mut thread| {
+            for field in [
+                &mut thread.catalog,
+                &mut thread.description,
+                &mut thread.brand,
+                &mut thread.chart,
+            ] {
+                truncate_option(field);
+            }
+            thread.rgb &= 0x00ff_ffff;
+            thread
+        }),
         body: ObjectBody::StitchBlock {
             points,
             color_change_at,
@@ -206,14 +251,15 @@ fn file_hoop(h: &crate::machine::Hoop) -> HoopSize {
     HoopSize {
         width_mm: f64::from(h.width) / 10.0,
         height_mm: f64::from(h.height) / 10.0,
-        name: h.name.clone(),
+        name: h.name.clone().map(truncate),
         declared: true,
     }
 }
 
 fn computed_hoop(size: [f64; 2]) -> HoopSize {
     let side = |s: f64| {
-        (((s + HOOP_MARGIN_MM) / HOOP_STEP_MM).ceil() * HOOP_STEP_MM).max(HoopSize::MIN_MM)
+        (((s + HOOP_MARGIN_MM) / HOOP_STEP_MM).ceil() * HOOP_STEP_MM)
+            .clamp(HoopSize::MIN_MM, 2.0 * ricuci_stitch::MAX_COORDINATE_MM)
     };
     HoopSize {
         width_mm: side(size[0]),

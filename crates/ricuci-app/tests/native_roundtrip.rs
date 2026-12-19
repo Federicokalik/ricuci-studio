@@ -42,7 +42,7 @@ fn imported_corpus_preserves_records_and_native_roundtrip() {
             saved_at: "2026-12-19T10:30:00Z".into(),
             app: "test".into(),
         };
-        let restored = native::load(&native::save(&doc, &meta)).unwrap();
+        let restored = native::load(&native::save(&doc, &meta).unwrap()).unwrap();
         assert_eq!(restored, doc, "{format}");
         assert_eq!(
             restored.to_machine(&mut StitchCache::new()).design,

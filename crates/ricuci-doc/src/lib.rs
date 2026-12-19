@@ -32,7 +32,10 @@ mod transform;
 pub mod validate;
 
 pub use command::{Command, CommandError, CommandKind};
-pub use document::{DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_NODES, MAX_OBJECTS};
+pub use document::{
+    DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_DOCUMENT_STITCHES, MAX_NEXT_ID,
+    MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
+};
 pub use export::{MachineOutput, ObjectSpan, SkippedObject};
 pub use history::History;
 pub use import::ImportError;

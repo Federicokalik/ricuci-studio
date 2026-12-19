@@ -144,7 +144,8 @@ impl StitchCache {
 
     /// Drops the entries of the objects that are no longer in `doc`.
     pub fn retain(&mut self, doc: &Document) {
-        self.entries.retain(|id, _| doc.object(*id).is_some());
+        let ids: std::collections::HashSet<_> = doc.objects.iter().map(|o| o.id).collect();
+        self.entries.retain(|id, _| ids.contains(id));
     }
 
     /// Number of entries.

@@ -31,7 +31,7 @@ use std::ops::Range;
 use ricuci_stitch::{Kind, StitchError, StitchPoint};
 
 use crate::FALLBACK_PALETTE;
-use crate::document::Document;
+use crate::document::{Document, MAX_DOCUMENT_STITCHES};
 use crate::machine::{Command, Hoop, MachineDesign, Record, Thread};
 use crate::object::{BlockKind, Object, ObjectBody, ObjectId};
 use crate::stitching::StitchCache;
@@ -73,6 +73,13 @@ impl Document {
         let mut previous: Option<&Object> = None;
 
         for object in &self.objects {
+            if out.design.records.len() > MAX_DOCUMENT_STITCHES {
+                out.skipped.push(SkippedObject {
+                    id: object.id,
+                    error: StitchError::TooLarge,
+                });
+                continue;
+            }
             let records = match object_records(object, cache) {
                 Ok(records) => records,
                 Err(error) => {
