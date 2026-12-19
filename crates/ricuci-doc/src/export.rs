@@ -22,11 +22,13 @@
 //!   exported) the list stays empty, as in the file; otherwise a block without
 //!   a thread gets [`FALLBACK_PALETTE`] by block index.
 //! - The hoop goes into the design only when it is declared.
-//! - **Budget** (second round of the P6 review): the boolean operations of
-//!   the fills with contours or knockouts charge one budget of
-//!   [`DOC_WORK_UNITS`], in sewing order ([`crate::stitching`]). A fill
-//!   whose operations do not fit is skipped with [`StitchError::TooLarge`];
-//!   the objects after it that need no boolean operation are sewn.
+//! - **Budget** (second and third round of the P6 review): the boolean
+//!   operations of the fills with contours or knockouts charge one budget of
+//!   [`DOC_WORK_UNITS`], in sewing order, each distinct task once
+//!   ([`crate::stitching`]): a knockout shared by many fills costs its cover
+//!   and its shrunk cover once. A fill whose operations do not fit is
+//!   skipped with [`StitchError::TooLarge`]; the objects after it that need
+//!   no boolean operation are sewn.
 //!
 //! [`DocSettings::trim_jump_mm`]: crate::DocSettings::trim_jump_mm
 //! [`FALLBACK_PALETTE`]: crate::FALLBACK_PALETTE
@@ -41,11 +43,14 @@ use crate::FALLBACK_PALETTE;
 use crate::document::{Document, MAX_DOCUMENT_STITCHES};
 use crate::machine::{Command, Hoop, MachineDesign, Record, Thread};
 use crate::object::{BlockKind, BlockPoint, Object, ObjectBody, ObjectId};
-use crate::stitching::{Budget, StitchCache};
+use crate::stitching::{Budget, StitchCache, Tasks};
 
-/// Units of boolean work of one export, about 1.8 s in a release build
-/// (3.5 ns a unit): the fills that do not fit have no stitches (module
-/// rules).
+/// Units of boolean work of one export: the fills that do not fit have no
+/// stitches (module rules). Tuned in the third round of the P6 review, with
+/// every task charged once per export: 1000 ellipses with four holes each
+/// take 442 M units and are all sewn (2.4 s); a document that spends them
+/// all opens in about 3 s in a release build (5.8 ns a unit on the
+/// shrinks of curved fills, the costliest tasks measured).
 pub const DOC_WORK_UNITS: u64 = 500_000_000;
 
 /// The records of one object in the machine design.
@@ -96,6 +101,7 @@ impl Document {
             .enumerate()
             .map(|(i, o)| (o.id, i))
             .collect();
+        let mut tasks = Tasks::new(budget);
         let mut out = MachineOutput::default();
         let mut threads: Vec<Option<Thread>> = Vec::new();
         let mut previous: Option<&Object> = None;
@@ -108,7 +114,7 @@ impl Document {
                 });
                 continue;
             }
-            let records = match object_records(self, object, cache, &positions, budget) {
+            let records = match object_records(self, object, cache, &positions, &mut tasks) {
                 Ok(records) => records,
                 Err(error) => {
                     out.skipped.push(SkippedObject {
@@ -220,11 +226,11 @@ fn object_records<'a>(
     object: &'a Object,
     cache: &mut StitchCache,
     positions: &HashMap<ObjectId, usize>,
-    budget: &mut Budget,
+    tasks: &mut Tasks<'_>,
 ) -> Result<Records<'a>, StitchError> {
     match &object.body {
         ObjectBody::Shape { .. } => cache
-            .stitches_at(doc, object, |id| positions.get(&id).copied(), budget)
+            .stitches_at(doc, object, |id| positions.get(&id).copied(), tasks)
             .map(Records::Stitches),
         ObjectBody::StitchBlock { points, .. } => Ok(Records::Block(points)),
     }

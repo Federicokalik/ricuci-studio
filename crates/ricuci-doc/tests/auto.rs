@@ -26,7 +26,7 @@ fn fill(id: u64, shape: Shape, rgb: u32) -> Object {
 
 /// Adds `object` the way the app does: through `auto::on_add`.
 fn add(doc: &mut Document, history: &mut History, object: Object) -> AutoEffect {
-    let addition = auto::on_add(doc, doc.objects.len(), object);
+    let addition = auto::on_add(doc, doc.objects.len(), object, &mut StitchCache::new());
     history.execute(doc, addition.command).unwrap();
     addition.effect
 }
@@ -453,5 +453,57 @@ fn command_refusals_report_the_reason() {
     assert_eq!(
         auto::subtract_command(&doc, ObjectId(1), ObjectId(0)),
         Err(Refusal::NoOverlap)
+    );
+}
+
+/// The app adds with the cache of its export (third round of the review,
+/// R1): the same commands as with a cold cache, after every refresh; a
+/// shape far from every fill, a merge and holes.
+#[test]
+fn additions_read_the_cache_of_the_export() {
+    let mut doc = Document::new();
+    let mut history = History::new();
+    let mut cache = StitchCache::new();
+    let shapes = [
+        fill(0, Shape::ellipse(Vec2::ZERO, 30.0, 20.0), BLUE),
+        fill(1, Shape::ellipse(Vec2::new(80.0, 0.0), 10.0, 10.0), RED),
+        fill(
+            2,
+            Shape::rect(Vec2::new(-10.0, -5.0), Vec2::new(85.0, 5.0)),
+            RED,
+        ),
+        fill(
+            3,
+            Shape::rect(Vec2::new(200.0, 200.0), Vec2::new(210.0, 210.0)),
+            BLUE,
+        ),
+        fill(
+            4,
+            Shape::rect(Vec2::new(-5.0, -15.0), Vec2::new(5.0, 15.0)),
+            0x0011_2233,
+        ),
+    ];
+    let mut effects = Vec::new();
+    for object in shapes {
+        let index = doc.objects.len();
+        let cold = auto::on_add(&doc, index, object.clone(), &mut StitchCache::new());
+        let warm = auto::on_add(&doc, index, object, &mut cache);
+        assert_eq!(warm, cold);
+        effects.push(warm.effect);
+        history.execute(&mut doc, warm.command).unwrap();
+        let _ = doc.to_machine(&mut cache);
+        cache.retain(&doc);
+    }
+    assert_eq!(
+        effects,
+        vec![
+            AutoEffect::None,
+            AutoEffect::None,
+            AutoEffect::Merged { into: ObjectId(1) },
+            AutoEffect::None,
+            AutoEffect::Holes {
+                under: vec![ObjectId(0), ObjectId(1)]
+            },
+        ]
     );
 }

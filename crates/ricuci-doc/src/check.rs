@@ -710,7 +710,7 @@ fn layer_issue(
 /// the geometry fails.
 fn common_of(
     geo: &mut Geometry<'_>,
-    top: &Cover,
+    top: &Arc<Cover>,
     under: &mut Under,
 ) -> Result<Option<Arc<Cover>>, Spent> {
     if under.common.is_none()
@@ -724,7 +724,7 @@ fn common_of(
 /// The lower fills `a` and `b` of `overlaps` and `top` overlap, all three.
 fn three_layers(
     geo: &mut Geometry<'_>,
-    top: &Cover,
+    top: &Arc<Cover>,
     overlaps: &mut [Under],
     a: usize,
     b: usize,
@@ -1432,8 +1432,9 @@ mod tests {
         }
     }
 
-    /// Three fills with three star knockouts each, and a fill over the
-    /// first without a knockout.
+    /// Three fills with three star knockouts each, a fill over the first
+    /// without a knockout, and a star that both of the first two fills
+    /// knock out (its tasks are charged once per export).
     fn budget_doc() -> Document {
         let mut doc = Document::new();
         for f in 0..3u64 {
@@ -1446,7 +1447,10 @@ mod tests {
                     shape: Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 30.0, 30.0)),
                     stitch: StitchSpec::Fill(FillParams::default()),
                     contours: Vec::new(),
-                    knockouts: (0..3).map(|k| ObjectId(10 + 3 * f + k)).collect(),
+                    knockouts: (0..3)
+                        .map(|k| ObjectId(10 + 3 * f + k))
+                        .chain((f < 2).then_some(ObjectId(19)))
+                        .collect(),
                 },
             });
         }
@@ -1465,7 +1469,9 @@ mod tests {
                 doc.objects.push(star(10 + 3 * f + k, center, 4.0, 1.5, 61));
             }
         }
-        doc.next_id = 19;
+        doc.objects
+            .push(star(19, Vec2::new(35.0, 22.0), 7.0, 3.0, 61));
+        doc.next_id = 20;
         doc
     }
 

@@ -538,7 +538,7 @@ impl Editor {
     ///
     /// The error of the command; nothing changes.
     pub fn add_object(&mut self, object: Object) -> Result<AutoEffect, CommandError> {
-        let addition = auto::on_add(&self.doc, self.doc.objects.len(), object);
+        let addition = auto::on_add(&self.doc, self.doc.objects.len(), object, &mut self.cache);
         let kind = match addition.effect {
             AutoEffect::Merged { .. } => CommandKind::Merge,
             AutoEffect::None | AutoEffect::Holes { .. } => CommandKind::Add,
