@@ -1132,5 +1132,5 @@ fn merge_and_subtract_run_from_the_palette_and_are_off_with_a_reason() {
     open_palette(&mut harness, "sottrai");
     let subtract = harness.get_by_label(tr("command.subtract"));
     assert!(subtract.accesskit_node().is_disabled());
-    harness.get_by_label(tr("command.reason_refusal_count"));
+    harness.get_by_label(tr("command.reason_refusal_exactly_two"));
 }
