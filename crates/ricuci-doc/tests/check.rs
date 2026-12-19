@@ -109,9 +109,82 @@ fn case(rule: Rule) -> (Document, Document) {
                 )]),
             )
         }
-        // Slice K of the P6: positive and negative documents.
-        Rule::Layers | Rule::JumpWithoutTrim | Rule::ColorChanges | Rule::SeparateTwins => {
-            panic!("slice K: case for {rule:?}")
+        Rule::Layers => {
+            let fill = |id, x| {
+                object(
+                    id,
+                    Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0)),
+                    StitchSpec::Fill(FillParams::default()),
+                    0x112233 + id as u32,
+                )
+            };
+            (
+                doc_of(vec![fill(0, 0.0), fill(1, 5.0)]),
+                doc_of(vec![fill(0, 0.0), fill(1, 20.0)]),
+            )
+        }
+        Rule::ColorChanges => {
+            let make = |id, x, color| {
+                object(
+                    id,
+                    line(Vec2::new(x, 0.0), Vec2::new(x + 4.0, 0.0)),
+                    StitchSpec::Running(RunningParams::default()),
+                    color,
+                )
+            };
+            (
+                doc_of(vec![make(0, -20.0, 1), make(1, 0.0, 2), make(2, 20.0, 1)]),
+                doc_of(vec![make(0, -20.0, 1), make(1, 0.0, 1), make(2, 20.0, 2)]),
+            )
+        }
+        Rule::JumpWithoutTrim => {
+            use ricuci_doc::{BlockKind, BlockPoint};
+            let block = |trim| {
+                let mut points = vec![BlockPoint {
+                    pos: Vec2::ZERO,
+                    kind: BlockKind::Stitch,
+                }];
+                if trim {
+                    points.push(BlockPoint {
+                        pos: Vec2::ZERO,
+                        kind: BlockKind::Trim,
+                    });
+                }
+                points.extend([
+                    BlockPoint {
+                        pos: Vec2::new(10.0, 0.0),
+                        kind: BlockKind::Jump,
+                    },
+                    BlockPoint {
+                        pos: Vec2::new(11.0, 0.0),
+                        kind: BlockKind::Stitch,
+                    },
+                ]);
+                doc_of(vec![Object {
+                    id: ObjectId(0),
+                    name: String::new(),
+                    thread: Some(Thread::rgb(1)),
+                    body: ObjectBody::StitchBlock {
+                        points,
+                        color_change_at: None,
+                    },
+                }])
+            };
+            (block(false), block(true))
+        }
+        Rule::SeparateTwins => {
+            let fill = |id, x| {
+                object(
+                    id,
+                    Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0)),
+                    StitchSpec::Fill(FillParams::default()),
+                    1,
+                )
+            };
+            (
+                doc_of(vec![fill(0, 0.0), fill(1, 10.0)]),
+                doc_of(vec![fill(0, 0.0), fill(1, 20.0)]),
+            )
         }
     }
 }
@@ -162,25 +235,22 @@ fn not_stitched() {
 }
 
 #[test]
-#[ignore = "P6 K"]
 fn layers() {
     assert_rule(Rule::Layers);
 }
 
 #[test]
-#[ignore = "P6 K"]
 fn jump_without_trim() {
     assert_rule(Rule::JumpWithoutTrim);
 }
 
 #[test]
-#[ignore = "P6 K"]
 fn color_changes() {
     assert_rule(Rule::ColorChanges);
 }
 
 #[test]
-#[ignore = "P6 K"]
+#[ignore = "P6 D"]
 fn separate_twins() {
     assert_rule(Rule::SeparateTwins);
 }
@@ -208,4 +278,123 @@ fn fix_all_applies_every_correction() {
     let mut fixed = doc.clone();
     all.apply(&mut fixed).unwrap();
     assert!(issues(&fixed).is_empty(), "{:?}", issues(&fixed));
+}
+
+#[test]
+fn reorder_keeps_overlapping_objects_in_order() {
+    let (mut doc, _) = case(Rule::ColorChanges);
+    doc.objects[2] = object(
+        2,
+        line(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0)),
+        StitchSpec::Running(RunningParams::default()),
+        1,
+    );
+    assert!(of_rule(&doc, Rule::ColorChanges).is_empty());
+}
+
+#[test]
+fn check_performance() {
+    use ricuci_doc::{BlockKind, BlockPoint};
+    use std::time::{Duration, Instant};
+    let objects = (0..200)
+        .map(|id| {
+            object(
+                id,
+                Shape::rect(
+                    Vec2::new((id % 20) as f64 * 5.0, (id / 20) as f64 * 5.0),
+                    Vec2::new((id % 20) as f64 * 5.0 + 3.0, (id / 20) as f64 * 5.0 + 3.0),
+                ),
+                StitchSpec::Fill(FillParams::default()),
+                id as u32,
+            )
+        })
+        .collect();
+    let doc = doc_of(objects);
+    let output = doc.to_machine(&mut StitchCache::new());
+    let start = Instant::now();
+    let _ = check::check(&doc, &output);
+    let shapes = start.elapsed();
+    let points = vec![
+        BlockPoint {
+            pos: Vec2::ZERO,
+            kind: BlockKind::Stitch
+        };
+        2_000_000
+    ];
+    let doc = doc_of(vec![Object {
+        id: ObjectId(0),
+        name: String::new(),
+        thread: None,
+        body: ObjectBody::StitchBlock {
+            points,
+            color_change_at: None,
+        },
+    }]);
+    let output = doc.to_machine(&mut StitchCache::new());
+    let start = Instant::now();
+    let _ = check::check(&doc, &output);
+    let imported = start.elapsed();
+    eprintln!("check: shapes={shapes:?}, imported={imported:?}");
+    assert!(shapes < Duration::from_secs(10) && imported < Duration::from_secs(10));
+}
+
+#[test]
+fn fix_all_keeps_multiple_knockouts_for_the_same_fill() {
+    let fill = |id, x| {
+        object(
+            id,
+            Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0)),
+            StitchSpec::Fill(FillParams::default()),
+            id as u32 + 1,
+        )
+    };
+    let doc = doc_of(vec![fill(0, 0.0), fill(1, 2.0), fill(2, 4.0)]);
+    let found = issues(&doc);
+    let command = check::fix_all(&doc, &found).unwrap();
+    let mut fixed = doc.clone();
+    command.apply(&mut fixed).unwrap();
+    assert!(of_rule(&fixed, Rule::Layers).is_empty());
+}
+
+#[test]
+fn fix_all_covers_every_rule() {
+    use ricuci_doc::TransformOp;
+    let mut objects = Vec::new();
+    let fixtures = [
+        (Rule::Layers, Vec2::new(-20.0, -20.0)),
+        (Rule::WideSatin, Vec2::new(0.0, -30.0)),
+        (Rule::JumpWithoutTrim, Vec2::new(-10.0, 15.0)),
+        (Rule::ColorChanges, Vec2::new(0.0, 25.0)),
+        (Rule::OutsideHoop, Vec2::ZERO),
+        (Rule::SeparateTwins, Vec2::new(-10.0, 35.0)),
+        (Rule::NotStitched, Vec2::new(0.0, -10.0)),
+    ];
+    for (rule, shift) in fixtures {
+        let (mut part, _) = case(rule);
+        let ids = part.objects.iter().map(|o| o.id).collect();
+        Command::Transform {
+            ids,
+            op: TransformOp::Translate(shift),
+        }
+        .apply(&mut part)
+        .unwrap();
+        for mut object in part.objects {
+            object.id = ObjectId(objects.len() as u64);
+            objects.push(object);
+        }
+    }
+    let doc = doc_of(objects);
+    let found = issues(&doc);
+    for rule in Rule::ALL {
+        assert!(
+            found.iter().any(|issue| issue.rule() == rule),
+            "missing {rule:?}"
+        );
+    }
+    let mut fixed = doc.clone();
+    check::fix_all(&doc, &found)
+        .unwrap()
+        .apply(&mut fixed)
+        .unwrap();
+    assert!(issues(&fixed).iter().all(|issue| issue.fix.is_none()));
 }

@@ -93,7 +93,88 @@ impl DensityGrid {
 /// The density map of `design` (see the module contract).
 #[must_use]
 pub fn density_grid(design: &MachineDesign, cell_mm: f64) -> DensityGrid {
-    // Slice K of the P6.
-    let _ = (design, cell_mm);
-    DensityGrid::default()
+    let points = || {
+        design
+            .records
+            .iter()
+            .filter(|r| {
+                r.command == crate::machine::Command::Stitch && r.x.is_finite() && r.y.is_finite()
+            })
+            .map(|r| (r.x / 10.0, -r.y / 10.0))
+    };
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    for (x, y) in points() {
+        bounds = Some(match bounds {
+            None => (x, y, x, y),
+            Some((a, b, c, d)) => (a.min(x), b.min(y), c.max(x), d.max(y)),
+        });
+    }
+    let Some((min_x, min_y, max_x, max_y)) = bounds else {
+        return DensityGrid::default();
+    };
+    let mut cell = if cell_mm.is_finite() {
+        cell_mm.max(DENSITY_CELL_MM)
+    } else {
+        DENSITY_CELL_MM
+    };
+    loop {
+        let x0 = (min_x / cell).floor();
+        let y0 = (min_y / cell).floor();
+        let cols = (max_x / cell).floor() - x0 + 1.0;
+        let rows = (max_y / cell).floor() - y0 + 1.0;
+        if cols.is_finite()
+            && rows.is_finite()
+            && cols >= 1.0
+            && rows >= 1.0
+            && cols * rows <= MAX_DENSITY_CELLS as f64
+        {
+            let columns = cols as usize;
+            let rows = rows as usize;
+            let mut grid = DensityGrid {
+                origin: Vec2::new(x0 * cell, y0 * cell),
+                cell_mm: cell,
+                columns,
+                rows,
+                counts: vec![0; columns * rows],
+            };
+            for (x, y) in points() {
+                let c = ((x / cell).floor() - x0) as usize;
+                let r = ((y / cell).floor() - y0) as usize;
+                if c < columns && r < rows {
+                    let count = &mut grid.counts[r * columns + c];
+                    *count = count.saturating_add(1);
+                }
+            }
+            return grid;
+        }
+        cell *= 2.0;
+        if !cell.is_finite() {
+            return DensityGrid::default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{Command, Record};
+
+    #[test]
+    fn counts_stitches_in_aligned_cells_and_limits_allocation() {
+        let design = MachineDesign {
+            records: vec![
+                Record::new(-1.0, 1.0, Command::Stitch),
+                Record::new(-1.0, 1.0, Command::Stitch),
+                Record::new(0.0, 0.0, Command::Jump),
+                Record::new(100_000.0, 0.0, Command::Stitch),
+            ],
+            ..MachineDesign::default()
+        };
+        let grid = density_grid(&design, 1.0);
+        assert!(grid.counts.len() <= MAX_DENSITY_CELLS);
+        assert_eq!(grid.counts.iter().sum::<u32>(), 3);
+        assert!(grid.cell_mm >= 1.0);
+        assert_eq!((grid.origin.x / grid.cell_mm).fract(), 0.0);
+        assert_eq!(density_grid(&MachineDesign::default(), 1.0).counts.len(), 0);
+    }
 }

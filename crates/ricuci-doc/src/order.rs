@@ -24,8 +24,41 @@ use crate::object::ObjectId;
 /// contract).
 #[must_use]
 pub fn optimal_order(doc: &Document) -> Vec<ObjectId> {
-    // Slice K of the P6.
-    doc.objects.iter().map(|o| o.id).collect()
+    let n = doc.objects.len();
+    let bounds: Vec<_> = doc.objects.iter().map(|o| o.bounds()).collect();
+    let covers: Vec<_> = doc.objects.iter().map(|o| o.coverage()).collect();
+    let mut predecessors = vec![Vec::new(); n];
+    for upper in 0..n {
+        for lower in 0..upper {
+            if !boxes_overlap(bounds[lower], bounds[upper]) {
+                continue;
+            }
+            let overlap = match (&covers[lower], &covers[upper]) {
+                (Ok(Some(a)), Ok(Some(b))) => a.intersection(b).is_ok_and(|area| area.area() > 0.0),
+                (Ok(_), Ok(_)) => true,
+                _ => false,
+            };
+            if overlap {
+                predecessors[upper].push(lower);
+            }
+        }
+    }
+    let mut placed = vec![false; n];
+    let mut result = Vec::with_capacity(n);
+    let mut current = 0;
+    while result.len() < n {
+        let available =
+            |i: usize, placed: &[bool]| !placed[i] && predecessors[i].iter().all(|&p| placed[p]);
+        let same = (0..n).find(|&i| available(i, &placed) && matches!((&doc.objects[current].thread, &doc.objects[i].thread), (Some(a), Some(b)) if a == b));
+        let next = same.or_else(|| (0..n).find(|&i| available(i, &placed)));
+        let Some(i) = next else {
+            break;
+        };
+        placed[i] = true;
+        result.push(doc.objects[i].id);
+        current = i;
+    }
+    result
 }
 
 /// Colour changes of the order `ids` in `doc`, as the export counts them.
@@ -40,4 +73,51 @@ pub fn color_changes(doc: &Document, ids: &[ObjectId]) -> usize {
         .windows(2)
         .filter(|w| !matches!((w[0], w[1]), (Some(a), Some(b)) if a == b))
         .count()
+}
+
+pub(crate) fn boxes_overlap(
+    a: Option<crate::object::Bounds>,
+    b: Option<crate::object::Bounds>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::Thread;
+    use crate::object::{Object, ObjectBody, Shape, StitchSpec};
+    use ricuci_geom::Vec2;
+    use ricuci_stitch::FillParams;
+
+    fn rect(id: u64, x: f64, color: u32) -> Object {
+        Object {
+            id: ObjectId(id),
+            name: String::new(),
+            thread: Some(Thread::rgb(color)),
+            body: ObjectBody::shape(
+                Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0)),
+                StitchSpec::Fill(FillParams::default()),
+            ),
+        }
+    }
+    #[test]
+    fn groups_colors_but_preserves_overlapping_order() {
+        let mut doc = Document::new();
+        doc.objects = vec![rect(0, 0.0, 1), rect(1, 20.0, 2), rect(2, 40.0, 1)];
+        assert_eq!(
+            optimal_order(&doc),
+            vec![ObjectId(0), ObjectId(2), ObjectId(1)]
+        );
+        doc.objects[2] = rect(2, 25.0, 1);
+        assert_eq!(
+            optimal_order(&doc),
+            vec![ObjectId(0), ObjectId(1), ObjectId(2)]
+        );
+    }
 }
