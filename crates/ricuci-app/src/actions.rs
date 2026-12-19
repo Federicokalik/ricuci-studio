@@ -22,8 +22,10 @@ use crate::view::ViewMode;
 /// Why Unisci or Sottrai refused the selection, in a copyable form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefusalKind {
-    /// Wrong number of selected objects.
+    /// Unisci: fewer than two objects selected.
     WrongCount,
+    /// Sottrai: not exactly two objects selected.
+    ExactlyTwo,
     /// An object is not a fill shape.
     NotAFill,
     /// A shape is open.
@@ -56,6 +58,7 @@ impl RefusalKind {
     pub const fn key(self) -> &'static str {
         match self {
             Self::WrongCount => "command.reason_refusal_count",
+            Self::ExactlyTwo => "command.reason_refusal_exactly_two",
             Self::NotAFill => "command.reason_refusal_not_fill",
             Self::Open => "command.reason_refusal_open",
             Self::HasContours => "command.reason_refusal_has_contours",
@@ -69,6 +72,7 @@ impl RefusalKind {
     pub fn text(self) -> &'static str {
         match self {
             Self::WrongCount => tr("command.reason_refusal_count"),
+            Self::ExactlyTwo => tr("command.reason_refusal_exactly_two"),
             Self::NotAFill => tr("command.reason_refusal_not_fill"),
             Self::Open => tr("command.reason_refusal_open"),
             Self::HasContours => tr("command.reason_refusal_has_contours"),
@@ -144,7 +148,7 @@ pub fn merge_from_selection(doc: &Document, ids: &[ObjectId]) -> Result<Command,
 /// The [`Disabled`] reason of the refusal.
 pub fn subtract_from_selection(doc: &Document, ids: &[ObjectId]) -> Result<Command, Disabled> {
     let [a, b] = ids else {
-        return Err(Disabled::Refusal(RefusalKind::WrongCount));
+        return Err(Disabled::Refusal(RefusalKind::ExactlyTwo));
     };
     let command = match (doc.index_of(*a), doc.index_of(*b)) {
         (Some(ia), Some(ib)) if ia > ib => auto::subtract_command(doc, *a, *b),

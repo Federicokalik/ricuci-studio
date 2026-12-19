@@ -405,12 +405,22 @@ pub fn show(
     if counter_visible {
         frame_counter(ui.ctx(), &state.frame_stats, free, &palette);
     }
+    // The legend of the density map makes the view switch taller: the hint
+    // moves down by the height of the legend.
+    let hud_area = if scene.density {
+        Rect::from_min_max(
+            Pos2::new(free.min.x, free.min.y + DENSITY_LEGEND_PT),
+            free.max,
+        )
+    } else {
+        free
+    };
     overlay::show_hud(
         ui.ctx(),
         editor,
         &state.camera,
         viewport,
-        free,
+        hud_area,
         &state.tools,
         &palette,
     );
@@ -474,6 +484,9 @@ pub fn free_area(viewport: Rect, free: Option<Rect>) -> Rect {
         _ => viewport,
     }
 }
+
+/// Height the legend of the density map adds under the view switch, pt.
+const DENSITY_LEGEND_PT: f32 = 30.0;
 
 /// The segmented switch of the three views, the «Densità» chip and its
 /// legend, at the top centre of the canvas. Returns the view chosen and
