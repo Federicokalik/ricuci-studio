@@ -15,15 +15,25 @@
 //!   object ([`reaches`]) are ignored.
 //! - Curves are flattened within [`AREA_TOLERANCE_MM`].
 //! - Deterministic: only the operations of `ricuci-geom` (ADR 0016).
-//! - **Work**: one cover, one shrunk cover and one difference are each a
-//!   task of at most [`TASK_UNITS`] units of boolean work, whatever the
-//!   budget of the caller ([`crate::stitching`]).
+//! - **Difference in steps** (third round of the P6 review, R3): the shrunk
+//!   knockouts are cut from the cover a group at a time ([`steps`]): the
+//!   knockouts in their order, each group of at most [`STEP_VERTICES`]
+//!   vertices (a larger knockout is a group alone). A step is one boolean
+//!   operation: the pieces of every knockout of the group go in as one area,
+//!   which the difference reads with the non-zero rule (their union),
+//!   without a union of their own.
+//! - **Work**: one cover, one shrunk cover and one step of the difference
+//!   are each a task of at most [`TASK_UNITS`] units of boolean work,
+//!   whatever the budget of the caller ([`crate::stitching`]).
 //!
 //! [`DocSettings::overlap_mm`]: crate::DocSettings::overlap_mm
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use ricuci_geom::{
-    Area, BooleanError, FillRule, GRID_MM, Vec2, Work, flatten, offset_within, ring_from_path,
-    stroke_within,
+    Area, BooleanError, FillRule, GRID_MM, Piece, Vec2, Work, flatten, offset_within,
+    ring_from_path, stroke_within,
 };
 
 use crate::document::Document;
@@ -39,6 +49,11 @@ pub const KNOCKOUT_MITER_LIMIT: f64 = 2.0;
 /// difference, a test of two covers): the budget of one operation of
 /// `ricuci-geom` before the shared budget.
 pub const TASK_UNITS: u64 = Work::DEFAULT_UNITS;
+
+/// Most vertices of the knockouts cut in one step of a difference
+/// ([`steps`]): a step of this size and the cover of a fill cost a few
+/// percent of [`TASK_UNITS`] when their edges do not cross much.
+pub const STEP_VERTICES: usize = 50_000;
 
 impl Object {
     /// The area the object covers (see the module contract); `None` for a
@@ -128,19 +143,46 @@ pub(crate) fn shrunk_within(
     offset_within(cover, -overlap_mm, KNOCKOUT_MITER_LIMIT, work)
 }
 
-/// The sewn area: `cover` minus the union of `cuts`.
-pub(crate) fn sewn_within(
-    cover: &Area,
-    cuts: &[&Area],
+/// The steps of a difference: consecutive groups of the cuts whose
+/// `vertices` are given, each of at most [`STEP_VERTICES`] vertices unless
+/// one cut alone has more (module contract). No cut, no step.
+pub(crate) fn steps(vertices: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> {
+    let mut steps: Vec<Range<usize>> = Vec::new();
+    let mut held = 0usize;
+    for (i, count) in vertices.into_iter().enumerate() {
+        match steps.last_mut() {
+            Some(step) if held.saturating_add(count) <= STEP_VERTICES => {
+                step.end = i + 1;
+                held += count;
+            }
+            _ => {
+                steps.push(i..i + 1);
+                held = count;
+            }
+        }
+    }
+    steps
+}
+
+/// One step of a difference: `area` minus the union of `cuts`, in one
+/// boolean operation (module contract).
+pub(crate) fn cut_within(
+    area: &Area,
+    cuts: &[Arc<Area>],
     work: &mut Work,
 ) -> Result<Area, BooleanError> {
-    let cuts: Vec<&Area> = cuts.iter().copied().filter(|c| !c.is_empty()).collect();
-    match cuts.as_slice() {
-        [] => Ok(cover.clone()),
-        [one] => cover.difference_within(one, work),
+    match cuts {
+        [] => Ok(area.clone()),
+        [one] => area.difference_within(one, work),
         _ => {
-            let all: Vec<Area> = cuts.into_iter().cloned().collect();
-            cover.difference_within(&Area::union_all_within(&all, work)?, work)
+            // Every cut is canonical: its winding is 1 inside, 0 outside.
+            // Side by side their windings add up, and the difference takes
+            // a point out where the sum is not zero: in their union.
+            let pieces: Vec<Piece> = cuts
+                .iter()
+                .flat_map(|cut| cut.pieces.iter().cloned())
+                .collect();
+            area.difference_within(&Area { pieces }, work)
         }
     }
 }
@@ -208,15 +250,18 @@ impl Document {
                 continue;
             }
             if let Some(area) = above.coverage()? {
-                cuts.push(shrunk_within(
-                    &area,
-                    self.settings.overlap_mm,
-                    &mut Work::new(TASK_UNITS),
-                )?);
+                let shrunk =
+                    shrunk_within(&area, self.settings.overlap_mm, &mut Work::new(TASK_UNITS))?;
+                if !shrunk.is_empty() {
+                    cuts.push(Arc::new(shrunk));
+                }
             }
         }
-        let cuts: Vec<&Area> = cuts.iter().collect();
-        sewn_within(&cover, &cuts, &mut Work::new(TASK_UNITS)).map(Some)
+        let mut sewn = cover;
+        for step in steps(cuts.iter().map(|cut| cut.vertex_count())) {
+            sewn = cut_within(&sewn, &cuts[step], &mut Work::new(TASK_UNITS))?;
+        }
+        Ok(Some(sewn))
     }
 }
 
@@ -326,5 +371,50 @@ mod tests {
         assert_eq!(doc.sewn_area(ObjectId(0)).unwrap().unwrap().area(), 800.0);
         // Only fills have a sewn area.
         assert_eq!(doc.sewn_area(ObjectId(7)).unwrap(), None);
+    }
+
+    #[test]
+    fn steps_group_the_cuts_by_vertices() {
+        assert!(steps(Vec::new()).is_empty());
+        assert_eq!(steps([10, 20, 30]), vec![0..3]);
+        let big = STEP_VERTICES;
+        assert_eq!(
+            steps([big / 2, big / 2, 1, big + 1, 5, big]),
+            vec![0..2, 2..3, 3..4, 4..5, 5..6]
+        );
+    }
+
+    /// One step cuts overlapping and separate knockouts as their union does.
+    #[test]
+    fn a_step_cuts_the_union_of_its_cuts() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            let shape = Shape::rect(Vec2::new(x0, y0), Vec2::new(x1, y1));
+            Arc::new(object(9, shape, fill()).coverage().unwrap().unwrap())
+        };
+        let cover = rect(0.0, 0.0, 40.0, 20.0);
+        let cuts = vec![
+            rect(5.0, 5.0, 15.0, 15.0),
+            rect(10.0, 2.0, 20.0, 12.0),
+            rect(30.0, -5.0, 45.0, 5.0),
+            rect(31.0, 6.0, 35.0, 10.0),
+        ];
+        let all: Vec<Area> = cuts.iter().map(|c| Area::clone(c)).collect();
+        let expected = cover.difference(&Area::union_all(&all).unwrap()).unwrap();
+        let mut work = Work::new(TASK_UNITS);
+        let sewn = cut_within(&cover, &cuts, &mut work).unwrap();
+        assert_eq!(sewn, expected);
+        // 165 mm² of the two crossing squares, 50 of the one on the edge, 16.
+        assert!(
+            close(sewn.area(), 800.0 - 165.0 - 50.0 - 16.0, 1e-6),
+            "{}",
+            sewn.area()
+        );
+        // In steps, the same area.
+        let mut stepped = Area::clone(&cover);
+        for range in [0..1, 1..3, 3..4] {
+            stepped = cut_within(&stepped, &cuts[range], &mut work).unwrap();
+        }
+        assert!(close(stepped.area(), sewn.area(), 1e-6));
+        assert_eq!(stepped.pieces.len(), sewn.pieces.len());
     }
 }

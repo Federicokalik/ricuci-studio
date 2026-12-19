@@ -13,6 +13,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use ricuci_doc::auto::{self, AutoEffect};
 use ricuci_doc::check::{self, Detail, Rule};
 use ricuci_doc::validate::{self, MAX_FLATTENED_VERTICES};
 use ricuci_doc::{
@@ -30,20 +31,34 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn limit(release_ms: u64) -> Duration {
-    let factor = if cfg!(debug_assertions) { 10 } else { 1 };
+    limit_with(release_ms, 10)
+}
+
+fn limit_with(release_ms: u64, debug_factor: u64) -> Duration {
+    let factor = if cfg!(debug_assertions) {
+        debug_factor
+    } else {
+        1
+    };
     Duration::from_millis(release_ms * factor)
 }
 
 fn timed<T>(label: &str, release_ms: u64, f: impl FnOnce() -> T) -> T {
+    timed_with(label, limit(release_ms), f)
+}
+
+/// As `timed`, for a case made of the boolean operations of `ricuci-geom`,
+/// whose debug build is about 11 times slower than the release one.
+fn timed_geometry<T>(label: &str, release_ms: u64, f: impl FnOnce() -> T) -> T {
+    timed_with(label, limit_with(release_ms, 15), f)
+}
+
+fn timed_with<T>(label: &str, limit: Duration, f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let result = f();
     let elapsed = start.elapsed();
-    eprintln!("{label}: {elapsed:?} (limit {:?})", limit(release_ms));
-    assert!(
-        elapsed < limit(release_ms),
-        "{label}: {elapsed:?} over {:?}",
-        limit(release_ms)
-    );
+    eprintln!("{label}: {elapsed:?} (limit {limit:?})");
+    assert!(elapsed < limit, "{label}: {elapsed:?} over {limit:?}");
     result
 }
 
@@ -793,4 +808,200 @@ fn results_do_not_depend_on_the_cache() {
     assert_eq!(warm, start);
     let cold = refresh(&doc, &mut StitchCache::new());
     assert_eq!(cold, start);
+}
+
+// Third round of the review (R3, R1): budgets that must not take stitches
+// away from realistic designs, and an addition that stays cheap.
+
+/// A heart of 9 × 8 mm around `center`, as a closed path of curves.
+fn heart(center: Vec2) -> Shape {
+    let curve = |x: f64, y: f64, hx: f64, hy: f64| {
+        Node::new(
+            center + Vec2::new(x, y),
+            NodeKind::Curve {
+                handle_in: Vec2::new(-hx, -hy),
+                handle_out: Vec2::new(hx, hy),
+            },
+        )
+    };
+    Shape {
+        nodes: vec![
+            Node::new(center + Vec2::new(0.0, -4.0), NodeKind::Corner),
+            curve(-4.5, 1.5, 0.0, 1.5),
+            curve(-2.25, 4.0, 1.2, 0.0),
+            Node::new(center + Vec2::new(0.0, 2.5), NodeKind::Corner),
+            curve(2.25, 4.0, 1.2, 0.0),
+            curve(4.5, 1.5, 0.0, -1.5),
+        ],
+        closed: true,
+    }
+}
+
+/// A background fill of 100 × 100 mm with 64 satin hearts (9 × 8 mm,
+/// 2 mm wide) on it as knockouts.
+fn background_with_satin_hearts() -> Document {
+    let mut objects = vec![square(0, Vec2::new(-50.0, -50.0), 100.0, 0x00aa_0000)];
+    for k in 0..64u64 {
+        let center = Vec2::new((k % 8) as f64 * 12.0 - 42.0, (k / 8) as f64 * 12.0 - 42.0);
+        objects.push(shape_object(
+            k + 1,
+            heart(center),
+            StitchSpec::Satin(ricuci_doc::SatinParams {
+                width: 2.0,
+                ..ricuci_doc::SatinParams::default()
+            }),
+            0x0000_00aa,
+        ));
+    }
+    if let ObjectBody::Shape { knockouts, .. } = &mut objects[0].body {
+        *knockouts = (1..=64).map(ObjectId).collect();
+    }
+    doc_of(objects)
+}
+
+#[test]
+fn a_background_with_64_satin_hearts_is_sewn() {
+    let _serial = serial();
+    let doc = background_with_satin_hearts();
+    assert_eq!(validate::document(&doc), Ok(()));
+    let mut cache = StitchCache::new();
+    let (output, _) = timed_geometry("64 satin hearts as holes: open", 1_000, || {
+        refresh(&doc, &mut cache)
+    });
+    assert!(output.skipped.is_empty(), "{:?}", output.skipped);
+    assert_eq!(output.spans.len(), 65);
+}
+
+/// `columns` × `rows` curved ellipses on a grid of 8 mm, each overlapping
+/// its neighbours; every ellipse has as knockouts the neighbours sewn after
+/// it that overlap it (right, up-left, up, up-right), as the automatic holes
+/// make them. Four threads: no two overlapping ellipses share one.
+fn holed_ellipses(columns: u64, rows: u64) -> Document {
+    let palette = [0x00aa_0000, 0x0000_aa00, 0x0000_00aa, 0x00aa_aa00];
+    let index = |x: u64, y: u64| y * columns + x;
+    let mut objects = Vec::new();
+    for y in 0..rows {
+        for x in 0..columns {
+            let center = Vec2::new(x as f64 * 8.0 - 150.0, y as f64 * 8.0 - 100.0);
+            let mut object = shape_object(
+                index(x, y),
+                Shape::ellipse(center, 6.0, 5.5),
+                StitchSpec::Fill(FillParams::default()),
+                palette[((x + 2 * y) % 4) as usize],
+            );
+            if let ObjectBody::Shape { knockouts, .. } = &mut object.body {
+                if x + 1 < columns {
+                    knockouts.push(ObjectId(index(x + 1, y)));
+                }
+                if y + 1 < rows {
+                    if x > 0 {
+                        knockouts.push(ObjectId(index(x - 1, y + 1)));
+                    }
+                    knockouts.push(ObjectId(index(x, y + 1)));
+                    if x + 1 < columns {
+                        knockouts.push(ObjectId(index(x + 1, y + 1)));
+                    }
+                }
+            }
+            objects.push(object);
+        }
+    }
+    doc_of(objects)
+}
+
+#[test]
+fn four_hundred_holed_ellipses_are_sewn() {
+    let _serial = serial();
+    let doc = holed_ellipses(20, 20);
+    assert_eq!(validate::document(&doc), Ok(()));
+    let mut cache = StitchCache::new();
+    let (output, _) = timed_geometry("400 holed ellipses: open", 3_000, || {
+        refresh(&doc, &mut cache)
+    });
+    eprintln!(
+        "400 holed ellipses: {} without stitches",
+        output.skipped.len()
+    );
+    assert!(output.skipped.is_empty());
+}
+
+#[test]
+fn a_thousand_holed_ellipses() {
+    let _serial = serial();
+    let doc = holed_ellipses(40, 25);
+    assert_eq!(validate::document(&doc), Ok(()));
+    let mut cache = StitchCache::new();
+    let (output, _) = timed_geometry("1000 holed ellipses: open", 3_000, || {
+        refresh(&doc, &mut cache)
+    });
+    let skipped = output.skipped.len();
+    eprintln!("1000 holed ellipses: {skipped} without stitches");
+    // The fills that do not fit are the last ones in the sewing order.
+    let sewn = output.spans.len();
+    assert_eq!(sewn + skipped, 1000);
+    assert!(
+        output
+            .skipped
+            .iter()
+            .all(|s| s.id.0 >= sewn as u64 && s.error == ricuci_doc::StitchError::TooLarge)
+    );
+}
+
+/// Adding a small shape far from 200 star fills of 651 nodes (R1): no star
+/// is read, with a cold cache too.
+#[test]
+fn adding_a_shape_far_from_200_stars() {
+    let _serial = serial();
+    let doc = doc_of(
+        (0..200u64)
+            .map(|k| {
+                let center = Vec2::new(
+                    (k % 20) as f64 * 25.0 - 240.0,
+                    (k / 20) as f64 * 25.0 - 120.0,
+                );
+                star(k, center, 10.0, 5.0, 651, 0x0011_2233)
+            })
+            .collect(),
+    );
+    let far = square(200, Vec2::new(400.0, 400.0), 5.0, 0x0011_2233);
+    let mut cache = StitchCache::new();
+    let addition = timed("200 stars: add a shape far away", 50, || {
+        auto::on_add(&doc, 200, far.clone(), &mut cache)
+    });
+    assert_eq!(addition.effect, AutoEffect::None);
+}
+
+/// Adding a bar over 20 fills (R1): 20 covers and 20 intersections, with a
+/// cold cache.
+#[test]
+fn adding_a_shape_over_twenty_fills() {
+    let _serial = serial();
+    let doc = doc_of(
+        (0..20u64)
+            .map(|k| {
+                shape_object(
+                    k,
+                    Shape::ellipse(Vec2::new(k as f64 * 12.0 - 120.0, 0.0), 5.0, 5.0),
+                    StitchSpec::Fill(FillParams::default()),
+                    0x00aa_0000,
+                )
+            })
+            .collect(),
+    );
+    let bar = shape_object(
+        20,
+        Shape::rect(Vec2::new(-130.0, -2.0), Vec2::new(120.0, 2.0)),
+        StitchSpec::Fill(FillParams::default()),
+        0x0000_00aa,
+    );
+    let mut cache = StitchCache::new();
+    let addition = timed("20 fills: add a shape over all of them", 50, || {
+        auto::on_add(&doc, 20, bar.clone(), &mut cache)
+    });
+    assert_eq!(
+        addition.effect,
+        AutoEffect::Holes {
+            under: (0..20).map(ObjectId).collect()
+        }
+    );
 }

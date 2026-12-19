@@ -44,7 +44,7 @@ use crate::document::Document;
 use crate::machine::Thread;
 use crate::object::{Bounds, ObjectId};
 pub(crate) use crate::stitching::Spent;
-use crate::stitching::{Budget, Cover, Covered, Fingerprint, StitchCache};
+use crate::stitching::{Budget, Cover, Covered, StitchCache};
 
 /// Most pairs of objects whose bounding boxes touch: past it the overlap
 /// graph is not built and the order of today stays.
@@ -356,6 +356,13 @@ impl BoxPairs {
 /// Result of an intersection of two covers.
 type Common = Result<Arc<Cover>, BooleanError>;
 
+/// A pair of covers by identity: within one [`Geometry`] every cover is
+/// one `Arc`, kept alive by the test that read it.
+type Pair = (*const Cover, *const Cover);
+
+/// A test of two covers: the covers it read and its result.
+type Tested<T> = (Arc<Cover>, Arc<Cover>, T);
+
 /// The covers and the overlap tests of one caller (the check, the order) on
 /// one budget: a cover or a test of two covers is charged the first time
 /// it is read.
@@ -364,8 +371,12 @@ pub(crate) struct Geometry<'a> {
     cache: &'a mut StitchCache,
     budget: &'a mut Budget,
     covers: Vec<Option<Covered>>,
-    commons: HashMap<(Fingerprint, Fingerprint), Common>,
-    touches: HashMap<(Fingerprint, Fingerprint), Result<bool, BooleanError>>,
+    commons: HashMap<Pair, Tested<Common>>,
+    touches: HashMap<Pair, Tested<Result<bool, BooleanError>>>,
+}
+
+fn pair(a: &Arc<Cover>, b: &Arc<Cover>) -> Pair {
+    (Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
 impl<'a> Geometry<'a> {
@@ -418,8 +429,8 @@ impl<'a> Geometry<'a> {
     /// positive area. An error of the geometry comes back as it is.
     pub(crate) fn overlap(
         &mut self,
-        a: &Cover,
-        b: &Cover,
+        a: &Arc<Cover>,
+        b: &Arc<Cover>,
     ) -> Result<Result<bool, BooleanError>, Spent> {
         if common_box(&[a, b]).is_none() {
             return Ok(Ok(false));
@@ -432,22 +443,22 @@ impl<'a> Geometry<'a> {
     }
 
     /// The intersection of `a` and `b`.
-    pub(crate) fn intersection(&mut self, a: &Cover, b: &Cover) -> Result<Common, Spent> {
-        let key = (a.key, b.key);
-        if let Some(common) = self.commons.get(&key) {
+    pub(crate) fn intersection(&mut self, a: &Arc<Cover>, b: &Arc<Cover>) -> Result<Common, Spent> {
+        if let Some((_, _, common)) = self.commons.get(&pair(a, b)) {
             return Ok(common.clone());
         }
         self.budget.spend(TEST_WORK)?;
         let common = self.cache.common(a, b, self.budget)?;
-        self.commons.insert(key, common.clone());
+        let tested = (Arc::clone(a), Arc::clone(b), common.clone());
+        self.commons.insert(pair(a, b), tested);
         Ok(common)
     }
 
     /// `a` and `b` share a point (`Area::touches_or_overlaps`).
     pub(crate) fn touches(
         &mut self,
-        a: &Cover,
-        b: &Cover,
+        a: &Arc<Cover>,
+        b: &Arc<Cover>,
     ) -> Result<Result<bool, BooleanError>, Spent> {
         let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (a.bounds, b.bounds) else {
             return Ok(Ok(false));
@@ -458,13 +469,13 @@ impl<'a> Geometry<'a> {
         if self.common_disc(&[a, b])?.is_some() {
             return Ok(Ok(true));
         }
-        let key = (a.key, b.key);
-        if let Some(touch) = self.touches.get(&key) {
+        if let Some((_, _, touch)) = self.touches.get(&pair(a, b)) {
             return Ok(touch.clone());
         }
         self.budget.spend(TEST_WORK)?;
         let touch = self.cache.touch(a, b, self.budget)?;
-        self.touches.insert(key, touch.clone());
+        let tested = (Arc::clone(a), Arc::clone(b), touch.clone());
+        self.touches.insert(pair(a, b), tested);
         Ok(touch)
     }
 }

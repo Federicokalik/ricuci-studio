@@ -5,50 +5,68 @@
 //!
 //! # Contract
 //!
-//! - The key of an entry is the object id plus the [`Fingerprint`] of its
-//!   shape and stitch parameters. A changed fingerprint regenerates; one
-//!   entry per object.
+//! - One entry per object id, with **the inputs that define it** (third
+//!   round of the P6 review, R4): the bytes of its shapes and parameters
+//!   (every `f64` by its bits, every enum by its index, every length before
+//!   its items) and, for a result made from other results, those results by
+//!   reference (`Arc`). An entry is used only when its inputs are equal to
+//!   those of now; otherwise it is computed again. The [`Fingerprint`] of
+//!   the bytes (FNV-1a, 64 bits) is only the index of the tests of two
+//!   covers, which keep the two covers they read: a collision costs a
+//!   computation, never a wrong result.
 //! - Generation calls `ricuci_stitch::{running, satin_line, fill}` on
 //!   `Shape::to_path()` (a fill on `Region::new(path)`).
 //! - A shape that cannot be stitched keeps its error: the app shows it and the
 //!   export skips the object.
 //! - The cover ([`Object::coverage`]) and the bounding box
-//!   ([`Object::bounds`]) of a shape are kept too, with the key of what they
-//!   read: shape, contours, stitch type and satin width. An error of the
-//!   geometry is kept like a result.
+//!   ([`Object::bounds`]) of a shape are kept too, with what they read:
+//!   shape, contours, stitch type and satin width. An error of the geometry
+//!   is kept like a result.
 //! - Deterministic: the same shape and parameters give the same stitches.
 //!
-//! # Work of the boolean operations (second round of the P6 review)
+//! # Work of the boolean operations (second and third round of the review)
 //!
-//! - The boolean operations of the export, of the check and of «Correggi
-//!   tutto» run as **tasks**: a cover, a cover shrunk by the overlap, an
-//!   intersection or a contact test of two covers, the difference of a
-//!   fill. A task gets at most [`TASK_UNITS`] units of `ricuci-geom` work,
-//!   and never more than its caller has left.
+//! - The boolean operations of the export, of the check, of «Correggi
+//!   tutto» and of an addition run as **tasks**: a cover, a cover shrunk by
+//!   the overlap, an intersection or a contact test of two covers, a step of
+//!   the difference of a fill. A task gets at most [`TASK_UNITS`] units of
+//!   `ricuci-geom` work, and never more than its caller has left.
 //! - The caller has one budget for all its tasks (export:
-//!   [`DOC_WORK_UNITS`]; check: [`crate::check::CHECK_WORK_UNITS`]). A task
-//!   done charges the units it spent; a task that ran out charges what it
-//!   was given. A task found in the cache charges **the units it cost when
-//!   it was done**; one that ran out with as many units or more stops again
-//!   without being computed. So the budget, and what fits in it, depends on
-//!   the document only, never on the state of the cache.
+//!   [`DOC_WORK_UNITS`]; check: [`crate::check::CHECK_WORK_UNITS`];
+//!   addition: [`crate::auto::AUTO_WORK_UNITS`]). A task done charges the
+//!   units it spent; a task that ran out charges what it was given. A task
+//!   found in the cache charges **the units it cost when it was done**; one
+//!   that ran out with as many units or more stops again without being
+//!   computed. So the budget, and what fits in it, depends on the document
+//!   only, never on the state of the cache.
+//! - **Once per caller** (third round, R3): within one export, one check or
+//!   one addition, a distinct task (the cover or the shrunk cover of one
+//!   object, the test of one pair of covers) is charged the first time it is
+//!   used, and then gives the same outcome for free. Which tasks are
+//!   distinct depends on the document only.
 //! - A task that stops while units are left is too complex on its own
 //!   ([`BooleanError::TooComplex`]); one that empties the budget stops its
 //!   caller.
-//! - Kept: covers and shrunk covers per object (key: the geometry and
-//!   `overlap_mm`), intersections and contact tests of two covers (key: the
-//!   keys of both), with their cost. [`StitchCache::retain`] drops what
-//!   reads objects that are gone or changed. The areas kept have at most
-//!   [`MAX_CACHED_VERTICES`] vertices; past it new ones are not kept. The
-//!   stitches are bounded by the limits of the document.
+//! - **Difference in steps** (R3): a fill with knockouts sews its cover
+//!   minus their shrunk covers, a group of knockouts at a time
+//!   ([`crate::area::STEP_VERTICES`]); every step is a task.
+//! - Kept: covers and shrunk covers per object (with `overlap_mm`), the
+//!   steps of the difference of each fill, intersections and contact tests
+//!   of two covers, with their cost. [`StitchCache::retain`] drops what
+//!   reads objects that are gone or changed. The covers, shrunk covers and
+//!   intersections kept have at most [`MAX_CACHED_VERTICES`] vertices; past
+//!   it new ones are not kept. The area of a step before the last is
+//!   dropped once the last step is done. The stitches are bounded by the
+//!   limits of the document.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use ricuci_geom::{Area, BooleanError, Vec2, Work};
 use ricuci_stitch::{FillParams, RunningParams, SatinParams, StitchError, StitchPoint};
 
-use crate::area::{TASK_UNITS, cover_box, reaches, sewn_within, shrunk_within};
+use crate::area::{TASK_UNITS, cover_box, cut_within, reaches, shrunk_within, steps};
 use crate::document::Document;
 use crate::export::DOC_WORK_UNITS;
 use crate::object::{Bounds, Contour, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec};
@@ -63,32 +81,179 @@ fn mix(h: u64, bytes: &[u8]) -> u64 {
         .fold(h, |h, byte| (h ^ u64::from(*byte)).wrapping_mul(FNV_PRIME))
 }
 
-fn mix_u64(h: u64, value: u64) -> u64 {
-    mix(h, &value.to_le_bytes())
+/// Receives the bytes of the inputs of an entry, in a fixed order.
+trait Sink {
+    fn put(&mut self, bytes: &[u8]);
 }
 
-/// The shape in the hash: closed flag, node count, then every node.
-fn mix_shape(mut h: u64, shape: &Shape) -> u64 {
-    h = mix(h, &[u8::from(shape.closed)]);
-    h = mix_u64(h, shape.nodes.len() as u64);
+fn put_u64(sink: &mut dyn Sink, value: u64) {
+    sink.put(&value.to_le_bytes());
+}
+
+fn put_f64(sink: &mut dyn Sink, value: f64) {
+    put_u64(sink, value.to_bits());
+}
+
+/// The FNV-1a hash of the bytes.
+struct Fnv(u64);
+
+impl Sink for Fnv {
+    fn put(&mut self, bytes: &[u8]) {
+        self.0 = mix(self.0, bytes);
+    }
+}
+
+impl Sink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+/// Compares the bytes with kept ones, without keeping them.
+struct Same<'a> {
+    rest: &'a [u8],
+    same: bool,
+}
+
+impl Sink for Same<'_> {
+    fn put(&mut self, bytes: &[u8]) {
+        if self.same {
+            match self.rest.strip_prefix(bytes) {
+                Some(rest) => self.rest = rest,
+                None => self.same = false,
+            }
+        }
+    }
+}
+
+/// The shape: closed flag, node count, then every node.
+fn put_shape(sink: &mut dyn Sink, shape: &Shape) {
+    sink.put(&[u8::from(shape.closed)]);
+    put_u64(sink, shape.nodes.len() as u64);
     for node in &shape.nodes {
-        h = mix_u64(h, node.pos.x.to_bits());
-        h = mix_u64(h, node.pos.y.to_bits());
+        put_f64(sink, node.pos.x);
+        put_f64(sink, node.pos.y);
         match node.kind {
-            NodeKind::Auto => h = mix(h, &[0]),
+            NodeKind::Auto => sink.put(&[0]),
             NodeKind::Curve {
                 handle_in,
                 handle_out,
             } => {
-                h = mix(h, &[1]);
+                sink.put(&[1]);
                 for v in [handle_in.x, handle_in.y, handle_out.x, handle_out.y] {
-                    h = mix_u64(h, v.to_bits());
+                    put_f64(sink, v);
                 }
             }
-            NodeKind::Corner => h = mix(h, &[2]),
+            NodeKind::Corner => sink.put(&[2]),
         }
     }
-    h
+}
+
+/// The parameters of a fill, in field order.
+fn put_fill(sink: &mut dyn Sink, params: &FillParams) {
+    let FillParams {
+        density,
+        angle_deg,
+        pitch,
+        frequency,
+        pull_comp,
+        underlay,
+        underlay_spacing,
+        underlay_inset,
+    } = *params;
+    for v in [density, angle_deg, pitch, frequency, pull_comp] {
+        put_f64(sink, v);
+    }
+    sink.put(&[u8::from(underlay)]);
+    for v in [underlay_spacing, underlay_inset] {
+        put_f64(sink, v);
+    }
+}
+
+/// The stitch type and its parameters. Last in what it is part of: a satin
+/// without `split_mm` adds nothing for it, so the fingerprints of the P5
+/// stay.
+fn put_stitch(sink: &mut dyn Sink, stitch: &StitchSpec) {
+    match *stitch {
+        StitchSpec::Running(RunningParams {
+            pitch,
+            passes,
+            curve_tolerance,
+            long_tie,
+        }) => {
+            sink.put(&[0]);
+            put_f64(sink, pitch);
+            sink.put(&[passes]);
+            put_f64(sink, curve_tolerance);
+            sink.put(&[u8::from(long_tie)]);
+        }
+        StitchSpec::Satin(SatinParams {
+            width,
+            density,
+            underlay,
+            half_stitch,
+            split_mm,
+        }) => {
+            sink.put(&[1]);
+            put_f64(sink, width);
+            put_f64(sink, density);
+            sink.put(&[u8::from(underlay), u8::from(half_stitch)]);
+            if let Some(split) = split_mm {
+                sink.put(&[1]);
+                put_f64(sink, split);
+            }
+        }
+        StitchSpec::Fill(params) => {
+            sink.put(&[2]);
+            put_fill(sink, &params);
+        }
+    }
+}
+
+/// What the cover ([`Object::coverage`]) and the bounding box
+/// ([`Object::bounds`]) of a shape read: shape, stitch type and satin
+/// width, contours.
+fn put_geometry(sink: &mut dyn Sink, shape: &Shape, stitch: &StitchSpec, contours: &[Contour]) {
+    put_shape(sink, shape);
+    match stitch {
+        StitchSpec::Running(_) => sink.put(&[0]),
+        StitchSpec::Satin(p) => {
+            sink.put(&[1]);
+            put_f64(sink, p.width);
+        }
+        StitchSpec::Fill(_) => sink.put(&[2]),
+    }
+    put_u64(sink, contours.len() as u64);
+    for contour in contours {
+        put_u64(sink, contour.role as u64);
+        put_shape(sink, &contour.shape);
+    }
+}
+
+/// The inputs of an entry as bytes (module contract).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Inputs(Box<[u8]>);
+
+impl Inputs {
+    fn of(encode: impl Fn(&mut dyn Sink)) -> Self {
+        let mut bytes = Vec::new();
+        encode(&mut bytes);
+        Self(bytes.into_boxed_slice())
+    }
+
+    /// The inputs that `encode` writes are these.
+    fn matches(&self, encode: impl Fn(&mut dyn Sink)) -> bool {
+        let mut same = Same {
+            rest: &self.0,
+            same: true,
+        };
+        encode(&mut same);
+        same.same && same.rest.is_empty()
+    }
+
+    fn fingerprint(&self) -> Fingerprint {
+        Fingerprint(mix(FNV_OFFSET, &self.0))
+    }
 }
 
 /// FNV-1a 64-bit fingerprint of a shape and its stitch parameters: every
@@ -100,80 +265,17 @@ impl Fingerprint {
     /// The fingerprint of `shape` sewn with `stitch`.
     #[must_use]
     pub fn of(shape: &Shape, stitch: &StitchSpec) -> Self {
-        let mut h = mix_shape(FNV_OFFSET, shape);
-        match *stitch {
-            StitchSpec::Running(RunningParams {
-                pitch,
-                passes,
-                curve_tolerance,
-                long_tie,
-            }) => {
-                h = mix(h, &[0]);
-                h = mix_u64(h, pitch.to_bits());
-                h = mix(h, &[passes]);
-                h = mix_u64(h, curve_tolerance.to_bits());
-                h = mix(h, &[u8::from(long_tie)]);
-            }
-            StitchSpec::Satin(SatinParams {
-                width,
-                density,
-                underlay,
-                half_stitch,
-                split_mm,
-            }) => {
-                h = mix(h, &[1]);
-                h = mix_u64(h, width.to_bits());
-                h = mix_u64(h, density.to_bits());
-                h = mix(h, &[u8::from(underlay), u8::from(half_stitch)]);
-                // Nothing for `None`: the fingerprints of the P5 stay.
-                if let Some(split) = split_mm {
-                    h = mix(h, &[1]);
-                    h = mix_u64(h, split.to_bits());
-                }
-            }
-            StitchSpec::Fill(FillParams {
-                density,
-                angle_deg,
-                pitch,
-                frequency,
-                pull_comp,
-                underlay,
-                underlay_spacing,
-                underlay_inset,
-            }) => {
-                h = mix(h, &[2]);
-                for v in [density, angle_deg, pitch, frequency, pull_comp] {
-                    h = mix_u64(h, v.to_bits());
-                }
-                h = mix(h, &[u8::from(underlay)]);
-                for v in [underlay_spacing, underlay_inset] {
-                    h = mix_u64(h, v.to_bits());
-                }
-            }
-        }
-        Self(h)
+        let mut fnv = Fnv(FNV_OFFSET);
+        put_shape(&mut fnv, shape);
+        put_stitch(&mut fnv, stitch);
+        Self(fnv.0)
     }
+}
 
-    /// The key of what the cover ([`Object::coverage`]) and the bounding box
-    /// ([`Object::bounds`]) of a shape read: shape, contours, stitch type and
-    /// satin width.
-    fn of_geometry(shape: &Shape, stitch: &StitchSpec, contours: &[Contour]) -> Self {
-        let mut h = mix_shape(FNV_OFFSET, shape);
-        match stitch {
-            StitchSpec::Running(_) => h = mix(h, &[0]),
-            StitchSpec::Satin(p) => {
-                h = mix(h, &[1]);
-                h = mix_u64(h, p.width.to_bits());
-            }
-            StitchSpec::Fill(_) => h = mix(h, &[2]),
-        }
-        h = mix_u64(h, contours.len() as u64);
-        for contour in contours {
-            h = mix_u64(h, contour.role as u64);
-            h = mix_shape(h, &contour.shape);
-        }
-        Self(h)
-    }
+/// Whether `a` and `b` are the same stitch type with the same parameters,
+/// bit for bit.
+pub(crate) fn same_stitch(a: &StitchSpec, b: &StitchSpec) -> bool {
+    Inputs::of(|sink| put_stitch(sink, a)).matches(|sink| put_stitch(sink, b))
 }
 
 /// The stitches of one shape, or why it has none.
@@ -187,7 +289,8 @@ pub(crate) struct Cover {
     pub(crate) area: Area,
     pub(crate) bounds: Option<(Vec2, Vec2)>,
     pub(crate) vertices: usize,
-    /// The geometry key of the object, or of the operation that made it.
+    /// The fingerprint of the geometry of the object, or of the operation
+    /// that made it: the index of the tests of two covers in the cache.
     pub(crate) key: Fingerprint,
     /// Keys of the object covers it comes from, sorted, each once.
     pub(crate) bases: Vec<Fingerprint>,
@@ -222,9 +325,9 @@ impl Cover {
 
 /// The key of the intersection of the covers of keys `a` and `b`.
 fn common_key(a: Fingerprint, b: Fingerprint) -> Fingerprint {
-    let mut h = mix_u64(FNV_OFFSET, 0x636f_6d6d_6f6e);
-    h = mix_u64(h, a.0);
-    Fingerprint(mix_u64(h, b.0))
+    let mut h = mix(FNV_OFFSET, &0x636f_6d6d_6f6e_u64.to_le_bytes());
+    h = mix(h, &a.0.to_le_bytes());
+    Fingerprint(mix(h, &b.0.to_le_bytes()))
 }
 
 /// The cover of an object, `None` for an object that covers nothing, or the
@@ -234,6 +337,10 @@ pub(crate) type Covered = Result<Option<Arc<Cover>>, BooleanError>;
 /// The shared budget ran out before a task was done: the caller stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Spent;
+
+/// What a task gives its caller: its result, an error of the geometry
+/// included, or [`Spent`].
+pub(crate) type Outcome<T> = Result<Result<T, BooleanError>, Spent>;
 
 /// A boolean task kept in the cache with what it cost (module contract).
 #[derive(Clone, Debug)]
@@ -281,7 +388,7 @@ impl Budget {
         &mut self,
         slot: &mut Option<Costed<T>>,
         compute: impl FnOnce(&mut Work) -> Result<T, BooleanError>,
-    ) -> Result<Result<T, BooleanError>, Spent> {
+    ) -> Outcome<T> {
         let available = self.left.min(TASK_UNITS);
         match slot {
             Some(Costed::Done(result, cost)) if *cost <= available => {
@@ -312,13 +419,69 @@ impl Budget {
     /// A task stopped after `available` units: an error of the geometry
     /// while units are left (the task alone is too complex), [`Spent`]
     /// otherwise.
-    fn stop<T>(&mut self, available: u64) -> Result<Result<T, BooleanError>, Spent> {
+    fn stop<T>(&mut self, available: u64) -> Outcome<T> {
         self.left -= available;
         if self.left == 0 {
             Err(Spent)
         } else {
             Ok(Err(BooleanError::TooComplex))
         }
+    }
+}
+
+/// The covers and shrunk covers that one export reads, each charged to its
+/// budget the first time (module contract), by place in the sewing order.
+pub(crate) struct Tasks<'b> {
+    budget: &'b mut Budget,
+    covers: HashMap<usize, Outcome<Option<Arc<Cover>>>>,
+    shrunk: HashMap<usize, Outcome<Option<Arc<Area>>>>,
+}
+
+impl<'b> Tasks<'b> {
+    /// The tasks of one export, on `budget`.
+    pub(crate) fn new(budget: &'b mut Budget) -> Self {
+        Self {
+            budget,
+            covers: HashMap::new(),
+            shrunk: HashMap::new(),
+        }
+    }
+
+    /// The cover of `object`, at `index` of the sewing order.
+    fn cover(
+        &mut self,
+        cache: &mut StitchCache,
+        index: usize,
+        object: &Object,
+    ) -> Outcome<Option<Arc<Cover>>> {
+        if let Some(outcome) = self.covers.get(&index) {
+            return outcome.clone();
+        }
+        let outcome = cache.cover(object, self.budget);
+        self.covers.insert(index, outcome.clone());
+        outcome
+    }
+
+    /// The cover of `object`, at `index` of the sewing order, shrunk by
+    /// `overlap_mm`; `None` when it is empty.
+    fn shrunk(
+        &mut self,
+        cache: &mut StitchCache,
+        index: usize,
+        object: &Object,
+        overlap_mm: f64,
+    ) -> Outcome<Option<Arc<Area>>> {
+        if let Some(outcome) = self.shrunk.get(&index) {
+            return outcome.clone();
+        }
+        let outcome = match self.cover(cache, index, object) {
+            Ok(Ok(Some(cover))) => cache.shrunk(object, &cover, overlap_mm, self.budget),
+            Ok(Ok(None)) => Ok(Ok(None)),
+            Ok(Err(error)) => Ok(Err(error)),
+            Err(Spent) => Err(Spent),
+        };
+        self.shrunk.insert(index, outcome.clone());
+        outcome
     }
 }
 
@@ -338,11 +501,15 @@ fn cover_vertices(cover: &Option<Arc<Cover>>) -> usize {
     cover.as_ref().map_or(0, |c| c.vertices)
 }
 
-/// The cover and the shrunk cover of one object.
+/// The geometry of one shape object: its bounding box, its cover and its
+/// shrunk cover.
 #[derive(Clone, Debug)]
 struct CoverEntry {
-    /// The geometry key ([`Fingerprint::of_geometry`]).
+    /// What they read ([`put_geometry`]).
+    inputs: Inputs,
+    /// The fingerprint of `inputs`: the key of the cover.
     key: Fingerprint,
+    bounds: Option<Option<Bounds>>,
     cover: Option<Costed<Option<Arc<Cover>>>>,
     /// The bits of `overlap_mm`, and the cover shrunk by it.
     shrunk: Option<(u64, Costed<Arc<Area>>)>,
@@ -360,30 +527,160 @@ impl CoverEntry {
 /// The stitches of one object.
 #[derive(Clone, Debug)]
 enum Entry {
-    /// A shape without boolean operations.
-    Plain(Stitched),
-    /// A fill with contours or knockouts: its last boolean task (the
-    /// difference) and the stitches of the result.
-    Sewn(Costed<Stitched>),
+    /// A shape without boolean operations: its shape and stitch
+    /// parameters ([`put_shape`], [`put_stitch`]), and its stitches.
+    Plain(Inputs, Stitched),
+    /// A fill with contours or knockouts.
+    Sewn(Box<SewnEntry>),
 }
 
-/// An intersection of two covers in the cache: the keys of the object
-/// covers it reads, and the task.
-type KeptCommon = (Vec<Fingerprint>, Costed<Arc<Cover>>);
+/// The difference of a fill and its stitches.
+#[derive(Clone, Debug)]
+struct SewnEntry {
+    /// The fill parameters and `trim_jump_mm`.
+    inputs: Inputs,
+    /// The cover of the fill.
+    cover: Arc<Cover>,
+    /// The shrunk covers of its live knockouts, in their order.
+    cuts: Vec<Arc<Area>>,
+    /// The steps before the last ([`steps`]): the area after each, `None`
+    /// once the last step is done.
+    steps: Vec<Option<Costed<Option<Arc<Area>>>>>,
+    /// The last step and the stitches of its area.
+    last: Option<Costed<Stitched>>,
+}
+
+/// Where a step of the difference starts from.
+enum Base {
+    /// The cover of the fill.
+    Cover,
+    /// The area of the step before.
+    Area(Arc<Area>),
+    /// The area of the step before was dropped: the last step is done.
+    Dropped,
+}
+
+impl SewnEntry {
+    /// Whether the entry was made from these inputs.
+    fn reads(
+        &self,
+        encode: impl Fn(&mut dyn Sink),
+        cover: &Arc<Cover>,
+        cuts: &[Arc<Area>],
+    ) -> bool {
+        self.inputs.matches(encode)
+            && Arc::ptr_eq(&self.cover, cover)
+            && self.cuts.len() == cuts.len()
+            && self.cuts.iter().zip(cuts).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// The steps of the difference, each a task of `budget`, then the
+    /// stitches of the area; `groups` are the steps of `self.cuts`.
+    fn run(
+        &mut self,
+        groups: &[Range<usize>],
+        doc: &Document,
+        params: &FillParams,
+        budget: &mut Budget,
+    ) -> Outcome<Stitched> {
+        let Self {
+            cover,
+            cuts,
+            steps,
+            last,
+            ..
+        } = self;
+        let Some((final_step, before)) = groups.split_last() else {
+            // No knockout left: the cover is the sewn area.
+            return budget.task(last, |_| Ok(fill_pieces(doc, &cover.area, params)));
+        };
+        let mut base = Base::Cover;
+        for (range, slot) in before.iter().zip(steps.iter_mut()) {
+            let from = match &base {
+                Base::Cover => Some(&cover.area),
+                Base::Area(area) => Some(area.as_ref()),
+                Base::Dropped => None,
+            };
+            let step = budget.task(slot, |work| match from {
+                Some(from) => {
+                    cut_within(from, &cuts[range.clone()], work).map(|a| Some(Arc::new(a)))
+                }
+                // Steps are dropped once the last is done, and a step done
+                // is never computed again.
+                None => Err(BooleanError::TooComplex),
+            })?;
+            base = match step {
+                Ok(Some(area)) => Base::Area(area),
+                Ok(None) => Base::Dropped,
+                Err(error) => return Ok(Err(error)),
+            };
+        }
+        let from = match &base {
+            Base::Cover => Some(&cover.area),
+            Base::Area(area) => Some(area.as_ref()),
+            Base::Dropped => None,
+        };
+        let outcome = budget.task(last, |work| match from {
+            Some(from) => {
+                let area = cut_within(from, &cuts[final_step.clone()], work)?;
+                Ok(fill_pieces(doc, &area, params))
+            }
+            None => Err(BooleanError::TooComplex),
+        });
+        if matches!(last, Some(Costed::Done(..))) {
+            for slot in steps.iter_mut() {
+                if let Some(Costed::Done(Ok(area), _)) = slot {
+                    *area = None;
+                }
+            }
+        }
+        outcome
+    }
+}
+
+/// A test of two covers in the cache: the covers it read, and the task.
+#[derive(Clone, Debug)]
+struct KeptPair<T> {
+    a: Arc<Cover>,
+    b: Arc<Cover>,
+    costed: Costed<T>,
+}
+
+impl<T> KeptPair<T> {
+    /// Whether the test read the covers `a` and `b`.
+    fn reads(&self, a: &Arc<Cover>, b: &Arc<Cover>) -> bool {
+        Arc::ptr_eq(&self.a, a) && Arc::ptr_eq(&self.b, b)
+    }
+
+    /// Whether both covers are covers of objects of now (`keys`).
+    fn current(&self, keys: &HashSet<Fingerprint>) -> bool {
+        self.a
+            .bases
+            .iter()
+            .chain(&self.b.bases)
+            .all(|k| keys.contains(k))
+    }
+}
 
 /// Cache of the stitches and of the covers of the shapes of one document.
 #[derive(Clone, Debug, Default)]
 pub struct StitchCache {
-    entries: HashMap<ObjectId, (Fingerprint, Entry)>,
+    entries: HashMap<ObjectId, Entry>,
     covers: HashMap<ObjectId, CoverEntry>,
-    bounds: HashMap<ObjectId, (Fingerprint, Option<Bounds>)>,
-    /// Intersections of two covers, by their keys, with the keys of the
-    /// object covers they read.
-    commons: HashMap<(Fingerprint, Fingerprint), KeptCommon>,
-    /// Contact tests of two object covers, by their keys.
-    touches: HashMap<(Fingerprint, Fingerprint), Costed<bool>>,
+    /// Intersections of two covers, by their keys.
+    commons: HashMap<(Fingerprint, Fingerprint), KeptPair<Arc<Cover>>>,
+    /// Contact tests of two covers, by their keys.
+    touches: HashMap<(Fingerprint, Fingerprint), KeptPair<bool>>,
     /// Vertices of the areas in `covers` and `commons`.
     held: usize,
+}
+
+/// The error of a fill whose boolean operations failed.
+fn refused(error: BooleanError) -> StitchError {
+    match error {
+        BooleanError::TooManyVertices | BooleanError::TooComplex => StitchError::TooLarge,
+        _ => StitchError::NonFinite,
+    }
 }
 
 impl StitchCache {
@@ -398,29 +695,29 @@ impl StitchCache {
     /// - without more contours and knockouts, [`Self::shape_stitches`]: the
     ///   path of the P5, with its curves;
     /// - otherwise the sewn area ([`Document::sewn_area`]), piece by piece,
-    ///   with the area in the key (slice D of the P6), within a budget of
-    ///   [`DOC_WORK_UNITS`];
+    ///   within a budget of [`DOC_WORK_UNITS`];
     /// - a stitch block has no generated stitches: [`StitchError::EmptyGeometry`].
     ///
     /// [`Document::sewn_area`]: crate::Document::sewn_area
     pub fn stitches(&mut self, doc: &Document, object: &Object) -> Stitched {
+        let mut budget = Budget::new(DOC_WORK_UNITS);
         self.stitches_at(
             doc,
             object,
             |id| doc.index_of(id),
-            &mut Budget::new(DOC_WORK_UNITS),
+            &mut Tasks::new(&mut budget),
         )
     }
 
     /// As [`Self::stitches`]; `position` gives the place of an object in the
     /// sewing order, from one map built for the whole export; the boolean
-    /// tasks charge `budget` (module contract).
+    /// tasks are those of the export, `tasks` (module contract).
     pub(crate) fn stitches_at(
         &mut self,
         doc: &Document,
         object: &Object,
         position: impl Fn(ObjectId) -> Option<usize>,
-        budget: &mut Budget,
+        tasks: &mut Tasks<'_>,
     ) -> Stitched {
         match &object.body {
             ObjectBody::Shape {
@@ -432,23 +729,10 @@ impl StitchCache {
                 self.shape_stitches(object.id, shape, stitch)
             }
             ObjectBody::Shape {
-                shape,
                 stitch: StitchSpec::Fill(params),
-                contours,
                 knockouts,
+                ..
             } => {
-                let mut hash = Fingerprint::of(shape, &StitchSpec::Fill(*params)).0;
-                hash = mix_u64(hash, 0x7069_6563_6573);
-                hash = mix_u64(hash, doc.settings.overlap_mm.to_bits());
-                hash = mix_u64(hash, doc.settings.trim_jump_mm.to_bits());
-                hash = mix_u64(hash, contours.len() as u64);
-                for contour in contours {
-                    hash = mix_u64(hash, contour.role as u64);
-                    hash = mix_u64(
-                        hash,
-                        Fingerprint::of(&contour.shape, &StitchSpec::Fill(*params)).0,
-                    );
-                }
                 let Some(index) = position(object.id) else {
                     return Err(StitchError::EmptyGeometry);
                 };
@@ -464,34 +748,16 @@ impl StitchCache {
                         continue;
                     };
                     let knockout = &doc.objects[above];
-                    if let ObjectBody::Shape {
-                        shape,
-                        stitch,
-                        contours,
-                        ..
-                    } = &knockout.body
+                    if matches!(knockout.body, ObjectBody::Shape { .. })
                         && reaches(own, cover_box(knockout, self.bounds(knockout)))
                     {
                         live.push(above);
-                        hash = mix_u64(hash, id.0);
-                        hash = mix_u64(hash, Fingerprint::of(shape, stitch).0);
-                        hash = mix_u64(hash, contours.len() as u64);
-                        for contour in contours {
-                            hash = mix_u64(hash, contour.role as u64);
-                            hash = mix_u64(hash, Fingerprint::of(&contour.shape, stitch).0);
-                        }
                     }
                 }
-                let fingerprint = Fingerprint(hash);
-                let refused = |error: BooleanError| match error {
-                    BooleanError::TooManyVertices | BooleanError::TooComplex => {
-                        StitchError::TooLarge
-                    }
-                    _ => StitchError::NonFinite,
-                };
                 // The tasks in a fixed order: the cover, the cover and the
-                // shrunk cover of every live knockout, the difference.
-                let cover = match self.cover(object, budget) {
+                // shrunk cover of every live knockout, the steps of the
+                // difference.
+                let cover = match tasks.cover(self, index, object) {
                     Ok(Ok(Some(cover))) => cover,
                     Ok(Ok(None)) => return Err(StitchError::EmptyGeometry),
                     Ok(Err(error)) => return Err(refused(error)),
@@ -499,27 +765,14 @@ impl StitchCache {
                 };
                 let mut cuts = Vec::with_capacity(live.len());
                 for above in live {
-                    match self.shrunk(&doc.objects[above], doc.settings.overlap_mm, budget) {
+                    match tasks.shrunk(self, above, &doc.objects[above], doc.settings.overlap_mm) {
                         Ok(Ok(Some(area))) => cuts.push(area),
                         Ok(Ok(None)) => {}
                         Ok(Err(error)) => return Err(refused(error)),
                         Err(Spent) => return Err(StitchError::TooLarge),
                     }
                 }
-                let mut slot = match self.entries.remove(&object.id) {
-                    Some((key, Entry::Sewn(costed))) if key == fingerprint => Some(costed),
-                    _ => None,
-                };
-                let result = budget.task(&mut slot, |work| {
-                    let cuts: Vec<&Area> = cuts.iter().map(|c| c.as_ref()).collect();
-                    let area = sewn_within(&cover.area, &cuts, work)?;
-                    Ok(fill_pieces(doc, &area, params))
-                });
-                if let Some(slot) = slot {
-                    self.entries
-                        .insert(object.id, (fingerprint, Entry::Sewn(slot)));
-                }
-                match result {
+                match self.sewn(doc, object.id, params, &cover, cuts, tasks.budget) {
                     Ok(Ok(stitched)) => stitched,
                     Ok(Err(error)) => Err(refused(error)),
                     Err(Spent) => Err(StitchError::TooLarge),
@@ -532,23 +785,69 @@ impl StitchCache {
         }
     }
 
-    /// The cover entry of `id` for the geometry key `key`, emptied when the
-    /// key changed.
-    fn cover_entry(&mut self, id: ObjectId, key: Fingerprint) -> &mut CoverEntry {
-        let entry = self.covers.entry(id).or_insert(CoverEntry {
-            key,
-            cover: None,
-            shrunk: None,
-        });
-        if entry.key != key {
-            self.held = self.held.saturating_sub(entry.vertices());
-            *entry = CoverEntry {
-                key,
+    /// The stitches of the fill `id` of `params`: `cover` minus `cuts`, in
+    /// steps, then piece by piece (module contract).
+    fn sewn(
+        &mut self,
+        doc: &Document,
+        id: ObjectId,
+        params: &FillParams,
+        cover: &Arc<Cover>,
+        cuts: Vec<Arc<Area>>,
+        budget: &mut Budget,
+    ) -> Outcome<Stitched> {
+        let trim_jump_mm = doc.settings.trim_jump_mm;
+        let encode = |sink: &mut dyn Sink| {
+            put_fill(sink, params);
+            put_f64(sink, trim_jump_mm);
+        };
+        let groups = steps(cuts.iter().map(|cut| cut.vertex_count()));
+        let mut entry = match self.entries.remove(&id) {
+            Some(Entry::Sewn(entry)) if entry.reads(encode, cover, &cuts) => entry,
+            _ => Box::new(SewnEntry {
+                inputs: Inputs::of(encode),
+                cover: Arc::clone(cover),
+                cuts,
+                steps: vec![None; groups.len().saturating_sub(1)],
+                last: None,
+            }),
+        };
+        let outcome = entry.run(&groups, doc, params, budget);
+        self.entries.insert(id, Entry::Sewn(entry));
+        outcome
+    }
+
+    /// The geometry entry of the shape `object`, emptied when what it reads
+    /// changed; `None` for a stitch block.
+    fn geometry(&mut self, object: &Object) -> Option<&mut CoverEntry> {
+        let ObjectBody::Shape {
+            shape,
+            stitch,
+            contours,
+            ..
+        } = &object.body
+        else {
+            return None;
+        };
+        let encode = |sink: &mut dyn Sink| put_geometry(sink, shape, stitch, contours);
+        let current = self
+            .covers
+            .get(&object.id)
+            .is_some_and(|entry| entry.inputs.matches(encode));
+        if !current {
+            let inputs = Inputs::of(encode);
+            let entry = CoverEntry {
+                key: inputs.fingerprint(),
+                inputs,
+                bounds: None,
                 cover: None,
                 shrunk: None,
             };
+            if let Some(old) = self.covers.insert(object.id, entry) {
+                self.held = self.held.saturating_sub(old.vertices());
+            }
         }
-        entry
+        self.covers.get_mut(&object.id)
     }
 
     /// Whether `vertices` more fit in the cache; if so they are counted.
@@ -562,21 +861,24 @@ impl StitchCache {
     }
 
     /// The cover of `object` ([`Object::coverage`]), a task of `budget`.
-    pub(crate) fn cover(&mut self, object: &Object, budget: &mut Budget) -> Result<Covered, Spent> {
-        let ObjectBody::Shape {
-            shape,
-            stitch,
-            contours,
-            ..
-        } = &object.body
-        else {
-            return Ok(Ok(None));
-        };
-        if matches!(stitch, StitchSpec::Running(_)) {
+    pub(crate) fn cover(
+        &mut self,
+        object: &Object,
+        budget: &mut Budget,
+    ) -> Outcome<Option<Arc<Cover>>> {
+        if matches!(
+            object.body,
+            ObjectBody::Shape {
+                stitch: StitchSpec::Running(_),
+                ..
+            }
+        ) {
             return Ok(Ok(None));
         }
-        let key = Fingerprint::of_geometry(shape, stitch, contours);
-        let entry = self.cover_entry(object.id, key);
+        let Some(entry) = self.geometry(object) else {
+            return Ok(Ok(None));
+        };
+        let key = entry.key;
         let mut slot = entry.cover.take();
         let before = costed_vertices(slot.as_ref(), cover_vertices);
         self.held = self.held.saturating_sub(before);
@@ -593,21 +895,19 @@ impl StitchCache {
         result
     }
 
-    /// The cover of `object` shrunk by `overlap_mm`, after its cover: two
-    /// tasks of `budget`.
+    /// `cover`, the cover of `object`, shrunk by `overlap_mm`: a task of
+    /// `budget`; `None` when it is empty.
     pub(crate) fn shrunk(
         &mut self,
         object: &Object,
+        cover: &Cover,
         overlap_mm: f64,
         budget: &mut Budget,
-    ) -> Result<Result<Option<Arc<Area>>, BooleanError>, Spent> {
-        let cover = match self.cover(object, budget)? {
-            Ok(Some(cover)) => cover,
-            Ok(None) => return Ok(Ok(None)),
-            Err(error) => return Ok(Err(error)),
-        };
+    ) -> Outcome<Option<Arc<Area>>> {
         let bits = overlap_mm.to_bits();
-        let entry = self.cover_entry(object.id, cover.key);
+        let Some(entry) = self.geometry(object) else {
+            return Ok(Ok(None));
+        };
         let old = entry.shrunk.take();
         let vertices = |a: &Arc<Area>| a.vertex_count();
         self.held = self
@@ -616,29 +916,29 @@ impl StitchCache {
         let mut slot = old.filter(|(b, _)| *b == bits).map(|(_, costed)| costed);
         let result = budget.task(&mut slot, |work| {
             shrunk_within(&cover.area, overlap_mm, work).map(Arc::new)
-        })?;
+        });
         if let Some(costed) = slot
             && self.room(costed_vertices(Some(&costed), vertices))
             && let Some(entry) = self.covers.get_mut(&object.id)
         {
             entry.shrunk = Some((bits, costed));
         }
-        Ok(result.map(|area| (!area.is_empty()).then_some(area)))
+        Ok(result?.map(|area| (!area.is_empty()).then_some(area)))
     }
 
     /// The intersection of the covers `a` and `b`, a task of `budget`.
     pub(crate) fn common(
         &mut self,
-        a: &Cover,
-        b: &Cover,
+        a: &Arc<Cover>,
+        b: &Arc<Cover>,
         budget: &mut Budget,
-    ) -> Result<Result<Arc<Cover>, BooleanError>, Spent> {
+    ) -> Outcome<Arc<Cover>> {
         let key = (a.key, b.key);
-        let mut slot = self.commons.remove(&key).map(|(_, costed)| {
+        let mut slot = self.commons.remove(&key).and_then(|kept| {
             self.held = self
                 .held
-                .saturating_sub(costed_vertices(Some(&costed), |c| c.vertices));
-            costed
+                .saturating_sub(costed_vertices(Some(&kept.costed), |c| c.vertices));
+            kept.reads(a, b).then_some(kept.costed)
         });
         let result = budget.task(&mut slot, |work| {
             a.area
@@ -648,10 +948,12 @@ impl StitchCache {
         if let Some(costed) = slot
             && self.room(costed_vertices(Some(&costed), |c| c.vertices))
         {
-            let mut bases: Vec<Fingerprint> = a.bases.iter().chain(&b.bases).copied().collect();
-            bases.sort_unstable_by_key(|k| k.0);
-            bases.dedup();
-            self.commons.insert(key, (bases, costed));
+            let kept = KeptPair {
+                a: Arc::clone(a),
+                b: Arc::clone(b),
+                costed,
+            };
+            self.commons.insert(key, kept);
         }
         result
     }
@@ -660,50 +962,52 @@ impl StitchCache {
     /// (`Area::touches_or_overlaps`), a task of `budget`.
     pub(crate) fn touch(
         &mut self,
-        a: &Cover,
-        b: &Cover,
+        a: &Arc<Cover>,
+        b: &Arc<Cover>,
         budget: &mut Budget,
-    ) -> Result<Result<bool, BooleanError>, Spent> {
+    ) -> Outcome<bool> {
         let key = (a.key, b.key);
-        let mut slot = self.touches.remove(&key);
+        let mut slot = self
+            .touches
+            .remove(&key)
+            .and_then(|kept| kept.reads(a, b).then_some(kept.costed));
         let result = budget.task(&mut slot, |work| {
             a.area.touches_or_overlaps_within(&b.area, work)
         });
         if let Some(costed) = slot {
-            self.touches.insert(key, costed);
+            let kept = KeptPair {
+                a: Arc::clone(a),
+                b: Arc::clone(b),
+                costed,
+            };
+            self.touches.insert(key, kept);
         }
         result
     }
 
-    /// The bounding box of `object` ([`Object::bounds`]), computed when its
-    /// key changed; a stitch block's is not kept.
+    /// The bounding box of `object` ([`Object::bounds`]), computed when
+    /// what it reads changed; a stitch block's is not kept.
     pub(crate) fn bounds(&mut self, object: &Object) -> Option<Bounds> {
-        let ObjectBody::Shape {
-            shape,
-            stitch,
-            contours,
-            ..
-        } = &object.body
-        else {
+        let Some(entry) = self.geometry(object) else {
             return object.bounds();
         };
-        let key = Fingerprint::of_geometry(shape, stitch, contours);
-        if let Some((old, bounds)) = self.bounds.get(&object.id)
-            && *old == key
-        {
-            return *bounds;
+        if let Some(bounds) = entry.bounds {
+            return bounds;
         }
         let bounds = object.bounds();
-        self.bounds.insert(object.id, (key, bounds));
+        entry.bounds = Some(bounds);
         bounds
     }
 
     /// The stitches of the plain shape object `id` (its main contour only),
-    /// generated if its fingerprint changed.
+    /// generated if its shape or parameters changed.
     pub fn shape_stitches(&mut self, id: ObjectId, shape: &Shape, stitch: &StitchSpec) -> Stitched {
-        let fingerprint = Fingerprint::of(shape, stitch);
-        if let Some((old, Entry::Plain(result))) = self.entries.get(&id)
-            && *old == fingerprint
+        let encode = |sink: &mut dyn Sink| {
+            put_shape(sink, shape);
+            put_stitch(sink, stitch);
+        };
+        if let Some(Entry::Plain(inputs, result)) = self.entries.get(&id)
+            && inputs.matches(encode)
         {
             return result.clone();
         }
@@ -717,46 +1021,50 @@ impl StitchCache {
             })
             .map(Arc::from);
         self.entries
-            .insert(id, (fingerprint, Entry::Plain(result.clone())));
+            .insert(id, Entry::Plain(Inputs::of(encode), result.clone()));
         result
     }
 
     /// Drops the entries of the objects that are no longer in `doc`, the
     /// covers of shapes that changed and the tests that read them.
     pub fn retain(&mut self, doc: &Document) {
-        let ids: HashSet<ObjectId> = doc.objects.iter().map(|o| o.id).collect();
-        let keys: HashSet<Fingerprint> = doc
-            .objects
-            .iter()
-            .filter_map(|o| match &o.body {
+        let objects: HashMap<ObjectId, &Object> = doc.objects.iter().map(|o| (o.id, o)).collect();
+        self.entries.retain(|id, _| objects.contains_key(id));
+        let held = &mut self.held;
+        self.covers.retain(|id, entry| {
+            let keep = objects.get(id).is_some_and(|object| match &object.body {
                 ObjectBody::Shape {
                     shape,
                     stitch,
                     contours,
                     ..
-                } => Some(Fingerprint::of_geometry(shape, stitch, contours)),
-                ObjectBody::StitchBlock { .. } => None,
-            })
-            .collect();
-        let held = &mut self.held;
-        self.entries.retain(|id, _| ids.contains(id));
-        self.covers.retain(|id, entry| {
-            let keep = ids.contains(id) && keys.contains(&entry.key);
+                } => entry
+                    .inputs
+                    .matches(|sink| put_geometry(sink, shape, stitch, contours)),
+                ObjectBody::StitchBlock { .. } => false,
+            });
             if !keep {
                 *held = held.saturating_sub(entry.vertices());
             }
             keep
         });
-        self.bounds.retain(|id, _| ids.contains(id));
-        self.commons.retain(|_, (bases, costed)| {
-            let keep = bases.iter().all(|k| keys.contains(k));
+        let keys: HashSet<Fingerprint> = self.covers.values().map(|entry| entry.key).collect();
+        self.commons.retain(|_, kept| {
+            let keep = kept.current(&keys);
             if !keep {
-                *held = held.saturating_sub(costed_vertices(Some(&*costed), |c| c.vertices));
+                *held = held.saturating_sub(costed_vertices(Some(&kept.costed), |c| c.vertices));
             }
             keep
         });
-        self.touches
-            .retain(|(a, b), _| keys.contains(a) && keys.contains(b));
+        self.touches.retain(|_, kept| kept.current(&keys));
+    }
+
+    /// Whether the cover of `id` is kept (a test of what is computed).
+    #[cfg(test)]
+    pub(crate) fn has_cover(&self, id: ObjectId) -> bool {
+        self.covers
+            .get(&id)
+            .is_some_and(|entry| entry.cover.is_some())
     }
 
     /// Number of entries.
@@ -1052,5 +1360,168 @@ mod tests {
         ] {
             assert_ne!(baseline, Fingerprint::of(&shape, &StitchSpec::Fill(value)));
         }
+    }
+
+    fn rect_area(x0: f64, y0: f64, x1: f64, y1: f64) -> Area {
+        let ring = vec![
+            Vec2::new(x0, y0),
+            Vec2::new(x1, y0),
+            Vec2::new(x1, y1),
+            Vec2::new(x0, y1),
+        ];
+        Area::from_rings(&[ring], ricuci_geom::FillRule::NonZero).unwrap()
+    }
+
+    fn rect_cover(x0: f64, y0: f64, x1: f64, y1: f64, key: u64) -> Arc<Cover> {
+        Arc::new(Cover::new(rect_area(x0, y0, x1, y1), Fingerprint(key)))
+    }
+
+    fn rect_fill(id: u64, x: f64) -> Object {
+        Object {
+            id: ObjectId(id),
+            name: String::new(),
+            thread: None,
+            body: ObjectBody::shape(
+                Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0)),
+                StitchSpec::Fill(FillParams::default()),
+            ),
+        }
+    }
+
+    /// Within one export a cover and a shrunk cover are charged once; the
+    /// next export charges them again, from the cache, with the same units.
+    #[test]
+    fn a_task_is_charged_once_per_export() {
+        const PLENTY: u64 = 1_000_000_000;
+        let object = rect_fill(0, 0.0);
+        let mut cache = StitchCache::new();
+        let mut budget = Budget::new(PLENTY);
+        let mut tasks = Tasks::new(&mut budget);
+        let shrunk = tasks.shrunk(&mut cache, 0, &object, 0.4);
+        assert!(matches!(&shrunk, Ok(Ok(Some(area))) if area.area() > 0.0));
+        let left = tasks.budget.left();
+        assert!(matches!(
+            tasks.cover(&mut cache, 0, &object),
+            Ok(Ok(Some(_)))
+        ));
+        assert_eq!(tasks.shrunk(&mut cache, 0, &object, 0.4), shrunk);
+        assert_eq!(tasks.budget.left(), left);
+        let mut again = Budget::new(PLENTY);
+        let mut tasks = Tasks::new(&mut again);
+        assert_eq!(tasks.shrunk(&mut cache, 0, &object, 0.4), shrunk);
+        assert_eq!(again.left(), left);
+    }
+
+    /// The steps of a difference give the same outcome and charge the same
+    /// units on every budget, whether the entry is new, done, or stopped in
+    /// the middle before.
+    #[test]
+    fn the_steps_of_a_difference_do_not_depend_on_the_cache() {
+        const PLENTY: u64 = 1_000_000_000;
+        let doc = Document::new();
+        let params = FillParams::default();
+        let cover = rect_cover(0.0, 0.0, 30.0, 30.0, 1);
+        let cuts: Vec<Arc<Area>> = (0..3)
+            .map(|k| {
+                let x = 3.0 + 9.0 * f64::from(k);
+                Arc::new(rect_area(x, 3.0, x + 5.0, 8.0))
+            })
+            .collect();
+        let groups = [0..1, 1..2, 2..3];
+        let entry = || SewnEntry {
+            inputs: Inputs::of(|_| {}),
+            cover: Arc::clone(&cover),
+            cuts: cuts.clone(),
+            steps: vec![None; 2],
+            last: None,
+        };
+        let mut done = entry();
+        let mut budget = Budget::new(PLENTY);
+        let full = done.run(&groups, &doc, &params, &mut budget);
+        let cost = PLENTY - budget.left();
+        assert!(matches!(&full, Ok(Ok(Ok(points))) if !points.is_empty()));
+        // Done: the areas before the last step are dropped.
+        assert!(
+            done.steps
+                .iter()
+                .all(|s| matches!(s, Some(Costed::Done(Ok(None), _))))
+        );
+        let mut stopped = entry();
+        let _ = stopped.run(&groups, &doc, &params, &mut Budget::new(cost / 2));
+        for units in [0, 1, cost / 3, cost / 2, cost - 1, cost, cost + 1, PLENTY] {
+            let mut outcomes = Vec::new();
+            for mut kept in [entry(), done.clone(), stopped.clone()] {
+                let mut budget = Budget::new(units);
+                let outcome = kept.run(&groups, &doc, &params, &mut budget);
+                outcomes.push((outcome, budget.left()));
+            }
+            assert_eq!(outcomes[0], outcomes[1], "{units} units");
+            assert_eq!(outcomes[0], outcomes[2], "{units} units");
+            assert_eq!(outcomes[0].0.is_ok(), units >= cost, "{units} units");
+        }
+    }
+
+    /// Two different covers with the same key, as two shapes whose
+    /// fingerprints collide (third round of the review, R4): the tests of
+    /// two covers are computed again, never shared.
+    #[test]
+    fn colliding_keys_compute_again() {
+        let mut cache = StitchCache::new();
+        let x = rect_cover(0.0, 0.0, 10.0, 10.0, 1);
+        let near = rect_cover(5.0, 5.0, 15.0, 15.0, 2);
+        let far = rect_cover(50.0, 50.0, 60.0, 60.0, 2);
+        let mut common = |b: &Arc<Cover>| {
+            let mut budget = Budget::new(TASK_UNITS);
+            cache
+                .common(&x, b, &mut budget)
+                .unwrap()
+                .unwrap()
+                .area
+                .area()
+        };
+        assert_eq!(common(&near), 25.0);
+        assert_eq!(common(&far), 0.0);
+        assert_eq!(common(&near), 25.0);
+        let mut touch = |b: &Arc<Cover>| {
+            let mut budget = Budget::new(TASK_UNITS);
+            cache.touch(&x, b, &mut budget).unwrap().unwrap()
+        };
+        assert!(touch(&near));
+        assert!(!touch(&far));
+        assert!(touch(&near));
+    }
+
+    /// An entry is used only for the inputs it was made from: after a
+    /// change of the nodes, a warm cache gives what a cold one gives.
+    #[test]
+    fn entries_compare_their_inputs() {
+        let mut doc = Document::new();
+        let mut fill = rect_fill(0, 0.0);
+        if let ObjectBody::Shape { knockouts, .. } = &mut fill.body {
+            knockouts.push(ObjectId(1));
+        }
+        doc.objects = vec![fill, rect_fill(1, 5.0)];
+        doc.next_id = 2;
+        let mut warm = StitchCache::new();
+        let _ = doc.to_machine(&mut warm);
+        for (id, x) in [(1usize, 6.0), (0, 1.0), (1, 5.0)] {
+            if let ObjectBody::Shape { shape, .. } = &mut doc.objects[id].body {
+                *shape = Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 10.0, 10.0));
+            }
+            assert_eq!(
+                doc.to_machine(&mut warm),
+                doc.to_machine(&mut StitchCache::new())
+            );
+        }
+        let shape = Shape::rect(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0));
+        let stitch = StitchSpec::Running(RunningParams::default());
+        let mut cache = StitchCache::new();
+        let a = cache.shape_stitches(ObjectId(7), &shape, &stitch).unwrap();
+        // The entry of `shape` read for another shape: computed again.
+        let other = Shape::rect(Vec2::new(0.0, 0.0), Vec2::new(10.0, 12.0));
+        let b = cache.shape_stitches(ObjectId(7), &other, &stitch).unwrap();
+        let cold = StitchCache::new().shape_stitches(ObjectId(7), &other, &stitch);
+        assert_eq!(Ok(b), cold);
+        assert_ne!(a, cold.unwrap());
     }
 }

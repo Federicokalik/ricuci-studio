@@ -18,6 +18,13 @@
 //!   - A running stitch never merges and never makes holes.
 //!   - The command is one step of Undo: a [`Command::Batch`] when it does more
 //!     than adding.
+//!   - **Bounded** (third round of the P6 review, R1): only the fills whose
+//!     box meets the cover of the new object are tested; the covers and the
+//!     tests of two covers come from the [`StitchCache`] of the export and
+//!     charge one budget of [`AUTO_WORK_UNITS`] for the whole call
+//!     ([`crate::stitching`]: the same units, whatever the cache holds).
+//!     Past the budget, or when the geometry refuses a shape, nothing is
+//!     automatic: a plain addition.
 //! - [`merge_command`] (Unisci): fills only; the first in sewing order keeps
 //!   its thread and parameters, the others' main shapes and `Add` contours
 //!   become its `Add` contours, the others are removed and the knockouts that
@@ -29,12 +36,21 @@
 //! - Every refusal has a reason ([`Refusal`]) that the app shows (ADR 0015:
 //!   a disabled command says why).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use ricuci_geom::BooleanError;
 
+use crate::area::{TASK_UNITS, cover_box, reaches};
 use crate::command::Command;
 use crate::document::Document;
-use crate::object::{Contour, ContourRole, Object, ObjectBody, ObjectId, StitchSpec};
-use crate::stitching::Fingerprint;
+use crate::object::{Bounds, Contour, ContourRole, Object, ObjectBody, ObjectId, StitchSpec};
+use crate::stitching::{Budget, Cover, Spent, StitchCache, same_stitch};
+
+/// Units of boolean work of one addition ([`on_add`]), about 0.7 s in a
+/// release build at most: the covers and tests of the fills under the new
+/// object, most of them from the cache.
+pub const AUTO_WORK_UNITS: u64 = 2 * TASK_UNITS;
 
 /// What [`on_add`] did besides adding.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,27 +97,160 @@ pub enum Refusal {
 }
 
 /// The command that adds `object` at `index` of the sewing order, with the
-/// automatic holes or merge of `doc.settings` (see the module contract).
+/// automatic holes or merge of `doc.settings` (see the module contract);
+/// the covers come from `cache`.
 #[must_use]
-pub fn on_add(doc: &Document, index: usize, object: Object) -> Addition {
-    let plain = || Addition {
+pub fn on_add(doc: &Document, index: usize, object: Object, cache: &mut StitchCache) -> Addition {
+    on_add_within(doc, index, object, cache, AUTO_WORK_UNITS)
+}
+
+/// As [`on_add`], with `units` of boolean work instead of
+/// [`AUTO_WORK_UNITS`].
+pub(crate) fn on_add_within(
+    doc: &Document,
+    index: usize,
+    object: Object,
+    cache: &mut StitchCache,
+    units: u64,
+) -> Addition {
+    let found = automatic(doc, index, &object, cache, &mut Budget::new(units));
+    match found {
+        Ok(Found::Merged(at)) => {
+            let fill = &doc.objects[at];
+            let (ObjectBody::Shape { shape, .. }, ObjectBody::Shape { contours, .. }) =
+                (&object.body, &fill.body)
+            else {
+                return plain(index, object);
+            };
+            let mut joined = contours.clone();
+            joined.push(Contour {
+                shape: shape.clone(),
+                role: ContourRole::Add,
+            });
+            Addition {
+                command: Command::SetContours {
+                    id: fill.id,
+                    contours: joined,
+                },
+                effect: AutoEffect::Merged { into: fill.id },
+            }
+        }
+        Ok(Found::Holes(at)) if !at.is_empty() => {
+            let id = object.id;
+            let mut commands = vec![Command::AddObjects {
+                index,
+                objects: vec![object],
+            }];
+            let mut under = Vec::with_capacity(at.len());
+            for fill in at.into_iter().map(|i| &doc.objects[i]) {
+                if let ObjectBody::Shape { knockouts, .. } = &fill.body {
+                    let mut holes = knockouts.clone();
+                    if !holes.contains(&id) {
+                        holes.push(id);
+                    }
+                    commands.push(Command::SetKnockouts {
+                        id: fill.id,
+                        knockouts: holes,
+                    });
+                    under.push(fill.id);
+                }
+            }
+            Addition {
+                command: Command::Batch(commands),
+                effect: AutoEffect::Holes { under },
+            }
+        }
+        _ => plain(index, object),
+    }
+}
+
+/// A plain addition.
+fn plain(index: usize, object: Object) -> Addition {
+    Addition {
         command: Command::AddObjects {
             index,
-            objects: vec![object.clone()],
+            objects: vec![object],
         },
         effect: AutoEffect::None,
-    };
+    }
+}
+
+/// What [`automatic`] found, by place in the sewing order.
+enum Found {
+    /// Nothing to do.
+    Nothing,
+    /// The fill the new shape joins.
+    Merged(usize),
+    /// The fills under the new object, in sewing order.
+    Holes(Vec<usize>),
+}
+
+/// Nothing automatic: the budget ran out or the geometry refused a shape.
+struct Refused;
+
+impl From<Spent> for Refused {
+    fn from(_: Spent) -> Self {
+        Self
+    }
+}
+
+impl From<BooleanError> for Refused {
+    fn from(_: BooleanError) -> Self {
+        Self
+    }
+}
+
+/// What the automatic holes or merge do with `object` added at `index`
+/// (see the module contract).
+fn automatic(
+    doc: &Document,
+    index: usize,
+    object: &Object,
+    cache: &mut StitchCache,
+    budget: &mut Budget,
+) -> Result<Found, Refused> {
     let ObjectBody::Shape {
-        shape,
         stitch,
         contours,
         knockouts,
+        ..
     } = &object.body
     else {
-        return plain();
+        return Ok(Found::Nothing);
     };
-    let Ok(Some(cover)) = object.coverage() else {
-        return plain();
+    if !doc.settings.auto_merge && !doc.settings.auto_holes {
+        return Ok(Found::Nothing);
+    }
+    let Some(cover) = cache.cover(object, budget)?? else {
+        return Ok(Found::Nothing);
+    };
+    let own = cover.bounds.map(|(min, max)| Bounds { min, max });
+    // The fills before the new object whose box meets its cover: the others
+    // can neither touch nor overlap it.
+    let mut near = Vec::new();
+    for (i, other) in doc.objects.iter().enumerate().take(index) {
+        if matches!(
+            other.body,
+            ObjectBody::Shape {
+                stitch: StitchSpec::Fill(_),
+                ..
+            }
+        ) && reaches(own, cover_box(other, cache.bounds(other)))
+        {
+            near.push(i);
+        }
+    }
+    // Each cover once for both rules.
+    let mut covers: HashMap<usize, Arc<Cover>> = HashMap::new();
+    let mut cover_of = |i: usize, cache: &mut StitchCache, budget: &mut Budget| {
+        if let Some(cover) = covers.get(&i) {
+            return Ok::<_, Refused>(Some(Arc::clone(cover)));
+        }
+        let found = cache.cover(&doc.objects[i], budget)??;
+        if let Some(cover) = &found {
+            covers.insert(i, Arc::clone(cover));
+        }
+        Ok(found)
     };
     if doc.settings.auto_merge
         && matches!(stitch, StitchSpec::Fill(_))
@@ -109,90 +258,40 @@ pub fn on_add(doc: &Document, index: usize, object: Object) -> Addition {
         && knockouts.is_empty()
         && object.thread.is_some()
     {
-        for other in doc.objects.iter().take(index) {
+        for &i in &near {
+            let other = &doc.objects[i];
             let ObjectBody::Shape {
-                shape: base,
-                stitch: base_stitch,
-                contours: existing,
+                stitch: other_stitch,
                 ..
             } = &other.body
             else {
                 continue;
             };
-            if !matches!(base_stitch, StitchSpec::Fill(_)) || other.thread != object.thread {
+            if other.thread != object.thread || !same_stitch(stitch, other_stitch) {
                 continue;
             }
-            // Compare stitch parameters by bits without requiring floating-point equality.
-            if Fingerprint::of(base, stitch) != Fingerprint::of(base, base_stitch) {
+            let Some(other_cover) = cover_of(i, cache, budget)? else {
                 continue;
-            }
-            let Ok(Some(other_cover)) = other.coverage() else {
-                return plain();
             };
-            match cover.touches_or_overlaps(&other_cover) {
-                Ok(true) => {
-                    let mut joined = existing.clone();
-                    joined.push(Contour {
-                        shape: shape.clone(),
-                        role: ContourRole::Add,
-                    });
-                    return Addition {
-                        command: Command::SetContours {
-                            id: other.id,
-                            contours: joined,
-                        },
-                        effect: AutoEffect::Merged { into: other.id },
-                    };
-                }
-                Ok(false) => {}
-                Err(_) => return plain(),
+            if cache.touch(&other_cover, &cover, budget)?? {
+                return Ok(Found::Merged(i));
             }
         }
     }
     if !doc.settings.auto_holes {
-        return plain();
+        return Ok(Found::Nothing);
     }
-    let mut commands = vec![Command::AddObjects {
-        index,
-        objects: vec![object.clone()],
-    }];
     let mut under = Vec::new();
-    for other in doc.objects.iter().take(index) {
-        let ObjectBody::Shape {
-            stitch: StitchSpec::Fill(_),
-            knockouts,
-            ..
-        } = &other.body
-        else {
+    for &i in &near {
+        let Some(other_cover) = cover_of(i, cache, budget)? else {
             continue;
         };
-        let Ok(Some(other_cover)) = other.coverage() else {
-            return plain();
-        };
-        match cover.intersection(&other_cover) {
-            Ok(area) if !area.is_empty() && area.area() > 0.0 => {
-                let mut holes = knockouts.clone();
-                if !holes.contains(&object.id) {
-                    holes.push(object.id);
-                }
-                commands.push(Command::SetKnockouts {
-                    id: other.id,
-                    knockouts: holes,
-                });
-                under.push(other.id);
-            }
-            Ok(_) => {}
-            Err(_) => return plain(),
+        let common = cache.common(&other_cover, &cover, budget)??;
+        if !common.area.is_empty() && common.area.area() > 0.0 {
+            under.push(i);
         }
     }
-    if under.is_empty() {
-        plain()
-    } else {
-        Addition {
-            command: Command::Batch(commands),
-            effect: AutoEffect::Holes { under },
-        }
-    }
+    Ok(Found::Holes(under))
 }
 
 /// Unisci: the command that joins the fills `ids` (see the module contract).
@@ -350,4 +449,64 @@ fn rewrite_holes(
         });
     }
     commands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::Thread;
+    use crate::object::Shape;
+    use ricuci_geom::Vec2;
+    use ricuci_stitch::FillParams;
+
+    fn fill(id: u64, min: Vec2, max: Vec2, rgb: u32) -> Object {
+        Object {
+            id: ObjectId(id),
+            name: String::new(),
+            thread: Some(Thread::rgb(rgb)),
+            body: ObjectBody::shape(
+                Shape::rect(min, max),
+                StitchSpec::Fill(FillParams::default()),
+            ),
+        }
+    }
+
+    /// Four fills in a row and a bar over the middle two: holes in those.
+    fn row() -> (Document, Object) {
+        let mut doc = Document::new();
+        doc.objects = (0..4u64)
+            .map(|k| {
+                let x = k as f64 * 20.0;
+                fill(k, Vec2::new(x, 0.0), Vec2::new(x + 15.0, 15.0), 1)
+            })
+            .collect();
+        doc.next_id = 4;
+        let bar = fill(4, Vec2::new(22.0, 5.0), Vec2::new(52.0, 10.0), 2);
+        (doc, bar)
+    }
+
+    /// Past its budget an addition is plain, whatever the cache holds; with
+    /// its budget it makes the holes, and only the fills near it are read.
+    #[test]
+    fn an_addition_has_one_budget() {
+        let (doc, bar) = row();
+        let mut budget = Budget::new(u64::MAX / 4);
+        let effect = automatic(&doc, 4, &bar, &mut StitchCache::new(), &mut budget);
+        let cost = u64::MAX / 4 - budget.left();
+        assert!(matches!(effect, Ok(Found::Holes(ref at)) if at == &[1, 2]));
+        let mut warm = StitchCache::new();
+        for units in [cost - 1, cost, cost - 1] {
+            let cold = on_add_within(&doc, 4, bar.clone(), &mut StitchCache::new(), units);
+            let again = on_add_within(&doc, 4, bar.clone(), &mut warm, units);
+            assert_eq!(cold, again, "{units} units");
+            assert_eq!(
+                cold.effect == AutoEffect::None,
+                units < cost,
+                "{units} units"
+            );
+        }
+        // The fills far from the bar have no cover in the cache.
+        assert!(!warm.has_cover(ObjectId(0)) && !warm.has_cover(ObjectId(3)));
+        assert!(warm.has_cover(ObjectId(1)) && warm.has_cover(ObjectId(2)));
+    }
 }
