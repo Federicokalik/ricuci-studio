@@ -45,7 +45,7 @@ pub use pick::{NodeHit, NodePart};
 pub use stitching::{Fingerprint, StitchCache, Stitched};
 pub use transform::{MirrorAxis, TransformOp};
 
-pub use ricuci_geom::Vec2;
+pub use ricuci_geom::{Path, Seg, Vec2, Vertex, flatten};
 pub use ricuci_stitch::{FillParams, RunningParams, SatinParams, StitchError, StitchPoint};
 
 /// Colours of the blocks whose thread the file does not give, as `0xRRGGBB`.

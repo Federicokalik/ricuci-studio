@@ -71,6 +71,17 @@ impl Shape {
         })
     }
 
+    /// The curve of the shape as a polyline within `tolerance` mm (closed
+    /// shapes end on their first point): what the editor draws as the outline.
+    /// `None` with too few nodes, a non-finite node or a tolerance that is not
+    /// greater than zero.
+    #[must_use]
+    pub fn outline(&self, tolerance: f64) -> Option<Vec<Vec2>> {
+        let path = self.to_path()?;
+        let vertices = ricuci_geom::flatten(&path, tolerance)?;
+        Some(vertices.into_iter().map(|v| v.point).collect())
+    }
+
     /// The handles (towards the previous node, towards the next node) that
     /// [`Self::to_path`] uses at node `index`, relative to the node: the
     /// computed tangent of an Auto node, zero for a Corner, the user's for a
@@ -242,6 +253,20 @@ mod tests {
         assert_eq!(
             closed.handles(0),
             Some((Vec2::new(1.0, -1.0), Vec2::new(-1.0, 1.0)))
+        );
+    }
+
+    #[test]
+    fn the_outline_of_a_rectangle_is_closed() {
+        let outline = Shape::rect(Vec2::ZERO, Vec2::new(4.0, 2.0))
+            .outline(0.1)
+            .unwrap();
+        assert_eq!(outline.len(), 5);
+        assert_eq!(outline.first(), outline.last());
+        assert_eq!(Shape::default().outline(0.1), None);
+        assert_eq!(
+            Shape::rect(Vec2::ZERO, Vec2::new(4.0, 2.0)).outline(0.0),
+            None
         );
     }
 
