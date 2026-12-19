@@ -236,6 +236,11 @@ ADR 0004).
   - coperture e riquadri in `StitchCache`: il controllo non rifà le
     booleane a ogni modifica;
   - mappa densità: penetrazioni per cella da 1 mm, al massimo 2²⁰ celle.
+- **Budget di lavoro** (ADR 0018): `Work` in `ricuci-geom`, budget del
+  documento per l'esportazione e per il controllo in `ricuci-doc`; ogni
+  risultato in cache carica il costo che aveva, così punti e controllo non
+  dipendono dalla cache. Oltre il budget un oggetto resta senza punti e il
+  controllo dice «Controllo incompleto».
 - **App**: scheda Controllo (Esperto), card «Prima di ricamare» (Semplice),
   segnali numerati sul telaio, semaforo nella barra di stato, mappa densità
   (`src/panels/check.rs`, `src/density.rs`); avvisi di foro e unione con
