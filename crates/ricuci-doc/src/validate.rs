@@ -10,12 +10,16 @@
 //!   included (node + handle).
 //! - A shape has at least [`Shape::MIN_OPEN_NODES`] nodes, or
 //!   [`Shape::MIN_CLOSED_NODES`] if closed; its stitch type suits it.
+//! - More contours and knockouts only on a fill (ADR 0017): at most
+//!   [`MAX_CONTOURS`] closed contours and [`MAX_KNOCKOUTS`] knockouts, each
+//!   once, never the object itself.
 //! - Stitch parameters in the ranges below ([`stitch`]).
 //! - Texts (names, thread fields, design info) at most [`MAX_TEXT_BYTES`].
 //! - A document has unique ids, `next_id` above every id, at most
 //!   [`MAX_OBJECTS`] objects, [`MAX_NODES`] nodes and [`MAX_BLOCK_POINTS`]
 //!   block records, a hoop with finite sides in (0, 2 ·
-//!   [`MAX_COORDINATE_MM`]], and a trim distance in [0, 1000] mm.
+//!   [`MAX_COORDINATE_MM`]], a trim distance in [0, 1000] mm and an overlap
+//!   in [0, [`DocSettings::MAX_OVERLAP_MM`]] mm.
 
 use std::collections::HashSet;
 
@@ -24,7 +28,8 @@ use ricuci_stitch::{MAX_COORDINATE_MM, MIN_STEP_MM, MIN_TOLERANCE_MM};
 
 use crate::command::CommandError;
 use crate::document::{
-    Document, MAX_BLOCK_POINTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
+    DocSettings, Document, MAX_BLOCK_POINTS, MAX_CONTOURS, MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES,
+    MAX_OBJECT_NODES, MAX_OBJECTS,
 };
 use crate::machine::{DesignInfo, Thread};
 use crate::object::{NodeKind, Object, ObjectBody, Shape, StitchSpec};
@@ -34,6 +39,9 @@ pub const MAX_TEXT_BYTES: usize = 1024;
 
 /// Widest satin column, mm.
 pub const MAX_SATIN_WIDTH_MM: f64 = 50.0;
+
+/// Shortest split length of a satin stitch, mm.
+pub const MIN_SPLIT_MM: f64 = 1.0;
 
 /// Largest pull compensation and underlay inset, mm.
 pub const MAX_OFFSET_MM: f64 = 10.0;
@@ -94,7 +102,8 @@ pub fn thread(t: &Thread) -> Result<(), CommandError> {
 /// - running: `pitch` in [[`MIN_STEP_MM`], [`MAX_PITCH_MM`]], `passes` 1 or
 ///   3, `curve_tolerance` in [[`MIN_TOLERANCE_MM`], 1];
 /// - satin: `width` in [[`MIN_STEP_MM`], [`MAX_SATIN_WIDTH_MM`]], `density`
-///   in (0, 1 / [`MIN_STEP_MM`]];
+///   in (0, 1 / [`MIN_STEP_MM`]], `split_mm` absent or in
+///   [[`MIN_SPLIT_MM`], [`MAX_SATIN_WIDTH_MM`]];
 /// - fill: `density` as satin, `angle_deg` in [0, 180), `pitch` in
 ///   [[`MIN_STEP_MM`], [`MAX_PITCH_MM`]], `frequency` in [0, 1),
 ///   `pull_comp` and `underlay_inset` in [0, [`MAX_OFFSET_MM`]],
@@ -115,6 +124,9 @@ pub fn stitch(spec: &StitchSpec) -> Result<(), CommandError> {
         }
         StitchSpec::Satin(p) => {
             within("width", p.width, MIN_STEP_MM, MAX_SATIN_WIDTH_MM)?;
+            if let Some(split) = p.split_mm {
+                within("split_mm", split, MIN_SPLIT_MM, MAX_SATIN_WIDTH_MM)?;
+            }
             positive_at_most("density", p.density, max_density)
         }
         StitchSpec::Fill(p) => {
@@ -191,10 +203,34 @@ pub fn object(o: &Object) -> Result<(), CommandError> {
         ObjectBody::Shape {
             shape: s,
             stitch: spec,
+            contours,
+            knockouts,
         } => {
             shape(s)?;
             if !spec.allowed_on(s.closed) {
                 return Err(CommandError::StitchNotAllowed(o.id));
+            }
+            let fill = matches!(spec, StitchSpec::Fill(_));
+            if !fill && (!contours.is_empty() || !knockouts.is_empty()) {
+                return Err(CommandError::StitchNotAllowed(o.id));
+            }
+            if contours.len() > MAX_CONTOURS {
+                return Err(CommandError::InvalidParameter("contours"));
+            }
+            for contour in contours {
+                if !contour.shape.closed {
+                    return Err(CommandError::InvalidParameter("contours"));
+                }
+                shape(&contour.shape)?;
+            }
+            if knockouts.len() > MAX_KNOCKOUTS {
+                return Err(CommandError::InvalidParameter("knockouts"));
+            }
+            let mut seen = HashSet::with_capacity(knockouts.len());
+            for id in knockouts {
+                if *id == o.id || !seen.insert(*id) {
+                    return Err(CommandError::InvalidParameter("knockouts"));
+                }
             }
             stitch(spec)
         }
@@ -211,6 +247,17 @@ pub fn object(o: &Object) -> Result<(), CommandError> {
             color_change_at.map_or(Ok(()), point)
         }
     }
+}
+
+/// Document settings: a trim distance in [0, 1000] mm and an overlap in
+/// [0, [`DocSettings::MAX_OVERLAP_MM`]] mm.
+///
+/// # Errors
+///
+/// [`CommandError::InvalidParameter`] naming the field.
+pub fn settings(s: &DocSettings) -> Result<(), CommandError> {
+    within("trim_jump_mm", s.trim_jump_mm, 0.0, 1000.0)?;
+    within("overlap_mm", s.overlap_mm, 0.0, DocSettings::MAX_OVERLAP_MM)
 }
 
 fn info(i: &DesignInfo) -> Result<(), CommandError> {
@@ -262,7 +309,7 @@ pub fn document(doc: &Document) -> Result<(), CommandError> {
         2.0 * MAX_COORDINATE_MM,
     )?;
     optional_text(doc.hoop.name.as_ref())?;
-    within("trim_jump_mm", doc.settings.trim_jump_mm, 0.0, 1000.0)?;
+    settings(&doc.settings)?;
     info(&doc.info)
 }
 
@@ -278,8 +325,8 @@ mod tests {
             id: ObjectId(id),
             name: "q".into(),
             thread: Some(Thread::rgb(0x0012_3456)),
-            body: ObjectBody::Shape {
-                shape: Shape {
+            body: ObjectBody::shape(
+                Shape {
                     nodes: vec![
                         corner(0.0, 0.0),
                         corner(0.0, 1.0),
@@ -288,8 +335,8 @@ mod tests {
                     ],
                     closed: true,
                 },
-                stitch: StitchSpec::default_for(StitchKind::Fill),
-            },
+                StitchSpec::default_for(StitchKind::Fill),
+            ),
         }
     }
 

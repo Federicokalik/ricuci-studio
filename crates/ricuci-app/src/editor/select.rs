@@ -397,6 +397,7 @@ pub(crate) fn interact(
         {
             editor.set_selected_node(Some(NodeRef {
                 object: id,
+                contour: None,
                 index: hit.index,
             }));
             return true;

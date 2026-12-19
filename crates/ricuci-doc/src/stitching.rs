@@ -8,7 +8,7 @@
 //!   shape and stitch parameters. A changed fingerprint regenerates; one
 //!   entry per object.
 //! - Generation calls `ricuci_stitch::{running, satin_line, fill}` on
-//!   `Shape::to_path()` (a fill on `Region { outer: path }`).
+//!   `Shape::to_path()` (a fill on `Region::new(path)`).
 //! - A shape that cannot be stitched keeps its error: the app shows it and the
 //!   export skips the object.
 //! - Deterministic: the same shape and parameters give the same stitches.
@@ -18,7 +18,7 @@ use std::{collections::HashMap, sync::Arc};
 use ricuci_stitch::{FillParams, RunningParams, SatinParams, StitchError, StitchPoint};
 
 use crate::document::Document;
-use crate::object::{NodeKind, ObjectId, Shape, StitchSpec};
+use crate::object::{NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec};
 
 /// FNV-1a 64-bit fingerprint of a shape and its stitch parameters: every
 /// `f64` by its bits, every enum by its index, in field order.
@@ -72,11 +72,17 @@ impl Fingerprint {
                 density,
                 underlay,
                 half_stitch,
+                split_mm,
             }) => {
                 add(&[1]);
                 add(&width.to_bits().to_le_bytes());
                 add(&density.to_bits().to_le_bytes());
                 add(&[u8::from(underlay), u8::from(half_stitch)]);
+                // Nothing for `None`: the fingerprints of the P5 stay.
+                if let Some(split) = split_mm {
+                    add(&[1]);
+                    add(&split.to_bits().to_le_bytes());
+                }
             }
             StitchSpec::Fill(FillParams {
                 density,
@@ -118,9 +124,35 @@ impl StitchCache {
         Self::default()
     }
 
-    /// The stitches of the shape object `id`, generated if its fingerprint
-    /// changed.
-    pub fn stitches(&mut self, id: ObjectId, shape: &Shape, stitch: &StitchSpec) -> Stitched {
+    /// The stitches of the shape `object` of `doc` (ADR 0017, point 4):
+    ///
+    /// - without more contours and knockouts, [`Self::shape_stitches`]: the
+    ///   path of the P5, with its curves;
+    /// - otherwise the sewn area ([`Document::sewn_area`]), piece by piece,
+    ///   with the area in the key (slice D of the P6);
+    /// - a stitch block has no generated stitches: [`StitchError::EmptyGeometry`].
+    ///
+    /// [`Document::sewn_area`]: crate::Document::sewn_area
+    pub fn stitches(&mut self, doc: &Document, object: &Object) -> Stitched {
+        let _ = doc;
+        match &object.body {
+            ObjectBody::Shape {
+                shape,
+                stitch,
+                contours,
+                knockouts,
+            } if contours.is_empty() && knockouts.is_empty() => {
+                self.shape_stitches(object.id, shape, stitch)
+            }
+            // Slice D of the P6: stitches of the sewn area.
+            ObjectBody::Shape { .. } => Err(StitchError::ConcaveRegion),
+            ObjectBody::StitchBlock { .. } => Err(StitchError::EmptyGeometry),
+        }
+    }
+
+    /// The stitches of the plain shape object `id` (its main contour only),
+    /// generated if its fingerprint changed.
+    pub fn shape_stitches(&mut self, id: ObjectId, shape: &Shape, stitch: &StitchSpec) -> Stitched {
         let fingerprint = Fingerprint::of(shape, stitch);
         if let Some((old, result)) = self.entries.get(&id)
             && *old == fingerprint
@@ -133,9 +165,7 @@ impl StitchCache {
             .and_then(|path| match stitch {
                 StitchSpec::Running(p) => ricuci_stitch::running(&path, p),
                 StitchSpec::Satin(p) => ricuci_stitch::satin_line(&path, p),
-                StitchSpec::Fill(p) => {
-                    ricuci_stitch::fill(&ricuci_stitch::Region { outer: path }, p)
-                }
+                StitchSpec::Fill(p) => ricuci_stitch::fill(&ricuci_stitch::Region::new(path), p),
             })
             .map(Arc::from);
         self.entries.insert(id, (fingerprint, result.clone()));
@@ -171,11 +201,11 @@ mod tests {
         let mut cache = StitchCache::new();
         let mut shape = Shape::rect(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0));
         let stitch = StitchSpec::Running(RunningParams::default());
-        let a = cache.stitches(ObjectId(1), &shape, &stitch).unwrap();
-        let b = cache.stitches(ObjectId(1), &shape, &stitch).unwrap();
+        let a = cache.shape_stitches(ObjectId(1), &shape, &stitch).unwrap();
+        let b = cache.shape_stitches(ObjectId(1), &shape, &stitch).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         shape.nodes[0].pos.x += 1.0;
-        let c = cache.stitches(ObjectId(1), &shape, &stitch).unwrap();
+        let c = cache.shape_stitches(ObjectId(1), &shape, &stitch).unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
         assert_eq!(cache.len(), 1);
         cache.retain(&Document::new());
@@ -234,11 +264,11 @@ mod tests {
         });
         let mut cache = StitchCache::new();
         assert_eq!(
-            cache.stitches(ObjectId(2), &shape, &stitch),
+            cache.shape_stitches(ObjectId(2), &shape, &stitch),
             Err(StitchError::ConcaveRegion)
         );
         assert_eq!(
-            cache.stitches(ObjectId(2), &shape, &stitch),
+            cache.shape_stitches(ObjectId(2), &shape, &stitch),
             Err(StitchError::ConcaveRegion)
         );
         assert_eq!(cache.len(), 1);

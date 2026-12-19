@@ -153,6 +153,10 @@ pub struct SatinParams {
     pub underlay: bool,
     /// Half stitches near sharp corners (on).
     pub half_stitch: bool,
+    /// A cover stitch longer than this, mm, gets a penetration in the middle,
+    /// staggered on alternate stitches (ADR 0017, point 6). `None` (default):
+    /// no split, the stitches of the P2.
+    pub split_mm: Option<f64>,
 }
 
 impl Default for SatinParams {
@@ -162,6 +166,7 @@ impl Default for SatinParams {
             density: 4.5,
             underlay: true,
             half_stitch: true,
+            split_mm: None,
         }
     }
 }
@@ -459,9 +464,7 @@ mod tests {
             satin_line(&rect(30.0, 20.0), &dense),
             Err(StitchError::InvalidParameter { name: "density" })
         );
-        let region = Region {
-            outer: rect(30.0, 20.0),
-        };
+        let region = Region::new(rect(30.0, 20.0));
         let fine = FillParams {
             pitch: 0.01,
             ..FillParams::default()
@@ -507,9 +510,7 @@ mod tests {
             Err(StitchError::TooLarge)
         );
         // 1.5 m × 1.5 m at the finest settings: about 500 million stitches.
-        let region = Region {
-            outer: rect(1_500.0, 1_500.0),
-        };
+        let region = Region::new(rect(1_500.0, 1_500.0));
         let finest = FillParams {
             density: 10.0,
             pitch: 0.1,

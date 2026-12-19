@@ -153,7 +153,7 @@ fn draw_line_clicks(
 
 fn shape_of(editor: &Editor, index: usize) -> (Shape, StitchSpec) {
     match &editor.document().objects[index].body {
-        ObjectBody::Shape { shape, stitch } => (shape.clone(), *stitch),
+        ObjectBody::Shape { shape, stitch, .. } => (shape.clone(), *stitch),
         _ => panic!("object {index} is not a shape"),
     }
 }
@@ -605,6 +605,7 @@ fn nodes_tool_moves_a_node_and_drags_a_handle_into_a_curve() {
         harness.state().editor().selected_node(),
         Some(NodeRef {
             object: id,
+            contour: None,
             index: 1
         })
     );
@@ -672,6 +673,7 @@ fn nodes_tool_moves_a_node_and_drags_a_handle_into_a_curve() {
         harness.state().editor().selected_node(),
         Some(NodeRef {
             object: id,
+            contour: None,
             index: 1
         })
     );

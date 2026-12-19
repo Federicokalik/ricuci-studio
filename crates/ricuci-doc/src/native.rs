@@ -124,7 +124,8 @@ pub fn load(bytes: &[u8]) -> Result<Document, NativeError> {
 use crate::document::{DocSettings, HoopSize};
 use crate::machine::{DesignInfo, Thread};
 use crate::object::{
-    BlockKind, BlockPoint, Node, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec,
+    BlockKind, BlockPoint, Contour, ContourRole, Node, NodeKind, Object, ObjectBody, ObjectId,
+    Shape, StitchSpec,
 };
 use ricuci_stitch::{FillParams, RunningParams, SatinParams, Vec2};
 use serde::{Deserialize, Serialize};
@@ -163,11 +164,27 @@ enum BodyFile {
     Shape {
         shape: ShapeFile,
         stitch: StitchFile,
+        // P6 (ADR 0017): absent in the files of the P5 and when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        contours: Vec<ContourFile>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        knockouts: Vec<u64>,
     },
     StitchBlock {
         points: Vec<PointFile>,
         color_change_at: Option<VecFile>,
     },
+}
+#[derive(Serialize, Deserialize)]
+struct ContourFile {
+    shape: ShapeFile,
+    role: ContourRoleFile,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ContourRoleFile {
+    Add,
+    Cut,
 }
 #[derive(Serialize, Deserialize)]
 struct ShapeFile {
@@ -277,11 +294,25 @@ impl From<InfoFile> for DesignInfo {
 #[derive(Serialize, Deserialize)]
 struct SettingsFile {
     trim_jump_mm: f64,
+    // P6 (ADR 0017): a file of the P5 has the default overlap and the
+    // automatic holes and merges off.
+    #[serde(default = "default_overlap_mm")]
+    overlap_mm: f64,
+    #[serde(default)]
+    auto_holes: bool,
+    #[serde(default)]
+    auto_merge: bool,
+}
+fn default_overlap_mm() -> f64 {
+    DocSettings::default().overlap_mm
 }
 impl From<DocSettings> for SettingsFile {
     fn from(v: DocSettings) -> Self {
         Self {
             trim_jump_mm: v.trim_jump_mm,
+            overlap_mm: v.overlap_mm,
+            auto_holes: v.auto_holes,
+            auto_merge: v.auto_merge,
         }
     }
 }
@@ -289,6 +320,9 @@ impl From<SettingsFile> for DocSettings {
     fn from(v: SettingsFile) -> Self {
         Self {
             trim_jump_mm: v.trim_jump_mm,
+            overlap_mm: v.overlap_mm,
+            auto_holes: v.auto_holes,
+            auto_merge: v.auto_merge,
         }
     }
 }
@@ -358,6 +392,9 @@ struct SatinFile {
     density: f64,
     underlay: bool,
     half_stitch: bool,
+    // P6 (ADR 0017): absent in the files of the P5 and when off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split_mm: Option<f64>,
 }
 impl From<SatinParams> for SatinFile {
     fn from(v: SatinParams) -> Self {
@@ -366,6 +403,7 @@ impl From<SatinParams> for SatinFile {
             density: v.density,
             underlay: v.underlay,
             half_stitch: v.half_stitch,
+            split_mm: v.split_mm,
         }
     }
 }
@@ -376,6 +414,7 @@ impl From<SatinFile> for SatinParams {
             density: v.density,
             underlay: v.underlay,
             half_stitch: v.half_stitch,
+            split_mm: v.split_mm,
         }
     }
 }
@@ -459,9 +498,16 @@ impl From<Object> for ObjectFile {
             name: o.name,
             thread: o.thread.map(Into::into),
             body: match o.body {
-                ObjectBody::Shape { shape, stitch } => BodyFile::Shape {
+                ObjectBody::Shape {
+                    shape,
+                    stitch,
+                    contours,
+                    knockouts,
+                } => BodyFile::Shape {
                     shape: shape.into(),
                     stitch: stitch.into(),
+                    contours: contours.into_iter().map(Into::into).collect(),
+                    knockouts: knockouts.into_iter().map(|id| id.0).collect(),
                 },
                 ObjectBody::StitchBlock {
                     points,
@@ -481,9 +527,16 @@ impl From<ObjectFile> for Object {
             name: o.name,
             thread: o.thread.map(Into::into),
             body: match o.body {
-                BodyFile::Shape { shape, stitch } => ObjectBody::Shape {
+                BodyFile::Shape {
+                    shape,
+                    stitch,
+                    contours,
+                    knockouts,
+                } => ObjectBody::Shape {
                     shape: shape.into(),
                     stitch: stitch.into(),
+                    contours: contours.into_iter().map(Into::into).collect(),
+                    knockouts: knockouts.into_iter().map(ObjectId).collect(),
                 },
                 BodyFile::StitchBlock {
                     points,
@@ -492,6 +545,28 @@ impl From<ObjectFile> for Object {
                     points: points.into_iter().map(Into::into).collect(),
                     color_change_at: color_change_at.map(Into::into),
                 },
+            },
+        }
+    }
+}
+impl From<Contour> for ContourFile {
+    fn from(c: Contour) -> Self {
+        Self {
+            shape: c.shape.into(),
+            role: match c.role {
+                ContourRole::Add => ContourRoleFile::Add,
+                ContourRole::Cut => ContourRoleFile::Cut,
+            },
+        }
+    }
+}
+impl From<ContourFile> for Contour {
+    fn from(c: ContourFile) -> Self {
+        Self {
+            shape: c.shape.into(),
+            role: match c.role {
+                ContourRoleFile::Add => ContourRole::Add,
+                ContourRoleFile::Cut => ContourRole::Cut,
             },
         }
     }

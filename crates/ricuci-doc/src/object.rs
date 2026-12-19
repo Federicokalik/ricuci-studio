@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Objects of the document (ADR 0013): vector shapes with their stitch
-//! parameters, and stitch blocks imported from machine files.
+//! parameters, and stitch blocks imported from machine files. A fill shape
+//! can have more contours and holes linked to the objects above it
+//! (ADR 0017).
 //!
 //! Units: millimetres, `f64`, y pointing **up** (ADR 0006).
 
@@ -34,10 +36,18 @@ pub struct Object {
 pub enum ObjectBody {
     /// A vector shape stitched with its parameters.
     Shape {
-        /// Geometry.
+        /// Geometry: the main contour.
         shape: Shape,
         /// Stitch type and parameters.
         stitch: StitchSpec,
+        /// More closed contours, added to the shape or cut from it
+        /// (ADR 0017, point 1). Only on a fill; empty otherwise.
+        contours: Vec<Contour>,
+        /// Objects above this one whose cover, shrunk by
+        /// [`crate::DocSettings::overlap_mm`], is cut from this fill
+        /// (ADR 0017, point 2). Only on a fill; ids of missing objects, or of
+        /// objects that are not above, are ignored.
+        knockouts: Vec<ObjectId>,
     },
     /// Stitches read from a machine file, one block per colour block.
     StitchBlock {
@@ -48,6 +58,52 @@ pub enum ObjectBody {
         /// first block.
         color_change_at: Option<Vec2>,
     },
+}
+
+impl Object {
+    /// Nodes of the shape and of its more contours; 0 for a stitch block.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        match &self.body {
+            ObjectBody::Shape {
+                shape, contours, ..
+            } => contours.iter().fold(shape.nodes.len(), |n, c| {
+                n.saturating_add(c.shape.nodes.len())
+            }),
+            ObjectBody::StitchBlock { .. } => 0,
+        }
+    }
+}
+
+impl ObjectBody {
+    /// A shape with no more contours and no knockouts.
+    #[must_use]
+    pub const fn shape(shape: Shape, stitch: StitchSpec) -> Self {
+        Self::Shape {
+            shape,
+            stitch,
+            contours: Vec::new(),
+            knockouts: Vec::new(),
+        }
+    }
+}
+
+/// One more contour of a fill shape (ADR 0017, point 1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Contour {
+    /// The contour; it must be closed.
+    pub shape: Shape,
+    /// Added to the cover or cut from it.
+    pub role: ContourRole,
+}
+
+/// What a [`Contour`] does to the cover of its object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContourRole {
+    /// Joined to the cover (Unisci, automatic merge).
+    Add,
+    /// Cut from the cover (Sottrai, the hole of a ring).
+    Cut,
 }
 
 /// One record of a stitch block.

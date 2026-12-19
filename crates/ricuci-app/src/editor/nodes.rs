@@ -46,7 +46,11 @@ pub(crate) fn start_node_drag(
         };
         (shape.nodes.clone(), shape.closed, node.pos)
     };
-    editor.set_selected_node(Some(NodeRef { object: id, index }));
+    editor.set_selected_node(Some(NodeRef {
+        object: id,
+        contour: None,
+        index,
+    }));
     let mut gesture = Gesture {
         kind: GestureKind::NodeDrag {
             id,
@@ -89,7 +93,11 @@ pub(crate) fn start_handle_drag(
         }
         (shape.nodes.clone(), shape.closed, handles)
     };
-    editor.set_selected_node(Some(NodeRef { object: id, index }));
+    editor.set_selected_node(Some(NodeRef {
+        object: id,
+        contour: None,
+        index,
+    }));
     let mut gesture = Gesture {
         kind: GestureKind::HandleDrag {
             id,
@@ -227,7 +235,7 @@ pub(crate) fn delete_selected_node(editor: &mut Editor) -> bool {
     if editor.in_preview() {
         return false;
     }
-    let Some(NodeRef { object, index }) = editor.selected_node() else {
+    let Some(NodeRef { object, index, .. }) = editor.selected_node() else {
         return false;
     };
     let (nodes, closed) = {
@@ -316,6 +324,7 @@ pub(crate) fn interact(
         {
             editor.set_selected_node(Some(NodeRef {
                 object: id,
+                contour: None,
                 index: hit.index,
             }));
             return true;

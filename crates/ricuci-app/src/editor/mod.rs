@@ -14,6 +14,11 @@
 //!   stitches in the cache: only the changed ones are generated again.
 //! - **Selection** is a list of object ids in the order the user picked them.
 //!   Commands that remove objects drop them from the selection.
+//! - **Sewing check** (P6, ADR 0017): [`Editor::refresh`] also runs the check;
+//!   [`Editor::issues`] gives its findings, [`Editor::fix`] and
+//!   [`Editor::fix_all`] apply the corrections as one step each.
+//! - **New objects** go through [`Editor::add_object`], which applies the
+//!   automatic holes and merges of the settings in the same step.
 
 pub mod draw;
 pub mod measure;
@@ -26,9 +31,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ricuci_doc::auto::{self, AutoEffect};
+use ricuci_doc::check::{self, Issue};
+use ricuci_doc::density::DensityGrid;
 use ricuci_doc::{
-    Command, CommandError, CommandKind, Document, History, MachineOutput, ObjectId, StitchCache,
-    StitchError, Thread,
+    Command, CommandError, CommandKind, DocSettings, Document, History, MachineOutput, Object,
+    ObjectId, StitchCache, StitchError, Thread,
 };
 use ricuci_formats::Format;
 
@@ -116,6 +124,24 @@ pub enum ShapeKind {
     Ellipse,
     /// Regular convex polygon.
     Polygon,
+    /// Heart (concave, P6).
+    Heart,
+    /// Five-pointed star (concave, P6).
+    Star,
+    /// Ring: an ellipse with a hole of half its size (P6, ADR 0017).
+    Ring,
+}
+
+impl ShapeKind {
+    /// Every shape, in the order of the tool bar.
+    pub const ALL: [Self; 6] = [
+        Self::Rectangle,
+        Self::Ellipse,
+        Self::Polygon,
+        Self::Heart,
+        Self::Star,
+        Self::Ring,
+    ];
 }
 
 /// One node of one shape.
@@ -123,6 +149,9 @@ pub enum ShapeKind {
 pub struct NodeRef {
     /// The shape object.
     pub object: ObjectId,
+    /// The contour: `None` for the main shape, `Some(i)` for its more
+    /// contour `i` (ADR 0017, point 1).
+    pub contour: Option<usize>,
     /// Index of the node.
     pub index: usize,
 }
@@ -161,6 +190,10 @@ pub struct Editor {
     /// and the status bar count them).
     stitches: HashMap<ObjectId, usize>,
     mesh: Arc<StitchMesh>,
+    /// Findings of the sewing check, as of the last refresh.
+    issues: Vec<Issue>,
+    /// Density map and the generation it was built for.
+    density: Option<(u64, Arc<DensityGrid>)>,
 }
 
 impl Default for Editor {
@@ -202,6 +235,8 @@ impl Editor {
             errors: HashMap::new(),
             stitches: HashMap::new(),
             mesh: Arc::default(),
+            issues: Vec::new(),
+            density: None,
         };
         editor.refresh();
         editor
@@ -415,9 +450,80 @@ impl Editor {
                 (span.id, count)
             })
             .collect();
+        self.issues = check::check(&self.doc, &output);
         self.output = Arc::new(output);
         self.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Findings of the sewing check, as of the last refresh, in the order of
+    /// `ricuci_doc::check` (errors first).
+    #[must_use]
+    pub fn issues(&self) -> &[Issue] {
+        &self.issues
+    }
+
+    /// Applies the correction of `issue` as one step («Correzione»).
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Empty`] for an issue without a correction; the error of
+    /// the command otherwise. Nothing changes on error.
+    pub fn fix(&mut self, issue: &Issue) -> Result<(), CommandError> {
+        let fix = issue.fix.clone().ok_or(CommandError::Empty)?;
+        self.execute_as(fix, CommandKind::Fix)
+    }
+
+    /// Applies every correction that applies as one step («Correggi tutto»).
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Empty`] when no correction applies.
+    pub fn fix_all(&mut self) -> Result<(), CommandError> {
+        let command = check::fix_all(&self.doc, &self.issues).ok_or(CommandError::Empty)?;
+        self.execute_as(command, CommandKind::FixAll)
+    }
+
+    /// The density map of the current design (cells of
+    /// [`ricuci_doc::density::DENSITY_CELL_MM`]), built once per generation.
+    pub fn density(&mut self) -> Arc<DensityGrid> {
+        if let Some((generation, grid)) = &self.density
+            && *generation == self.generation
+        {
+            return Arc::clone(grid);
+        }
+        let grid = Arc::new(ricuci_doc::density::density_grid(
+            &self.output.design,
+            ricuci_doc::density::DENSITY_CELL_MM,
+        ));
+        self.density = Some((self.generation, Arc::clone(&grid)));
+        grid
+    }
+
+    /// Changes the document settings (the switches of the check) as one step.
+    ///
+    /// # Errors
+    ///
+    /// The error of the command; nothing changes.
+    pub fn set_settings(&mut self, settings: DocSettings) -> Result<(), CommandError> {
+        self.execute_as(Command::SetSettings { settings }, CommandKind::Settings)
+    }
+
+    /// Adds `object` at the end of the sewing order with the automatic holes
+    /// or merge of the settings, as one step (ADR 0017, point 3). Returns what
+    /// happened, for the message with «Annulla».
+    ///
+    /// # Errors
+    ///
+    /// The error of the command; nothing changes.
+    pub fn add_object(&mut self, object: Object) -> Result<AutoEffect, CommandError> {
+        let addition = auto::on_add(&self.doc, self.doc.objects.len(), object);
+        let kind = match addition.effect {
+            AutoEffect::Merged { .. } => CommandKind::Merge,
+            AutoEffect::None | AutoEffect::Holes { .. } => CommandKind::Add,
+        };
+        self.execute_as(addition.command, kind)?;
+        Ok(addition.effect)
     }
 
     /// Generation of the current mesh: changes at every rebuild.
@@ -521,6 +627,8 @@ mod tests {
                     body: ObjectBody::Shape {
                         shape,
                         stitch: StitchSpec::default_for(StitchKind::Fill),
+                        contours: Vec::new(),
+                        knockouts: Vec::new(),
                     },
                 }
             })
@@ -532,6 +640,54 @@ mod tests {
         let total: usize = ids.iter().map(|&id| editor.stitch_count(id)).sum();
         assert!(editor.stitch_count(ids[0]) > 0);
         assert_eq!(total, editor.mesh().stats.stitches);
+    }
+
+    #[test]
+    fn issues_are_checked_and_fixed_in_one_step() {
+        use ricuci_doc::check::Rule;
+        use ricuci_doc::{Node, NodeKind, ObjectBody, SatinParams, Shape, StitchSpec, Vec2};
+        let mut editor = Editor::new();
+        let id = editor.document().new_ids(1)[0];
+        let line = Shape {
+            nodes: vec![
+                Node::new(Vec2::new(-20.0, 0.0), NodeKind::Corner),
+                Node::new(Vec2::new(20.0, 0.0), NodeKind::Corner),
+            ],
+            closed: false,
+        };
+        let wide = StitchSpec::Satin(SatinParams {
+            width: 8.0,
+            ..SatinParams::default()
+        });
+        let object = Object {
+            id,
+            name: "colonna".into(),
+            thread: None,
+            body: ObjectBody::shape(line, wide),
+        };
+        assert_eq!(editor.add_object(object), Ok(AutoEffect::None));
+        editor.refresh();
+        assert_eq!(editor.issues().len(), 1);
+        assert_eq!(editor.issues()[0].rule(), Rule::WideSatin);
+        let issue = editor.issues()[0].clone();
+        editor.fix(&issue).unwrap();
+        editor.refresh();
+        assert!(editor.issues().is_empty());
+        assert_eq!(editor.undo(), Some(CommandKind::Fix));
+        editor.refresh();
+        assert_eq!(editor.issues().len(), 1);
+        editor.fix_all().unwrap();
+        assert_eq!(editor.undo_kind(), Some(CommandKind::FixAll));
+        editor.refresh();
+        assert_eq!(editor.fix_all(), Err(CommandError::Empty));
+
+        let settings = DocSettings {
+            auto_holes: false,
+            ..editor.document().settings
+        };
+        editor.set_settings(settings).unwrap();
+        assert!(!editor.document().settings.auto_holes);
+        assert!(editor.density().counts.is_empty() || editor.density().cell_mm > 0.0);
     }
 
     #[test]

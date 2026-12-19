@@ -9,8 +9,8 @@
 
 use eframe::egui::{Modifiers, Rect};
 use ricuci_doc::{
-    Command, CommandKind, Node, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchKind,
-    StitchSpec, Thread, Vec2 as ModelVec2,
+    Command, CommandKind, Contour, ContourRole, Node, NodeKind, Object, ObjectBody, ObjectId,
+    Shape, StitchKind, StitchSpec, Thread, Vec2 as ModelVec2,
 };
 
 use crate::camera::Camera;
@@ -118,6 +118,9 @@ fn shape_name(kind: ToolShapeKind, id: ObjectId) -> String {
         ToolShapeKind::Rectangle => tr_args("object.rectangle", &[("n", &n)]),
         ToolShapeKind::Ellipse => tr_args("object.ellipse", &[("n", &n)]),
         ToolShapeKind::Polygon => tr_args("object.polygon", &[("n", &n)]),
+        ToolShapeKind::Heart => tr_args("object.heart", &[("n", &n)]),
+        ToolShapeKind::Star => tr_args("object.star", &[("n", &n)]),
+        ToolShapeKind::Ring => tr_args("object.ring", &[("n", &n)]),
     }
 }
 
@@ -164,6 +167,8 @@ fn drawing_command(
                     closed: drawing.closed,
                 },
                 stitch: drawing.stitch,
+                contours: Vec::new(),
+                knockouts: Vec::new(),
             },
         }],
     })
@@ -370,8 +375,10 @@ pub(crate) fn shape_from_drag(
             let max = ModelVec2::new(center.x + rx, center.y + ry);
             Shape::rect(min, max)
         }
-        ToolShapeKind::Ellipse => Shape::ellipse(center, rx, ry),
+        ToolShapeKind::Ellipse | ToolShapeKind::Ring => Shape::ellipse(center, rx, ry),
         ToolShapeKind::Polygon => Shape::polygon(center, rx, ry, sides),
+        ToolShapeKind::Heart => Shape::heart(center, rx, ry),
+        ToolShapeKind::Star => Shape::star(center, rx, ry, STAR_POINTS, STAR_INNER),
     }
 }
 
@@ -382,9 +389,54 @@ fn shape_default(kind: ToolShapeKind, sides: u8, center: ModelVec2) -> Shape {
             let half = ModelVec2::new(15.0, 10.0);
             Shape::rect(center - half, center + half)
         }
-        ToolShapeKind::Ellipse => Shape::ellipse(center, 15.0, 15.0),
+        ToolShapeKind::Ellipse | ToolShapeKind::Ring => Shape::ellipse(center, 15.0, 15.0),
         ToolShapeKind::Polygon => Shape::polygon(center, 15.0, 15.0, sides),
+        ToolShapeKind::Heart => Shape::heart(center, 15.0, 13.5),
+        ToolShapeKind::Star => Shape::star(center, 15.0, 15.0, STAR_POINTS, STAR_INNER),
     }
+}
+
+/// Points of the star of the Shapes tool.
+const STAR_POINTS: u8 = 5;
+
+/// Inner radius of the star of the Shapes tool, relative to the outer one.
+const STAR_INNER: f64 = 0.4;
+
+/// Hole of the ring of the Shapes tool, relative to its radii.
+const RING_HOLE: f64 = 0.5;
+
+/// The body of a new shape of the Shapes tool: a fill, and for a ring the
+/// hole as a `Cut` contour of half the radii (ADR 0017, point 1).
+fn shape_body(kind: ToolShapeKind, shape: Shape) -> ObjectBody {
+    let contours = if kind == ToolShapeKind::Ring {
+        ring_hole(&shape).into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    ObjectBody::Shape {
+        shape,
+        stitch: StitchSpec::default_for(StitchKind::Fill),
+        contours,
+        knockouts: Vec::new(),
+    }
+}
+
+/// The hole of a ring whose outer shape is the ellipse `outer` (nodes left,
+/// top, right, bottom, as `Shape::ellipse` makes them).
+fn ring_hole(outer: &Shape) -> Option<Contour> {
+    let [left, top, right, bottom] = outer.nodes.as_slice() else {
+        return None;
+    };
+    let center = ModelVec2::new(
+        (left.pos.x + right.pos.x) / 2.0,
+        (top.pos.y + bottom.pos.y) / 2.0,
+    );
+    let rx = (right.pos.x - left.pos.x) / 2.0 * RING_HOLE;
+    let ry = (top.pos.y - bottom.pos.y) / 2.0 * RING_HOLE;
+    (rx > 0.0 && ry > 0.0).then(|| Contour {
+        shape: Shape::ellipse(center, rx, ry),
+        role: ContourRole::Cut,
+    })
 }
 
 /// The command that adds the dragged shape.
@@ -395,10 +447,7 @@ fn shape_command(drag: &ShapeDrag) -> Command {
             id: drag.id,
             name: drag.name.clone(),
             thread: Some(drag.thread.clone()),
-            body: ObjectBody::Shape {
-                shape: drag.shape.clone(),
-                stitch: StitchSpec::default_for(StitchKind::Fill),
-            },
+            body: shape_body(drag.kind, drag.shape.clone()),
         }],
     }
 }
@@ -431,10 +480,7 @@ fn place_default_shape(editor: &mut Editor, state: &mut ToolState, center: Model
         id,
         name: shape_name(kind, id),
         thread: Some(editor.new_thread.clone()),
-        body: ObjectBody::Shape {
-            shape: shape_default(kind, sides, center),
-            stitch: StitchSpec::default_for(StitchKind::Fill),
-        },
+        body: shape_body(kind, shape_default(kind, sides, center)),
     };
     let command = Command::AddObjects {
         index: editor.document().objects.len(),

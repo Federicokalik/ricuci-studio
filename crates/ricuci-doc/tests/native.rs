@@ -6,8 +6,8 @@
 
 use ricuci_doc::native::{self, MAX_FILE_BYTES, NativeError, SaveMeta};
 use ricuci_doc::{
-    BlockKind, BlockPoint, Document, FillParams, HoopSize, Node, NodeKind, Object, ObjectBody,
-    ObjectId, SatinParams, Shape, StitchSpec, Thread, Vec2,
+    BlockKind, BlockPoint, Contour, ContourRole, DocSettings, Document, FillParams, HoopSize, Node,
+    NodeKind, Object, ObjectBody, ObjectId, SatinParams, Shape, StitchSpec, Thread, Vec2,
 };
 
 fn meta() -> SaveMeta {
@@ -60,6 +60,8 @@ fn sample() -> Document {
                     pull_comp: 0.2,
                     ..FillParams::default()
                 }),
+                contours: Vec::new(),
+                knockouts: Vec::new(),
             },
         },
         Object {
@@ -79,6 +81,8 @@ fn sample() -> Document {
                     half_stitch: false,
                     ..SatinParams::default()
                 }),
+                contours: Vec::new(),
+                knockouts: Vec::new(),
             },
         },
         Object {
@@ -219,4 +223,75 @@ fn all_stitch_variants_round_trip() {
         native::load(&native::save(&doc, &meta()).unwrap()).unwrap(),
         doc
     );
+}
+
+/// P6 (ADR 0017): contours, knockouts, settings and the satin split go save →
+/// open without losses; a file of the P5 opens with the automatic holes and
+/// merges off and the default overlap.
+#[test]
+fn p6_fields_round_trip_and_p5_files_still_open() {
+    let mut doc = sample();
+    let fill = doc
+        .objects
+        .iter()
+        .position(|o| {
+            matches!(
+                o.body,
+                ObjectBody::Shape {
+                    stitch: StitchSpec::Fill(_),
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let other = doc.objects[(fill + 1) % doc.objects.len()].id;
+    if let ObjectBody::Shape {
+        contours,
+        knockouts,
+        ..
+    } = &mut doc.objects[fill].body
+    {
+        contours.push(Contour {
+            shape: Shape::ellipse(Vec2::new(1.25, -0.1), 0.3, 0.7),
+            role: ContourRole::Cut,
+        });
+        contours.push(Contour {
+            shape: Shape::star(Vec2::new(4.0, 4.0), 2.0, 2.0, 5, 0.4),
+            role: ContourRole::Add,
+        });
+        knockouts.push(other);
+    }
+    for object in &mut doc.objects {
+        if let ObjectBody::Shape {
+            stitch: StitchSpec::Satin(p),
+            ..
+        } = &mut object.body
+        {
+            p.split_mm = Some(7.25);
+        }
+    }
+    doc.settings = DocSettings {
+        overlap_mm: 0.55,
+        auto_holes: false,
+        auto_merge: true,
+        ..DocSettings::default()
+    };
+    let bytes = native::save(&doc, &meta()).unwrap();
+    let back = native::load(&bytes).unwrap();
+    assert_eq!(back, doc);
+    assert_eq!(native::save(&back, &meta()).unwrap(), bytes);
+
+    // The same file as the P5 wrote it: no P6 fields.
+    let mut plain = sample();
+    plain.settings = DocSettings::default();
+    let text = String::from_utf8(native::save(&plain, &meta()).unwrap()).unwrap();
+    let p5 = text.replace(
+        r#","overlap_mm":0.4,"auto_holes":true,"auto_merge":true"#,
+        "",
+    );
+    assert_ne!(p5, text, "the P6 settings are in the file");
+    assert!(!p5.contains("contours") && !p5.contains("split_mm"));
+    let opened = native::load(p5.as_bytes()).unwrap();
+    assert_eq!(opened.settings, DocSettings::imported());
+    assert_eq!(opened.objects, plain.objects);
 }

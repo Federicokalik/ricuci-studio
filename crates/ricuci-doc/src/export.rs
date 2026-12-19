@@ -80,7 +80,7 @@ impl Document {
                 });
                 continue;
             }
-            let records = match object_records(object, cache) {
+            let records = match object_records(self, object, cache) {
                 Ok(records) => records,
                 Err(error) => {
                     out.skipped.push(SkippedObject {
@@ -157,10 +157,14 @@ impl Document {
 }
 
 /// The records of one object, or the error of its shape.
-fn object_records(object: &Object, cache: &mut StitchCache) -> Result<Vec<Record>, StitchError> {
+fn object_records(
+    doc: &Document,
+    object: &Object,
+    cache: &mut StitchCache,
+) -> Result<Vec<Record>, StitchError> {
     match &object.body {
-        ObjectBody::Shape { shape, stitch } => {
-            let points = cache.stitches(object.id, shape, stitch)?;
+        ObjectBody::Shape { .. } => {
+            let points = cache.stitches(doc, object)?;
             Ok(points.iter().map(stitch_record).collect())
         }
         ObjectBody::StitchBlock { points, .. } => Ok(points

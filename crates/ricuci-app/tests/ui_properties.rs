@@ -47,7 +47,12 @@ fn shape_object(name: &str, shape: Shape, stitch: StitchSpec, thread: Option<Thr
         id: ObjectId(0),
         name: name.to_owned(),
         thread,
-        body: ObjectBody::Shape { shape, stitch },
+        body: ObjectBody::Shape {
+            shape,
+            stitch,
+            contours: Vec::new(),
+            knockouts: Vec::new(),
+        },
     }
 }
 
@@ -103,7 +108,7 @@ fn approx(a: f64, b: f64) -> bool {
 
 fn shape_of(editor: &Editor, id: ObjectId) -> (Shape, StitchSpec) {
     match &editor.document().object(id).unwrap().body {
-        ObjectBody::Shape { shape, stitch } => (shape.clone(), *stitch),
+        ObjectBody::Shape { shape, stitch, .. } => (shape.clone(), *stitch),
         _ => panic!("object {id:?} is not a shape"),
     }
 }
@@ -454,6 +459,7 @@ fn node_kind_follows_the_nodes_tool_and_the_chosen_node() {
         .editor_mut()
         .set_selected_node(Some(NodeRef {
             object: id,
+            contour: None,
             index: 1,
         }));
     harness.run();

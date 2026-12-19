@@ -93,7 +93,12 @@ pub fn tool_bar_height(mode: Mode, tool: Tool, _shape_kind: ShapeKind) -> f32 {
     };
     match tool {
         Tool::Shapes => {
-            height += OPTION_GAP + 3.0 * option_h + 2.0 * 2.0 + OPTION_GAP + SIDES_HEIGHT;
+            let shapes = ShapeKind::ALL.len() as f32;
+            height += OPTION_GAP
+                + shapes * option_h
+                + (shapes - 1.0) * TOOL_GAP
+                + OPTION_GAP
+                + SIDES_HEIGHT;
         }
         Tool::Line | Tool::Column | Tool::Fill => {
             height += OPTION_GAP + option_h;
@@ -290,6 +295,9 @@ pub fn shape_name(kind: ShapeKind) -> &'static str {
         ShapeKind::Rectangle => tr("tool.shape_rectangle"),
         ShapeKind::Ellipse => tr("tool.shape_ellipse"),
         ShapeKind::Polygon => tr("tool.shape_polygon"),
+        ShapeKind::Heart => tr("tool.shape_heart"),
+        ShapeKind::Star => tr("tool.shape_star"),
+        ShapeKind::Ring => tr("tool.shape_ring"),
     }
 }
 
@@ -300,6 +308,9 @@ pub fn shape_icon(kind: ShapeKind) -> &'static data::Icon {
         ShapeKind::Rectangle => &extra::SHAPE_RECTANGLE,
         ShapeKind::Ellipse => &extra::SHAPE_ELLIPSE,
         ShapeKind::Polygon => &extra::SHAPE_POLYGON,
+        ShapeKind::Heart => &extra::SHAPE_HEART,
+        ShapeKind::Star => &extra::SHAPE_STAR,
+        ShapeKind::Ring => &extra::SHAPE_RING,
     }
 }
 
@@ -337,7 +348,7 @@ pub fn tool_bar(ui: &mut Ui, palette: &Palette, editor: &mut Editor) {
         }
         if editor.tool == Tool::Shapes {
             ui.add_space(OPTION_GAP - TOOL_GAP);
-            for kind in [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Polygon] {
+            for kind in ShapeKind::ALL {
                 let label = shape_name(kind);
                 let caption = with_caption.then_some(label);
                 let response = icons::icon_button(

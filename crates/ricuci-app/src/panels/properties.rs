@@ -230,7 +230,7 @@ fn selected_state(
             names.push(obj.name.clone());
             threads.push(obj.thread.clone());
             match &obj.body {
-                ObjectBody::Shape { shape, stitch } => {
+                ObjectBody::Shape { shape, stitch, .. } => {
                     kinds.push(Some(stitch.kind()));
                     shape_specs.push((*id, *stitch));
                     if !shape.closed {

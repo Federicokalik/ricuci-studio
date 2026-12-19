@@ -174,6 +174,39 @@ pub const SHAPE_POLYGON: Icon = Icon {
     parts: &[IconPart::Path("M12 4l7 4v8l-7 4-7-4V8z")],
 };
 
+/// Cuore, tipo di forma (P6).
+pub const SHAPE_HEART: Icon = Icon {
+    name: "shape_heart",
+    view: [24.0, 24.0],
+    dash: None,
+    fill: false,
+    parts: &[IconPart::Path(
+        "M12 19C8 16.5 5 13.5 5 10a3.5 3.5 0 0 1 7-1.5a3.5 3.5 0 0 1 7 1.5c0 3.5-3 6.5-7 9z",
+    )],
+};
+
+/// Stella, tipo di forma (P6).
+pub const SHAPE_STAR: Icon = Icon {
+    name: "shape_star",
+    view: [24.0, 24.0],
+    dash: None,
+    fill: false,
+    parts: &[IconPart::Path(
+        "M12 4l2.4 5.2 5.6.6-4.2 3.8 1.2 5.6L12 16.4l-5 2.8 1.2-5.6L4 9.8l5.6-.6z",
+    )],
+};
+
+/// Anello, tipo di forma (P6).
+pub const SHAPE_RING: Icon = Icon {
+    name: "shape_ring",
+    view: [24.0, 24.0],
+    dash: None,
+    fill: false,
+    parts: &[IconPart::Path(
+        "M12 5a7 7 0 1 0 0 14a7 7 0 1 0 0-14zM12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6z",
+    )],
+};
+
 /// Curve morbide.
 pub const SMOOTH_CURVE: Icon = Icon {
     name: "smooth_curve",
@@ -202,5 +235,8 @@ pub const ALL: &[Icon] = &[
     SHAPE_RECTANGLE,
     SHAPE_ELLIPSE,
     SHAPE_POLYGON,
+    SHAPE_HEART,
+    SHAPE_STAR,
+    SHAPE_RING,
     SMOOTH_CURVE,
 ];

@@ -16,9 +16,9 @@
 
 use std::fmt;
 
-use crate::document::{Document, HoopSize};
+use crate::document::{DocSettings, Document, HoopSize};
 use crate::machine::Thread;
-use crate::object::{Node, Object, ObjectBody, ObjectId, Shape, StitchSpec};
+use crate::object::{BlockPoint, Contour, Node, Object, ObjectBody, ObjectId, Shape, StitchSpec};
 use crate::transform::TransformOp;
 use std::collections::{HashMap, HashSet};
 
@@ -85,6 +85,33 @@ pub enum Command {
         /// The new hoop.
         hoop: HoopSize,
     },
+    /// Replaces the more contours of a fill shape (merge, subtract, the hole
+    /// of a ring, the Nodes tool on a contour; ADR 0017, point 1).
+    SetContours {
+        /// A fill shape object.
+        id: ObjectId,
+        /// The new contours, closed.
+        contours: Vec<Contour>,
+    },
+    /// Replaces the knockouts of a fill shape (ADR 0017, point 2).
+    SetKnockouts {
+        /// A fill shape object.
+        id: ObjectId,
+        /// The objects above whose cover is cut, each once, not `id`.
+        knockouts: Vec<ObjectId>,
+    },
+    /// Changes the settings of the document (the switches of the check).
+    SetSettings {
+        /// The new settings.
+        settings: DocSettings,
+    },
+    /// Replaces the records of a stitch block (a trim added by the check).
+    SetBlockPoints {
+        /// A stitch block object.
+        id: ObjectId,
+        /// The new records.
+        points: Vec<BlockPoint>,
+    },
     /// Replaces objects by id with the given copies: the inverse of the
     /// changes of geometry and parameters.
     ReplaceObjects {
@@ -133,6 +160,20 @@ pub enum CommandKind {
     Reorder,
     /// Hoop.
     Hoop,
+    /// More contours of a shape.
+    Contours,
+    /// Holes under the shapes above (automatic or from the check).
+    Holes,
+    /// Objects joined into one (automatic, Unisci or the check).
+    Merge,
+    /// A shape cut out of another (Sottrai).
+    Subtract,
+    /// Document settings.
+    Settings,
+    /// One correction of the check.
+    Fix,
+    /// Every correction of the check («Correggi tutto»).
+    FixAll,
     /// Anything else (inverses, batches).
     Edit,
 }
@@ -156,6 +197,10 @@ impl Command {
             Self::Rename { .. } => CommandKind::Rename,
             Self::Reorder { .. } => CommandKind::Reorder,
             Self::SetHoop { .. } => CommandKind::Hoop,
+            Self::SetContours { .. } => CommandKind::Contours,
+            Self::SetKnockouts { .. } => CommandKind::Holes,
+            Self::SetSettings { .. } => CommandKind::Settings,
+            Self::SetBlockPoints { .. } => CommandKind::Fix,
             Self::ReplaceObjects { .. } | Self::SetNextId(_) => CommandKind::Edit,
             Self::Batch(commands) => commands.first().map_or(CommandKind::Edit, Self::kind),
         }
@@ -191,7 +236,7 @@ impl Command {
         }
         fn sizes(object: &Object) -> (usize, usize) {
             match &object.body {
-                ObjectBody::Shape { shape, .. } => (shape.nodes.len(), 0),
+                ObjectBody::Shape { .. } => (object.node_count(), 0),
                 ObjectBody::StitchBlock { points, .. } => (0, points.len()),
             }
         }
@@ -422,6 +467,56 @@ impl Command {
                 }
                 Ok(replace(doc, positions, objects.clone()))
             }
+            Self::SetContours { id, contours } => {
+                let positions = indices(doc, &[*id])?;
+                let i = positions[0];
+                let mut object = doc.objects[i].clone();
+                let old_nodes = object.node_count();
+                let ObjectBody::Shape { contours: c, .. } = &mut object.body else {
+                    return Err(E::NotAShape(*id));
+                };
+                c.clone_from(contours);
+                check_sizes(
+                    doc.node_count()
+                        .saturating_sub(old_nodes)
+                        .saturating_add(object.node_count()),
+                    doc.block_point_count(),
+                )?;
+                crate::validate::object(&object)?;
+                Ok(replace(doc, positions, vec![object]))
+            }
+            Self::SetKnockouts { id, knockouts } => {
+                let positions = indices(doc, &[*id])?;
+                let mut object = doc.objects[positions[0]].clone();
+                let ObjectBody::Shape { knockouts: k, .. } = &mut object.body else {
+                    return Err(E::NotAShape(*id));
+                };
+                k.clone_from(knockouts);
+                crate::validate::object(&object)?;
+                Ok(replace(doc, positions, vec![object]))
+            }
+            Self::SetSettings { settings } => {
+                crate::validate::settings(settings)?;
+                let old = std::mem::replace(&mut doc.settings, *settings);
+                Ok(Self::SetSettings { settings: old })
+            }
+            Self::SetBlockPoints { id, points } => {
+                let positions = indices(doc, &[*id])?;
+                let mut object = doc.objects[positions[0]].clone();
+                let ObjectBody::StitchBlock { points: p, .. } = &mut object.body else {
+                    return Err(E::NotAStitchBlock(*id));
+                };
+                let old_points = p.len();
+                p.clone_from(points);
+                check_sizes(
+                    doc.node_count(),
+                    doc.block_point_count()
+                        .saturating_sub(old_points)
+                        .saturating_add(points.len()),
+                )?;
+                crate::validate::object(&object)?;
+                Ok(replace(doc, positions, vec![object]))
+            }
             Self::SetNextId(value) => {
                 if doc.objects.iter().any(|o| o.id.0 >= *value) {
                     return Err(E::InvalidParameter("next_id"));
@@ -447,6 +542,8 @@ pub enum CommandError {
     InvalidOrder,
     /// The object is a stitch block, and the command needs a shape.
     NotAShape(ObjectId),
+    /// The object is a shape, and the command needs a stitch block.
+    NotAStitchBlock(ObjectId),
     /// The stitch type does not suit the shape (a fill on an open shape).
     StitchNotAllowed(ObjectId),
     /// Stitch blocks cannot be scaled: the density would change.
@@ -476,6 +573,7 @@ impl fmt::Display for CommandError {
             Self::IndexOutOfRange => f.write_str("insertion index out of range"),
             Self::InvalidOrder => f.write_str("the order is not a permutation of the objects"),
             Self::NotAShape(id) => write!(f, "object {} is not a shape", id.0),
+            Self::NotAStitchBlock(id) => write!(f, "object {} is not a stitch block", id.0),
             Self::StitchNotAllowed(id) => {
                 write!(f, "the stitch type does not suit object {}", id.0)
             }

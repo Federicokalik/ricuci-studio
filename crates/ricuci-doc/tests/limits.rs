@@ -86,6 +86,8 @@ fn document_budget_stops_generating_objects() {
                     passes: 3,
                     ..RunningParams::default()
                 }),
+                contours: Vec::new(),
+                knockouts: Vec::new(),
             },
         })
         .collect();

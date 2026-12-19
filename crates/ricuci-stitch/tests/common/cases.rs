@@ -64,7 +64,7 @@ pub fn curve_22() -> Path {
 
 /// Region bounded by a closed path.
 pub fn region(outer: Path) -> Region {
-    Region { outer }
+    Region::new(outer)
 }
 
 /// The path moved by `(dx, dy)` mm.

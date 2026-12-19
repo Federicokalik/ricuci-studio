@@ -254,7 +254,12 @@ pub fn paint(
         for (index, node) in shape.nodes.iter().enumerate() {
             let pos = to_screen(camera, viewport, node.pos);
             let rect = egui::Rect::from_center_size(pos, Vec2::splat(HANDLE_SIZE_PT));
-            let on = selected_node == Some(NodeRef { object: id, index });
+            let on = selected_node
+                == Some(NodeRef {
+                    object: id,
+                    contour: None,
+                    index,
+                });
             painter.rect(
                 rect,
                 1,

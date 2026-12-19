@@ -99,6 +99,10 @@ pub(crate) fn generate(region: &Region, p: &FillParams) -> Result<Vec<StitchPoin
     if !region.outer.closed {
         return Err(StitchError::OpenRegion);
     }
+    // Holes and zones arrive with slice Z of the P6 (ADR 0017, point 5).
+    if !region.holes.is_empty() {
+        return Err(StitchError::ConcaveRegion);
+    }
     if !region.outer.is_finite() {
         return Err(StitchError::NonFinite);
     }
@@ -253,25 +257,21 @@ mod tests {
     }
     #[test]
     fn rejects_open_and_concave() {
-        let open = Region {
-            outer: Path::polyline(&[Vec2::ZERO, Vec2::new(1.0, 1.0)]),
-        };
+        let open = Region::new(Path::polyline(&[Vec2::ZERO, Vec2::new(1.0, 1.0)]));
         assert_eq!(
             generate(&open, &FillParams::default()),
             Err(StitchError::OpenRegion)
         );
-        let c = Region {
-            outer: Path::polygon(&[
-                Vec2::new(0.0, 0.0),
-                Vec2::new(4.0, 0.0),
-                Vec2::new(4.0, 1.0),
-                Vec2::new(1.0, 1.0),
-                Vec2::new(1.0, 3.0),
-                Vec2::new(4.0, 3.0),
-                Vec2::new(4.0, 4.0),
-                Vec2::new(0.0, 4.0),
-            ]),
-        };
+        let c = Region::new(Path::polygon(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 3.0),
+            Vec2::new(4.0, 3.0),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(0.0, 4.0),
+        ]));
         assert_eq!(
             generate(&c, &FillParams::default()),
             Err(StitchError::ConcaveRegion)
@@ -279,9 +279,7 @@ mod tests {
     }
     #[test]
     fn deterministic() {
-        let region = Region {
-            outer: Path::rect(Vec2::ZERO, Vec2::new(30.0, 20.0)),
-        };
+        let region = Region::new(Path::rect(Vec2::ZERO, Vec2::new(30.0, 20.0)));
         assert_eq!(
             generate(&region, &FillParams::default()),
             generate(&region, &FillParams::default())

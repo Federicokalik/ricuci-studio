@@ -109,3 +109,41 @@ fn relation_satin_underlay() {
         diff
     );
 }
+
+/// Satin wider than the split length (ADR 0017, point 6): no stitch longer
+/// than the limit, and the split points alternate between two positions.
+#[test]
+#[ignore = "P6 Z"]
+fn wide_satin_is_split() {
+    let wide = SatinParams {
+        width: 10.0,
+        underlay: false,
+        ..SatinParams::default()
+    };
+    let split = SatinParams {
+        split_mm: Some(7.0),
+        ..wide
+    };
+    let whole = satin_line(&rect_30x20(), &wide).unwrap();
+    let parted = satin_line(&rect_30x20(), &split).unwrap();
+    let longest = |points: &[ricuci_stitch::StitchPoint]| {
+        points
+            .windows(2)
+            .filter(|w| w[1].kind == Kind::Stitch && w[0].kind == Kind::Stitch)
+            .map(|w| {
+                let (dx, dy) = (f64::from(w[1].x - w[0].x), f64::from(w[1].y - w[0].y));
+                (dx * dx + dy * dy).sqrt() / 10.0
+            })
+            .fold(0.0, f64::max)
+    };
+    assert!(longest(&whole) > 9.0);
+    assert!(longest(&parted) <= 7.0 + 0.15, "{}", longest(&parted));
+    assert!(parted.len() > whole.len());
+    assert_eq!(parted, satin_line(&rect_30x20(), &split).unwrap());
+    // A limit above the width changes nothing.
+    let loose = SatinParams {
+        split_mm: Some(12.0),
+        ..wide
+    };
+    assert_eq!(satin_line(&rect_30x20(), &loose).unwrap(), whole);
+}

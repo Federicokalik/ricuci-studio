@@ -197,11 +197,94 @@ impl Shape {
             closed: true,
         }
     }
+
+    /// Fewest points of [`Self::star`].
+    pub const MIN_STAR_POINTS: u8 = 3;
+    /// Most points of [`Self::star`].
+    pub const MAX_STAR_POINTS: u8 = 12;
+
+    /// Heart inscribed in the box of half-sides `rx`, `ry` around `center`:
+    /// six Curve nodes, closed, from the bottom tip, clockwise in the user
+    /// view, with a notch at the top. Our own drawing (ADR 0002).
+    #[must_use]
+    pub fn heart(center: Vec2, rx: f64, ry: f64) -> Self {
+        // The drawing spans 50 × 45 units around the origin.
+        let (sx, sy) = (rx / 25.0, ry / 22.5);
+        let at = |x: f64, y: f64| Vec2::new(center.x + x * sx, center.y + y * sy);
+        let rel = |x: f64, y: f64| Vec2::new(x * sx, y * sy);
+        let curve = |pos, handle_in, handle_out| {
+            Node::new(
+                pos,
+                NodeKind::Curve {
+                    handle_in,
+                    handle_out,
+                },
+            )
+        };
+        Self {
+            nodes: vec![
+                curve(at(0.0, -22.0), rel(10.0, 10.0), rel(-10.0, 10.0)),
+                curve(at(-25.0, 10.0), rel(0.0, -12.0), rel(0.0, 10.0)),
+                curve(at(-8.0, 22.0), rel(-7.0, 2.0), rel(5.0, -1.0)),
+                curve(at(0.0, 14.0), rel(0.0, 3.0), rel(0.0, 3.0)),
+                curve(at(8.0, 22.0), rel(-5.0, -1.0), rel(7.0, 2.0)),
+                curve(at(25.0, 10.0), rel(0.0, 10.0), rel(0.0, -12.0)),
+            ],
+            closed: true,
+        }
+    }
+
+    /// Star with `points` tips (clamped to 3–12) inscribed in the ellipse of
+    /// radii `rx`, `ry`; the inner corners at `inner` (clamped to 0.1–0.95)
+    /// of the radii. Corner nodes, the first tip at the top, clockwise in the
+    /// user view; angles with [`ricuci_geom::sin_cos_deg`].
+    #[must_use]
+    pub fn star(center: Vec2, rx: f64, ry: f64, points: u8, inner: f64) -> Self {
+        let points = points.clamp(Self::MIN_STAR_POINTS, Self::MAX_STAR_POINTS);
+        let inner = if inner.is_finite() {
+            inner.clamp(0.1, 0.95)
+        } else {
+            0.4
+        };
+        let step = 180.0 / f64::from(points);
+        let nodes = (0..2 * points)
+            .map(|i| {
+                let (sin, cos) = sin_cos_deg(90.0 - step * f64::from(i));
+                let k = if i % 2 == 0 { 1.0 } else { inner };
+                Node::new(
+                    Vec2::new(center.x + rx * k * cos, center.y + ry * k * sin),
+                    NodeKind::Corner,
+                )
+            })
+            .collect();
+        Self {
+            nodes,
+            closed: true,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heart_and_star_are_closed_and_fit_their_box() {
+        let heart = Shape::heart(Vec2::new(10.0, 0.0), 25.0, 22.5);
+        assert!(heart.closed);
+        assert_eq!(heart.nodes.len(), 6);
+        assert_eq!(heart.nodes[0].pos, Vec2::new(10.0, -22.0));
+        let outline = heart.outline(0.01).unwrap();
+        for p in &outline {
+            assert!((p.x - 10.0).abs() <= 25.0 + 1e-9, "{p:?}");
+            assert!(p.y.abs() <= 22.5 + 1e-9, "{p:?}");
+        }
+        let star = Shape::star(Vec2::ZERO, 20.0, 20.0, 5, 0.4);
+        assert_eq!(star.nodes.len(), 10);
+        assert_eq!(star.nodes[0].pos, Vec2::new(0.0, 20.0));
+        assert!((star.nodes[1].pos.length() - 8.0).abs() < 1e-12);
+        assert_eq!(Shape::star(Vec2::ZERO, 1.0, 1.0, 40, 0.5).nodes.len(), 24);
+    }
 
     #[test]
     fn rect_and_ellipse_give_the_paths_of_the_geometry() {

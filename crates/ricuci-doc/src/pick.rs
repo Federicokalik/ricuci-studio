@@ -59,7 +59,7 @@ impl Document {
                     return false;
                 }
                 match &object.body {
-                    ObjectBody::Shape { shape, stitch } => {
+                    ObjectBody::Shape { shape, stitch, .. } => {
                         let Some(path) = shape.to_path() else {
                             return false;
                         };
@@ -178,7 +178,7 @@ fn segment_distance_squared(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 
 fn coarse_bounds(object: &crate::object::Object) -> Option<Bounds> {
     match &object.body {
-        ObjectBody::Shape { shape, stitch } => {
+        ObjectBody::Shape { shape, stitch, .. } => {
             let first = shape.nodes.first()?;
             let mut bounds = Bounds::point(first.pos);
             for (i, node) in shape.nodes.iter().enumerate() {

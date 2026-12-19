@@ -557,6 +557,13 @@ pub fn undo_step_text(kind: CommandKind) -> &'static str {
         CommandKind::Rename => tr("undo.rename"),
         CommandKind::Reorder => tr("undo.reorder"),
         CommandKind::Hoop => tr("undo.hoop"),
+        CommandKind::Contours => tr("undo.contours"),
+        CommandKind::Holes => tr("undo.holes"),
+        CommandKind::Merge => tr("undo.merge"),
+        CommandKind::Subtract => tr("undo.subtract"),
+        CommandKind::Settings => tr("undo.settings"),
+        CommandKind::Fix => tr("undo.fix"),
+        CommandKind::FixAll => tr("undo.fix_all"),
         CommandKind::Edit => tr("undo.edit"),
     }
 }
