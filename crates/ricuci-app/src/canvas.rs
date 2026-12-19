@@ -26,10 +26,12 @@ use eframe::egui::{
 
 use crate::bench::BenchRun;
 use crate::camera::Camera;
+use crate::density;
 use crate::editor::{Editor, Tool, overlay, tools};
 use crate::format;
 use crate::frame_stats::FrameStats;
 use crate::i18n::{tr, tr_args};
+use crate::panels::check;
 use crate::render::{self, FrameOptions, GlassBackdrop, StitchCallback};
 use crate::theme::{self, Palette};
 use crate::view::ViewMode;
@@ -76,6 +78,8 @@ pub struct CanvasState {
     pub bench: Option<BenchRun>,
     /// State of the canvas tools across frames.
     pub(crate) tools: tools::ToolState,
+    /// Geometry of the density map for the current generation.
+    pub(crate) density_cache: density::MapCache,
 }
 
 impl Default for CanvasState {
@@ -88,6 +92,7 @@ impl Default for CanvasState {
             show_counter: true,
             bench: None,
             tools: tools::ToolState::default(),
+            density_cache: density::MapCache::default(),
         }
     }
 }
@@ -109,6 +114,10 @@ pub struct Scene {
     /// points. The overlays of the canvas and «Adatta» use it; `None` is the
     /// whole canvas.
     pub free: Option<Rect>,
+    /// Draw the density map above the hoop.
+    pub density: bool,
+    /// Draw the numbered issue markers above the hoop.
+    pub show_issues: bool,
 }
 
 /// The field of a hoop of `hoop_mm` in model millimetres.
@@ -218,6 +227,8 @@ pub struct CanvasOutput {
     pub cursor_mm: Option<Vec2>,
     /// The interaction of the canvas.
     pub response: egui::Response,
+    /// The user clicked the «Densità» chip this frame.
+    pub toggle_density: bool,
 }
 
 /// Draws the hoop and handles wheel, pinch and drag on it.
@@ -309,14 +320,27 @@ pub fn show(
         }
     }
 
-    tools::interact(
-        ui,
-        editor,
-        &state.camera,
-        viewport,
-        &response,
-        &mut state.tools,
-    );
+    let pin_clicked = scene.show_issues
+        && editor.tool == Tool::Select
+        && response.clicked_by(PointerButton::Primary)
+        && response.interact_pointer_pos().is_some_and(|pos| {
+            !check::on_handle(editor, &state.camera, viewport, pos)
+                && check::click_pin(editor, &state.camera, viewport, pos)
+        });
+    if !pin_clicked {
+        tools::interact(
+            ui,
+            editor,
+            &state.camera,
+            viewport,
+            &response,
+            &mut state.tools,
+        );
+    }
+
+    if scene.density {
+        state.density_cache.sync(editor);
+    }
 
     {
         let painter = ui.painter_at(viewport);
@@ -347,6 +371,19 @@ pub fn show(
             ));
         }
 
+        if scene.density {
+            density::paint_cells(
+                &painter,
+                state.density_cache.cells(),
+                &state.camera,
+                viewport,
+                &palette,
+            );
+        }
+        if scene.show_issues {
+            check::paint_issues(&painter, editor, &state.camera, viewport, &palette);
+        }
+
         overlay::paint(
             &painter,
             editor,
@@ -359,7 +396,7 @@ pub fn show(
     }
 
     // Controls above the stitches.
-    let chosen = view_switch(ui.ctx(), state.view, free, &palette);
+    let (chosen, toggle_density) = view_switch(ui.ctx(), state.view, free, &palette, scene.density);
     if let Some(view) = chosen
         && state.bench.is_none()
     {
@@ -398,6 +435,7 @@ pub fn show(
         viewport,
         cursor_mm,
         response,
+        toggle_density,
     }
 }
 
@@ -437,14 +475,18 @@ pub fn free_area(viewport: Rect, free: Option<Rect>) -> Rect {
     }
 }
 
-/// The segmented switch of the three views, at the top centre of the canvas.
+/// The segmented switch of the three views, the «Densità» chip and its
+/// legend, at the top centre of the canvas. Returns the view chosen and
+/// whether the density chip was clicked.
 fn view_switch(
     ctx: &egui::Context,
     current: ViewMode,
     viewport: Rect,
     p: &Palette,
-) -> Option<ViewMode> {
+    density_active: bool,
+) -> (Option<ViewMode>, bool) {
     let mut chosen = None;
+    let mut toggle_density = false;
     let pos = Pos2::new(viewport.center().x, viewport.top() + OVERLAY_MARGIN_PT);
     egui::Area::new(egui::Id::unique("ricuci_view_switch"))
         .order(Order::Foreground)
@@ -463,20 +505,29 @@ fn view_switch(
                 })
                 .inner_margin(Margin::same(3))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for view in ViewMode::ALL {
-                            let selected = view == current;
-                            let button = theme::small_button(view.label()).selected(selected);
-                            let response = ui.add(button).accessible_name(view.accessible_name());
-                            if response.clicked() {
-                                chosen = Some(view);
+                    ui.vertical_centered(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for view in ViewMode::ALL {
+                                let selected = view == current;
+                                let button = theme::small_button(view.label()).selected(selected);
+                                let response =
+                                    ui.add(button).accessible_name(view.accessible_name());
+                                if response.clicked() {
+                                    chosen = Some(view);
+                                }
                             }
+                            ui.add_space(2.0);
+                            toggle_density |= density::chip(ui, density_active);
+                        });
+                        if density_active {
+                            ui.add_space(4.0);
+                            density::legend(ui, p);
                         }
                     });
                 });
         });
-    chosen
+    (chosen, toggle_density)
 }
 
 /// The frame counter at the top right of the canvas.
