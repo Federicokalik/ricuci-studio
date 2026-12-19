@@ -12,7 +12,7 @@ use eframe::egui::{self, CornerRadius, Painter, Rect, Stroke, StrokeKind, Ui, Ve
 use crate::editor::{Editor, Mode, ShapeKind, Tool};
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
-use crate::panels::{glass, properties, sequence};
+use crate::panels::{check, glass, properties, sequence};
 use crate::theme::{self, Palette};
 
 /// Height of the header, in points.
@@ -179,6 +179,8 @@ pub enum RightTab {
     Properties,
     /// Sewing order, Expert only.
     Sequence,
+    /// Sewing check, Expert only (ADR 0017, point 7).
+    Check,
 }
 
 /// Visible and accessible label of a tab.
@@ -187,21 +189,31 @@ pub fn tab_label(tab: RightTab) -> &'static str {
     match tab {
         RightTab::Properties => tr("panel.properties"),
         RightTab::Sequence => tr("panel.sequence"),
+        RightTab::Check => tr("panel.check"),
     }
 }
 
-/// Draws the right panel: the tabs (Sequenza only in Expert) and the active
-/// tab; in Simple the Sequenza tab falls back to Proprietà.
-pub fn right_panel(ui: &mut Ui, _palette: &Palette, tab: &mut RightTab, editor: &mut Editor) {
+/// Draws the right panel: the tabs (Sequenza and Controllo only in Expert) and
+/// the active tab; in Simple the other tabs fall back to Proprietà and the
+/// «Prima di ricamare» card follows it. `reveal_check` scrolls the Simple card
+/// into view once, after a click on the status bar semaphore.
+pub fn right_panel(
+    ui: &mut Ui,
+    _palette: &Palette,
+    tab: &mut RightTab,
+    editor: &mut Editor,
+    density_map: &mut bool,
+    reveal_check: &mut bool,
+) {
     let expert = editor.mode == Mode::Expert;
-    if !expert && *tab == RightTab::Sequence {
+    if !expert && *tab != RightTab::Properties {
         *tab = RightTab::Properties;
     }
     if expert {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for value in [RightTab::Properties, RightTab::Sequence] {
+            for value in [RightTab::Properties, RightTab::Sequence, RightTab::Check] {
                 let label = tab_label(value);
                 let response = ui
                     .add(theme::small_button(label).selected(*tab == value))
@@ -220,7 +232,16 @@ pub fn right_panel(ui: &mut Ui, _palette: &Palette, tab: &mut RightTab, editor: 
         .auto_shrink([false, false])
         .show(ui, |ui| match *tab {
             RightTab::Sequence if expert => sequence::show(ui, editor),
-            _ => properties::show(ui, editor),
+            RightTab::Check if expert => check::show(ui, editor, density_map),
+            _ => {
+                properties::show(ui, editor);
+                if !expert {
+                    let rect = check::simple_card(ui, editor);
+                    if std::mem::take(reveal_check) {
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                    }
+                }
+            }
         });
 }
 

@@ -114,6 +114,10 @@ pub enum Action {
     ZoomIn,
     /// Zoom out by one step.
     ZoomOut,
+    /// Open the sewing check: the Controllo tab in Expert, the card in Simple.
+    OpenCheck,
+    /// Turn the density map on or off.
+    ToggleDensity,
     /// Choose a tool.
     Tool(Tool),
 }
@@ -146,6 +150,8 @@ impl Action {
             Self::ToggleTheme,
             Self::TogglePanels,
             Self::Commands,
+            Self::OpenCheck,
+            Self::ToggleDensity,
             Self::Fit,
             Self::ZoomIn,
             Self::ZoomOut,
@@ -193,6 +199,8 @@ impl Action {
                 PanelStyle::Floating => "command.panels_docked",
             },
             Self::Commands => "command.commands",
+            Self::OpenCheck => "command.open_check",
+            Self::ToggleDensity => "command.toggle_density",
             Self::Fit => "command.fit",
             Self::ZoomIn => "command.zoom_in",
             Self::ZoomOut => "command.zoom_out",
@@ -248,6 +256,8 @@ impl Action {
                 PanelStyle::Floating => tr("command.panels_docked").to_owned(),
             },
             Self::Commands => tr("command.commands").to_owned(),
+            Self::OpenCheck => tr("command.open_check").to_owned(),
+            Self::ToggleDensity => tr("command.toggle_density").to_owned(),
             Self::Fit => tr("command.fit").to_owned(),
             Self::ZoomIn => tr("command.zoom_in").to_owned(),
             Self::ZoomOut => tr("command.zoom_out").to_owned(),
@@ -277,6 +287,8 @@ impl Action {
             Self::ToggleTheme => Some("Maiusc+T"),
             Self::TogglePanels => Some("Maiusc+P"),
             Self::Commands => Some("Ctrl+K"),
+            Self::OpenCheck => Some("Ctrl+Maiusc+C"),
+            Self::ToggleDensity => Some("D"),
             Self::Fit => Some("Ctrl+0"),
             Self::ZoomIn => Some("Ctrl++"),
             Self::ZoomOut => Some("Ctrl+\u{2212}"),
@@ -347,6 +359,8 @@ impl Action {
             | Self::ToggleTheme
             | Self::TogglePanels
             | Self::Commands
+            | Self::OpenCheck
+            | Self::ToggleDensity
             | Self::Fit
             | Self::ZoomIn
             | Self::ZoomOut => Ok(()),
@@ -434,6 +448,13 @@ impl Action {
                 };
             }
             Self::Commands => app.palette.open(),
+            Self::OpenCheck => {
+                if app.editor.mode == Mode::Simple {
+                    app.set_mode(Mode::Expert);
+                }
+                app.open_check();
+            }
+            Self::ToggleDensity => app.toggle_density_map(),
             Self::Fit => app.fit(),
             Self::ZoomIn => app.zoom_about_center(ZOOM_STEP),
             Self::ZoomOut => app.zoom_about_center(1.0 / ZOOM_STEP),

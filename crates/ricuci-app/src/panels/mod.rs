@@ -8,6 +8,7 @@
 //! is the backdrop of the floating panels (slice R); [`properties`] and
 //! [`sequence`] are the two tabs of the right panel (slice P).
 
+pub mod check;
 pub mod glass;
 pub mod layout;
 pub mod properties;

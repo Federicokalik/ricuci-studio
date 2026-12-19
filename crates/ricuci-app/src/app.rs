@@ -30,6 +30,7 @@ use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
 use crate::palette::{self, PaletteState};
+use crate::panels::check;
 use crate::panels::layout::{self, RightTab};
 use crate::render;
 use crate::theme::{self, Palette};
@@ -240,6 +241,10 @@ pub struct RicuciApp {
     free_area: Option<Rect>,
     /// Zoom steps are eased (see [`canvas::smooth_zoom`]).
     smooth_zoom: bool,
+    /// The density map is shown on the hoop (state of the app, not the file).
+    pub(crate) density_map: bool,
+    /// Scroll the «Prima di ricamare» card of Simple into view at the next frame.
+    check_reveal: bool,
     files: Files,
     message: Option<MessageState>,
 }
@@ -326,6 +331,8 @@ impl RicuciApp {
             viewport: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
             free_area: None,
             smooth_zoom: true,
+            density_map: false,
+            check_reveal: false,
             files: Files::new(),
             message: None,
         };
@@ -452,6 +459,7 @@ impl RicuciApp {
         self.document_name = tr("header.untitled").to_owned();
         self.file_path = None;
         self.panel_tab = RightTab::Properties;
+        self.check_reveal = false;
         self.canvas.fit_pending = true;
         self.canvas.frame_stats.clear();
         self.message = None;
@@ -664,6 +672,28 @@ impl RicuciApp {
         self.canvas.camera.zoom_percent()
     }
 
+    /// The density map is on.
+    #[must_use]
+    pub fn density_map_active(&self) -> bool {
+        self.density_map
+    }
+
+    /// Opens the sewing check: the Controllo tab in Expert, the «Prima di
+    /// ricamare» card in Simple.
+    pub(crate) fn open_check(&mut self) {
+        if self.editor.mode == Mode::Expert {
+            self.panel_tab = RightTab::Check;
+        } else {
+            self.panel_tab = RightTab::Properties;
+            self.check_reveal = true;
+        }
+    }
+
+    /// Turns the density map on or off.
+    pub(crate) fn toggle_density_map(&mut self) {
+        self.density_map = !self.density_map;
+    }
+
     /// The name of the document, as typed in the top bar.
     #[must_use]
     pub fn document_name(&self) -> &str {
@@ -704,16 +734,22 @@ impl RicuciApp {
 
     fn draw_canvas(&mut self, ui: &mut egui::Ui) {
         self.editor.refresh();
+        let show_issues = self.editor.mode == Mode::Simple || self.panel_tab == RightTab::Check;
         let scene = Scene {
             dev: self.dev,
             cpu_s: self.cpu_s,
             glass: self.editor.panels == PanelStyle::Floating,
             playhead: self.trama.playhead(),
             free: self.free_area,
+            density: self.density_map,
+            show_issues,
         };
         let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
         self.viewport = output.viewport;
         self.cursor_mm = output.cursor_mm;
+        if output.toggle_density {
+            self.toggle_density_map();
+        }
     }
 
     fn show_docked(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -745,7 +781,14 @@ impl RicuciApp {
             .resizable(false)
             .frame(shell_frame(p, Margin::symmetric(8, 0)))
             .show(ui, |ui| {
-                layout::right_panel(ui, p, &mut self.panel_tab, &mut self.editor);
+                layout::right_panel(
+                    ui,
+                    p,
+                    &mut self.panel_tab,
+                    &mut self.editor,
+                    &mut self.density_map,
+                    &mut self.check_reveal,
+                );
             });
 
         egui::Panel::bottom("trama_bar")
@@ -844,7 +887,14 @@ impl RicuciApp {
                     .show(ui, |ui| {
                         ui.set_width((rect.width() - 16.0).max(0.0));
                         ui.set_min_height(rect.height());
-                        layout::right_panel(ui, p, &mut self.panel_tab, &mut self.editor);
+                        layout::right_panel(
+                            ui,
+                            p,
+                            &mut self.panel_tab,
+                            &mut self.editor,
+                            &mut self.density_map,
+                            &mut self.check_reveal,
+                        );
                     });
             });
 
@@ -1300,6 +1350,18 @@ impl RicuciApp {
         ui.spacing_mut().interact_size.y = 22.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
+            let highest = check::highest_severity(self.editor.issues());
+            let count = self.editor.issues().len();
+            let state_text = if count == 0 {
+                tr("check.ready").to_owned()
+            } else {
+                tr_args("status.issues", &[("n", &format::count(count))])
+            };
+            let color = check::semaphore_color(highest, p);
+            let accessible = tr_args("status.check_name", &[("state", &state_text)]);
+            if status_semaphore(ui, p, &state_text, color, &accessible).clicked() {
+                self.open_check();
+            }
             ui.label(
                 RichText::new(hoop_size_text(self.hoop_mm()))
                     .font(mono.clone())
@@ -1369,6 +1431,9 @@ impl RicuciApp {
             if i.consume_key(cmd_shift, Key::S) {
                 actions_to_run.push(Action::SaveAs);
             }
+            if i.consume_key(cmd_shift, Key::C) {
+                actions_to_run.push(Action::OpenCheck);
+            }
             if i.consume_key(cmd_shift, Key::Z) {
                 actions_to_run.push(Action::Redo);
             }
@@ -1423,6 +1488,9 @@ impl RicuciApp {
 
             if consume_plain(i, Key::Delete) | consume_plain(i, Key::Backspace) {
                 actions_to_run.push(Action::Delete);
+            }
+            if consume_plain(i, Key::D) {
+                actions_to_run.push(Action::ToggleDensity);
             }
             for (key, view) in [
                 (Key::Num1, ViewMode::Realistic),
@@ -1503,6 +1571,41 @@ fn status_button(ui: &mut egui::Ui, text: &str, accessible: &str) -> egui::Respo
             .corner_radius(CornerRadius::same(theme::FIELD_RADIUS)),
     );
     response.accessible_name(accessible)
+}
+
+/// Semaphore of the sewing check in the status bar: a dot in `color` and
+/// `text`, clickable with its own accessible name.
+fn status_semaphore(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    text: &str,
+    color: Color32,
+    accessible: &str,
+) -> egui::Response {
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let width = 15.0 + galley.size().x + 8.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(theme::FIELD_RADIUS), p.line);
+    }
+    painter.circle_filled(Pos2::new(rect.left() + 8.0, rect.center().y), 4.0, color);
+    painter.galley(
+        Pos2::new(rect.left() + 15.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(theme::FIELD_RADIUS),
+            Stroke::new(theme::FOCUS_WIDTH, p.acc),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(Role::Button, true, accessible));
+    response
 }
 
 /// Panel frame of the shell: `panel` fill, a `line` border and `margin`.

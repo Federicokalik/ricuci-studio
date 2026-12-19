@@ -15,7 +15,7 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Label, Layout, RichText, Ui};
 use ricuci_doc::{
     Bounds, Command, CommandKind, FillParams, NodeKind, ObjectBody, ObjectId, Quality,
-    RunningParams, SatinParams, StitchError, StitchKind, StitchSpec, Thread, TransformOp, Vec2,
+    RunningParams, SatinParams, StitchKind, StitchSpec, Thread, TransformOp, Vec2,
 };
 
 use crate::editor::{Editor, Mode, Tool};
@@ -311,7 +311,7 @@ fn selected_state(
     let mut errors = Vec::new();
     for id in selection {
         if let Some(err) = editor.stitch_error(*id) {
-            errors.push(stitch_error_text(err));
+            errors.push(format::stitch_error_text(err));
         }
     }
     for message in errors {
@@ -1488,16 +1488,4 @@ fn show_node(
         apply_node_kind(editor, gesture, node_ref, value);
     }
     widgets::muted_text(ui, p, tr("props.node_hint"));
-}
-
-fn stitch_error_text(err: &StitchError) -> String {
-    match err {
-        StitchError::ConcaveRegion => tr("props.error_concave").to_owned(),
-        StitchError::TooLarge => tr("props.error_too_large").to_owned(),
-        StitchError::EmptyGeometry => tr("props.error_empty").to_owned(),
-        StitchError::InvalidParameter { .. } => tr("props.error_invalid").to_owned(),
-        StitchError::NonFinite => tr("props.error_non_finite").to_owned(),
-        StitchError::OpenRegion => tr("props.error_open_region").to_owned(),
-        _ => tr("props.error_generic").to_owned(),
-    }
 }
