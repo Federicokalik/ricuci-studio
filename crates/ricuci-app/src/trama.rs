@@ -245,8 +245,12 @@ fn distinct_colors(blocks: &[TramaBlock]) -> usize {
     seen.len()
 }
 
-/// Estimated minutes at [`STITCHES_PER_MINUTE`], at least one (as the mockup).
+/// Estimated minutes at [`STITCHES_PER_MINUTE`], at least one (as the mockup)
+/// when there is something to sew, zero for an empty design.
 fn estimated_minutes(stitches: usize) -> usize {
+    if stitches == 0 {
+        return 0;
+    }
     let minutes = (stitches as f64 / STITCHES_PER_MINUTE).round();
     if minutes.is_finite() && minutes >= 1.0 {
         minutes as usize
@@ -723,6 +727,8 @@ mod tests {
         assert_eq!(tick_text(5), "0'05\"");
         // 1507 stitches at 700 per minute: 2 minutes and 9 seconds.
         assert_eq!(estimated_seconds(1507), 129);
+        assert_eq!(estimated_minutes(0), 0);
+        assert_eq!(estimated_minutes(100), 1);
     }
 
     fn block(id: u64, first: u32, count: u32, rgb: [u8; 3]) -> TramaBlock {
