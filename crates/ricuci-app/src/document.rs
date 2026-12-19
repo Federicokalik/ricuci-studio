@@ -93,10 +93,7 @@ pub fn open(file_name: &str, bytes: &[u8]) -> Result<Opened, OpenError> {
     let native = extension.is_some_and(|ext| ext.eq_ignore_ascii_case(NATIVE_EXTENSION))
         || bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
     if native {
-        let document = native::load(bytes).map_err(|err| match err {
-            NativeError::TooLarge => OpenError::TooLarge,
-            other => OpenError::Native(other),
-        })?;
+        let document = native::load(bytes).map_err(OpenError::Native)?;
         return Ok(Opened {
             file_name: file_name.to_owned(),
             format: None,

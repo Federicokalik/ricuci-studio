@@ -34,8 +34,10 @@ fn corpus(name: &str) -> Vec<u8> {
 #[test]
 fn open_and_save_have_buttons() {
     let harness = harness();
-    harness.get_by_label(tr("file.open_name"));
-    harness.get_by_label(tr("file.save_as_name"));
+    harness.get_by_label(tr("file.new"));
+    harness.get_by_label(tr("file.open"));
+    harness.get_by_label(tr("file.save"));
+    harness.get_by_label(tr("file.export"));
 }
 
 #[test]
@@ -82,7 +84,7 @@ fn save_as_lists_the_ten_writable_formats() {
         .open_bytes("lobster.pes", &corpus("lobster.pes"))
         .unwrap();
     harness.run();
-    harness.get_by_label(tr("file.save_as_name")).click();
+    harness.get_by_label(tr("file.export")).click();
     harness.run();
     for format in ricuci_formats::WRITABLE {
         harness.get_by_label(&ricuci_app::files::format_label(format));

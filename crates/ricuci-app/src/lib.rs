@@ -8,6 +8,7 @@
 //!
 //! Every user-facing text goes through [`i18n::tr`].
 
+pub mod actions;
 pub mod app;
 pub mod bench;
 pub mod bench_design;
@@ -26,6 +27,7 @@ pub mod palette;
 pub mod panels;
 pub mod render;
 pub mod theme;
+pub mod threads;
 pub mod trama;
 pub mod view;
 

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use ricuci_app::document::{self, OpenError};
 use ricuci_app::editor::Editor;
+use ricuci_doc::native::{SaveMeta, load, save};
 use ricuci_formats::{Format, TrimMode, WRITABLE, WriteOptions};
 
 /// A file of the public corpus of `ricuci-formats`.
@@ -113,6 +114,26 @@ fn designs_too_large_to_show_are_refused() {
         document::open("many.exp", &many).map(|d| d.format),
         Err(OpenError::DesignTooLarge)
     );
+}
+
+#[test]
+#[ignore = "P5 D2"]
+fn a_native_file_saves_and_opens_again() {
+    let opened = document::open("lobster.pes", &corpus("lobster.pes")).unwrap();
+    let meta = SaveMeta {
+        saved_at: "2026-12-19T10:30:00Z".to_owned(),
+        app: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let bytes = save(&opened.document, &meta);
+    assert!(
+        bytes.starts_with(b"{\"format\":\"ricuci\""),
+        "a JSON envelope"
+    );
+    let reopened = document::open("lobster.ric", &bytes).unwrap();
+    assert_eq!(reopened.format, None);
+    assert_eq!(reopened.file_name, "lobster.ric");
+    assert_eq!(reopened.document, opened.document);
+    assert_eq!(load(&bytes).unwrap(), opened.document);
 }
 
 #[test]

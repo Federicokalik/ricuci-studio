@@ -8,22 +8,33 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Align, FontFamily, FontId, Layout, Margin, Pos2, Rect, RichText, Vec2};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers,
+    Order, Pos2, Rect, RichText, Role, Sense, Stroke, Vec2,
+};
 use eframe::egui_wgpu::RenderState;
+use ricuci_doc::native::{self, NativeError, SaveMeta};
+use ricuci_doc::{Command, CommandKind, Object};
 use ricuci_formats::{Format, ReadError, UnsupportedReason, WRITABLE, WarningCode, WriteError};
 
+use crate::actions::{self, Action};
 use crate::bench::{BenchOptions, BenchRun};
 use crate::bench_design;
 use crate::camera::ZOOM_STEP;
 use crate::canvas::{self, CanvasState, Scene};
 use crate::document::{self, OpenError};
-use crate::editor::Editor;
+use crate::editor::{Editor, Mode, PanelStyle, Tool};
 use crate::files::{self, FileError, FileEvent, FileFailure, Files};
 use crate::fonts;
 use crate::format;
 use crate::i18n::{tr, tr_args};
+use crate::icons::{self, data, extra};
+use crate::palette::{self, PaletteState};
+use crate::panels::layout::{self, RightTab};
 use crate::render;
 use crate::theme::{self, Palette};
+use crate::threads;
+use crate::trama::{self, TramaState};
 use crate::view::ViewMode;
 
 /// Time after which a message without errors and warnings disappears, in
@@ -169,12 +180,51 @@ impl MessageState {
     }
 }
 
+/// What an unsaved-changes answer continues: after «Salva» or «Non salvare».
+#[derive(Debug, Clone)]
+enum PendingAction {
+    /// Start a new document.
+    New,
+    /// Open the file dialog.
+    Open,
+    /// Open a file that was dropped on the window.
+    Drop {
+        name: String,
+        bytes: Vec<u8>,
+        path: Option<PathBuf>,
+    },
+    /// Close the window.
+    Close,
+}
+
+/// Choice in the unsaved-changes modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnsavedChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
 /// The whole application.
 #[derive(Debug)]
 pub struct RicuciApp {
     smoke_frames_left: Option<u32>,
-    canvas: CanvasState,
-    editor: Editor,
+    pub(crate) canvas: CanvasState,
+    pub(crate) editor: Editor,
+    trama: TramaState,
+    panel_tab: RightTab,
+    pub(crate) palette: PaletteState,
+    pub(crate) clipboard: Vec<Object>,
+    pub(crate) paste_count: u32,
+    pub(crate) export_menu_open: bool,
+    file_path: Option<PathBuf>,
+    open_expected: bool,
+    force_close: bool,
+    unsaved: Option<PendingAction>,
+    save_then: Option<PendingAction>,
+    #[cfg(not(target_arch = "wasm32"))]
+    parent_installed: bool,
+    pub(crate) theme_is_dark: bool,
     dev: bool,
     /// CPU time of the previous frame, from eframe (`None` in the tests).
     cpu_s: Option<f32>,
@@ -238,8 +288,9 @@ impl RicuciApp {
             })
             .unwrap_or_default();
         let mut editor = editor;
+        editor.new_thread = threads::thread(0);
         if options.bench.as_ref().is_some_and(|b| b.glass) {
-            editor.panels = crate::editor::PanelStyle::Floating;
+            editor.panels = PanelStyle::Floating;
         }
         canvas.bench = options.bench.clone().map(BenchRun::new);
         #[allow(unused_mut)]
@@ -247,6 +298,20 @@ impl RicuciApp {
             smoke_frames_left: options.smoke_frames,
             canvas,
             editor,
+            trama: TramaState::default(),
+            panel_tab: RightTab::default(),
+            palette: PaletteState::default(),
+            clipboard: Vec::new(),
+            paste_count: 0,
+            export_menu_open: false,
+            file_path: None,
+            open_expected: false,
+            force_close: false,
+            unsaved: None,
+            save_then: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            parent_installed: false,
+            theme_is_dark: false,
             dev: options.dev || cfg!(debug_assertions),
             cpu_s: None,
             document_name: tr("header.untitled").to_owned(),
@@ -261,7 +326,7 @@ impl RicuciApp {
             let name = files::file_name_of_path(&path);
             match files::read_path(&path) {
                 Ok(bytes) => {
-                    let _ = app.open_bytes(&name, &bytes);
+                    let _ = app.open_from(&name, &bytes, Some(path));
                 }
                 Err(error) => {
                     let reason = file_error_text(error);
@@ -296,14 +361,26 @@ impl RicuciApp {
     ///
     /// The [`OpenError`] of [`document::open`]; the open design stays.
     pub fn open_bytes(&mut self, file_name: &str, bytes: &[u8]) -> Result<(), OpenError> {
+        self.open_from(file_name, bytes, None)
+    }
+
+    fn open_from(
+        &mut self,
+        file_name: &str,
+        bytes: &[u8],
+        path: Option<PathBuf>,
+    ) -> Result<(), OpenError> {
         match document::open(file_name, bytes) {
             Ok(opened) => {
                 let file = opened.file_name.clone();
-                let editor =
+                let native = opened.format.is_none();
+                let mut editor =
                     Editor::from_document(opened.document, opened.file_name, opened.format);
+                editor.new_thread = threads::thread(0);
                 let stats = editor.mesh().stats;
                 let stitches = format::count(stats.stitches);
                 let colors = stats.colors.to_string();
+                self.file_path = if native { path } else { None };
                 self.set_design(editor);
                 let text = tr_args(
                     "message.opened",
@@ -318,7 +395,7 @@ impl RicuciApp {
             }
             Err(err) => {
                 let reason = open_error_text(&err);
-                self.show_open_failed(file_name, reason);
+                self.show_open_failed(file_name, &reason);
                 Err(err)
             }
         }
@@ -348,6 +425,205 @@ impl RicuciApp {
         self.editor = editor;
     }
 
+    /// A new empty document, keeping the mode and the panel style.
+    fn new_document(&mut self) {
+        let mode = self.editor.mode;
+        let panels = self.editor.panels;
+        let mut editor = Editor::new();
+        editor.mode = mode;
+        editor.panels = panels;
+        editor.new_thread = threads::thread(0);
+        self.editor = editor;
+        self.document_name = tr("header.untitled").to_owned();
+        self.file_path = None;
+        self.panel_tab = RightTab::Properties;
+        self.canvas.fit_pending = true;
+        self.canvas.frame_stats.clear();
+        self.message = None;
+    }
+
+    pub(crate) fn request_new(&mut self, ctx: &egui::Context) {
+        self.request_pending(PendingAction::New, ctx);
+    }
+
+    pub(crate) fn request_open(&mut self, ctx: &egui::Context) {
+        self.request_pending(PendingAction::Open, ctx);
+    }
+
+    fn request_pending(&mut self, pending: PendingAction, ctx: &egui::Context) {
+        if self.editor.is_dirty() {
+            self.unsaved = Some(pending);
+        } else {
+            self.resolve_pending(pending, ctx);
+        }
+    }
+
+    fn resolve_pending(&mut self, pending: PendingAction, ctx: &egui::Context) {
+        match pending {
+            PendingAction::New => self.new_document(),
+            PendingAction::Open => {
+                self.open_expected = true;
+                self.files.open(ctx);
+            }
+            PendingAction::Drop { name, bytes, path } => {
+                let _ = self.open_from(&name, &bytes, path);
+            }
+            PendingAction::Close => {
+                self.force_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Changes the interface mode; in Simple an Expert tool goes back to
+    /// Seleziona and the Sequenza tab goes back to Proprietà.
+    pub(crate) fn set_mode(&mut self, mode: Mode) {
+        self.editor.mode = mode;
+        if mode == Mode::Simple {
+            if !self.editor.tool.available_in(mode) {
+                self.editor.tool = Tool::Select;
+            }
+            self.panel_tab = RightTab::Properties;
+        }
+    }
+
+    /// Saves the document as `.ric`: to its path when it has one and `save_as`
+    /// is false, otherwise with the save dialog or a browser download.
+    pub(crate) fn save_native(&mut self, ctx: &egui::Context, save_as: bool) {
+        let bytes = native::save(
+            self.editor.document(),
+            &SaveMeta {
+                saved_at: files::now_iso_utc(),
+                app: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+        );
+        let existing = if save_as {
+            None
+        } else {
+            self.file_path
+                .clone()
+                .filter(|path| files::has_native_extension(path))
+        };
+        match existing {
+            Some(path) => {
+                let name = if self.editor.file_name().is_empty() {
+                    files::file_name_of_path(&path)
+                } else {
+                    self.editor.file_name().to_owned()
+                };
+                self.files.save_native_to(ctx, path, name, bytes);
+            }
+            None => {
+                let name = files::proposed_native_name(&self.document_name);
+                self.files.save_native(ctx, name, bytes);
+            }
+        }
+    }
+
+    pub(crate) fn execute_command(&mut self, command: Command, kind: CommandKind) -> bool {
+        match self.editor.execute_as(command, kind) {
+            Ok(()) => true,
+            Err(err) => {
+                log::error!("command failed: {err}");
+                self.message = Some(MessageState::new(
+                    tr("message.command_failed").to_owned(),
+                    true,
+                    Vec::new(),
+                ));
+                false
+            }
+        }
+    }
+
+    fn show_save_native_failed(&mut self, reason: &str) {
+        let text = tr_args("message.save_native_failed", &[("reason", reason)]);
+        self.message = Some(MessageState::new(text, true, Vec::new()));
+    }
+
+    fn show_unsaved_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.unsaved.is_none() {
+            return;
+        }
+        let mut choice: Option<UnsavedChoice> = None;
+        let modal = egui::Modal::new(egui::Id::unique("unsaved_changes_modal"))
+            .backdrop_color(Color32::from_black_alpha(90))
+            .frame(
+                Frame::NONE
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.line2))
+                    .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(
+                    RichText::new(tr("message.unsaved_title"))
+                        .font(fonts::sans_medium(17.0))
+                        .color(p.ink),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new(tr("message.unsaved_body")).color(p.ink2));
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add(theme::button(tr("message.unsaved_save")))
+                        .accessible_name(tr("message.unsaved_save"))
+                        .clicked()
+                    {
+                        choice = Some(UnsavedChoice::Save);
+                    }
+                    if ui
+                        .add(theme::button(tr("message.unsaved_discard")))
+                        .accessible_name(tr("message.unsaved_discard"))
+                        .clicked()
+                    {
+                        choice = Some(UnsavedChoice::Discard);
+                    }
+                    if ui
+                        .add(theme::button(tr("message.unsaved_cancel")))
+                        .accessible_name(tr("message.unsaved_cancel"))
+                        .clicked()
+                    {
+                        choice = Some(UnsavedChoice::Cancel);
+                    }
+                });
+            });
+        let choice = choice.or_else(|| modal.should_close().then_some(UnsavedChoice::Cancel));
+        match choice {
+            Some(UnsavedChoice::Save) => {
+                if let Some(pending) = self.unsaved.take() {
+                    self.save_then = Some(pending);
+                    self.save_native(ctx, false);
+                }
+            }
+            Some(UnsavedChoice::Discard) => {
+                if let Some(pending) = self.unsaved.take() {
+                    self.resolve_pending(pending, ctx);
+                }
+            }
+            Some(UnsavedChoice::Cancel) | None => {
+                self.unsaved = None;
+            }
+        }
+    }
+
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let requested = ctx.input(|i| i.viewport().close_requested());
+        if !requested {
+            return;
+        }
+        if self.force_close {
+            return;
+        }
+        if self.editor.is_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.unsaved.is_none() {
+                self.unsaved = Some(PendingAction::Close);
+            }
+        }
+    }
+
     /// Width and height of the hoop in millimetres.
     #[must_use]
     pub fn hoop_mm(&self) -> [f64; 2] {
@@ -369,49 +645,231 @@ impl RicuciApp {
     /// Draws the whole interface into `ui`. Tests call this through
     /// `egui_kittest`.
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let palette = theme::palette_of(ui);
+        self.theme_is_dark = ctx.theme() == egui::Theme::Dark;
         self.smooth_zoom = canvas::smooth_zoom(ui);
-        self.poll_files();
-        self.poll_dropped(ui.ctx());
+        self.poll_files(&ctx);
+        self.poll_dropped(&ctx);
 
+        if self.editor.panels == PanelStyle::Docked {
+            self.show_docked(ui, &palette);
+        } else {
+            self.show_floating(ui, &palette, &ctx);
+        }
+
+        if !self.palette.open && self.unsaved.is_none() {
+            self.handle_shortcuts(&ctx);
+        }
+        let entries = palette::entries(self);
+        if let Some(action) = palette::show(&ctx, &mut self.palette, &entries) {
+            action.run(self, &ctx);
+        }
+        self.show_unsaved_modal(&ctx, &palette);
+
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            self.paint_drop_hint(&ctx, &palette);
+        }
+        self.show_message(&ctx, &palette);
+    }
+
+    fn draw_canvas(&mut self, ui: &mut egui::Ui) {
+        self.editor.refresh();
+        let scene = Scene {
+            dev: self.dev,
+            cpu_s: self.cpu_s,
+            glass: self.editor.panels == PanelStyle::Floating,
+            playhead: self.trama.playhead(),
+        };
+        let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
+        self.viewport = output.viewport;
+        self.cursor_mm = output.cursor_mm;
+    }
+
+    fn show_docked(&mut self, ui: &mut egui::Ui, p: &Palette) {
         egui::Panel::top("top_bar")
-            .frame(theme::bar_frame(&palette))
-            .show(ui, |ui| self.top_bar(ui, &palette));
+            .exact_size(layout::HEADER_HEIGHT)
+            .resizable(false)
+            .frame(shell_frame(p, Margin::symmetric(12, 8)))
+            .show(ui, |ui| self.header_contents(ui, p));
 
         egui::Panel::bottom("status_bar")
-            .frame(theme::bar_frame(&palette))
-            .show(ui, |ui| self.status_bar(ui, &palette));
+            .exact_size(layout::STATUS_HEIGHT)
+            .resizable(false)
+            .frame(shell_frame(p, Margin::symmetric(14, 0)))
+            .show(ui, |ui| self.status_bar_contents(ui, p));
 
-        let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(palette.stage))
+        let tools_w = layout::tools_width(self.editor.mode);
+        egui::Panel::left("tool_bar")
+            .exact_size(tools_w)
+            .resizable(false)
+            .frame(shell_frame(p, Margin::symmetric(0, 8)))
             .show(ui, |ui| {
-                self.editor.refresh();
-                let scene = Scene {
-                    dev: self.dev,
-                    cpu_s: self.cpu_s,
-                    glass: self.editor.panels == crate::editor::PanelStyle::Floating,
-                    playhead: None,
-                };
-                let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
-                self.viewport = output.viewport;
-                self.cursor_mm = output.cursor_mm;
-                self.handle_shortcuts(ui.ctx());
+                ui.set_width(tools_w);
+                layout::tool_bar(ui, p, &mut self.editor);
             });
 
-        if hovering {
-            self.paint_drop_hint(ui.ctx(), &palette);
-        }
-        self.show_message(ui.ctx(), &palette);
+        egui::Panel::right("right_panel")
+            .exact_size(layout::RIGHT_WIDTH)
+            .resizable(false)
+            .frame(shell_frame(p, Margin::symmetric(8, 0)))
+            .show(ui, |ui| {
+                layout::right_panel(ui, p, &mut self.panel_tab, &mut self.editor);
+            });
+
+        egui::Panel::bottom("trama_bar")
+            .exact_size(layout::TRAMA_HEIGHT)
+            .resizable(false)
+            .frame(shell_frame(p, Margin::symmetric(16, 10)))
+            .show(ui, |ui| {
+                trama::show(ui, &mut self.trama, &mut self.editor);
+            });
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(p.stage))
+            .show(ui, |ui| self.draw_canvas(ui));
+    }
+
+    fn show_floating(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let window = ctx.content_rect();
+        let tools_height =
+            layout::tool_bar_height(self.editor.mode, self.editor.tool, self.editor.shape_kind);
+        let rects = layout::floating_rects(window, self.editor.mode, tools_height);
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(p.stage))
+            .show(ui, |ui| self.draw_canvas(ui));
+
+        // The header card.
+        let rect = rects.header;
+        egui::Area::new(egui::Id::unique("floating_header"))
+            .order(Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(rect.size());
+                ui.set_max_size(rect.size());
+                let painter = ui.painter().clone();
+                layout::paint_card(&painter, rect, layout::FLOAT_HEADER_RADIUS, p);
+                let _ = ui.interact(
+                    rect,
+                    egui::Id::unique("floating_header_blocker"),
+                    Sense::click(),
+                );
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width((rect.width() - 20.0).max(0.0));
+                        self.header_contents(ui, p);
+                    });
+            });
+
+        // The tool bar card.
+        let rect = rects.tools;
+        egui::Area::new(egui::Id::unique("floating_tools"))
+            .order(Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(rect.size());
+                ui.set_max_size(rect.size());
+                let painter = ui.painter().clone();
+                layout::paint_card(&painter, rect, layout::FLOAT_HEADER_RADIUS, p);
+                let _ = ui.interact(
+                    rect,
+                    egui::Id::unique("floating_tools_blocker"),
+                    Sense::click(),
+                );
+                ui.add_space(layout::TOOLS_PADDING);
+                ui.set_width(rect.width());
+                layout::tool_bar(ui, p, &mut self.editor);
+            });
+
+        // The right panel card.
+        let rect = rects.right;
+        egui::Area::new(egui::Id::unique("floating_right"))
+            .order(Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(rect.size());
+                ui.set_max_size(rect.size());
+                let painter = ui.painter().clone();
+                layout::paint_card(&painter, rect, layout::FLOAT_PANEL_RADIUS, p);
+                let _ = ui.interact(
+                    rect,
+                    egui::Id::unique("floating_right_blocker"),
+                    Sense::click(),
+                );
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(8, 0))
+                    .show(ui, |ui| {
+                        ui.set_width((rect.width() - 16.0).max(0.0));
+                        ui.set_min_height(rect.height());
+                        layout::right_panel(ui, p, &mut self.panel_tab, &mut self.editor);
+                    });
+            });
+
+        // The Trama card.
+        let rect = rects.trama;
+        egui::Area::new(egui::Id::unique("floating_trama"))
+            .order(Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(rect.size());
+                ui.set_max_size(rect.size());
+                let painter = ui.painter().clone();
+                layout::paint_card(&painter, rect, layout::FLOAT_PANEL_RADIUS, p);
+                let _ = ui.interact(
+                    rect,
+                    egui::Id::unique("floating_trama_blocker"),
+                    Sense::click(),
+                );
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((rect.width() - 32.0).max(0.0));
+                        trama::show(ui, &mut self.trama, &mut self.editor);
+                    });
+            });
+
+        // The status pill.
+        let rect = rects.status;
+        egui::Area::new(egui::Id::unique("floating_status"))
+            .order(Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(rect.size());
+                ui.set_max_size(rect.size());
+                let painter = ui.painter().clone();
+                let radius = (rect.height() * 0.5).round().clamp(0.0, 255.0) as u8;
+                layout::paint_card(&painter, rect, radius, p);
+                let _ = ui.interact(
+                    rect,
+                    egui::Id::unique("floating_status_blocker"),
+                    Sense::click(),
+                );
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(14, 1))
+                    .show(ui, |ui| {
+                        ui.set_width((rect.width() - 28.0).max(0.0));
+                        self.status_bar_contents(ui, p);
+                    });
+            });
     }
 
     /// Reads the events of the file service and updates the interface.
-    fn poll_files(&mut self) {
+    fn poll_files(&mut self, ctx: &egui::Context) {
         let events = self.files.poll();
         for event in events {
             match event {
-                FileEvent::Opened { name, bytes } => {
-                    let _ = self.open_bytes(&name, &bytes);
+                FileEvent::Opened { name, bytes, path } => {
+                    if self.open_expected {
+                        self.open_expected = false;
+                        let _ = self.open_from(&name, &bytes, path);
+                    } else if self.editor.is_dirty() {
+                        self.unsaved = Some(PendingAction::Drop { name, bytes, path });
+                    } else {
+                        let _ = self.open_from(&name, &bytes, path);
+                    }
                 }
                 FileEvent::Saved { name, warnings } => {
                     let warnings: Vec<String> = warnings
@@ -421,15 +879,39 @@ impl RicuciApp {
                     let text = tr_args("message.saved", &[("file", &name)]);
                     self.message = Some(MessageState::new(text, false, warnings));
                 }
-                FileEvent::Cancelled => {}
+                FileEvent::SavedNative { name, path } => {
+                    self.editor.set_file_name(name.clone());
+                    self.editor.mark_saved();
+                    self.file_path = path;
+                    if let Some((stem, _)) = name.rsplit_once('.')
+                        && !stem.is_empty()
+                    {
+                        stem.clone_into(&mut self.document_name);
+                    }
+                    let text = tr_args("message.saved", &[("file", &name)]);
+                    self.message = Some(MessageState::new(text, false, Vec::new()));
+                    if let Some(pending) = self.save_then.take() {
+                        self.resolve_pending(pending, ctx);
+                    }
+                }
+                FileEvent::Cancelled => {
+                    self.open_expected = false;
+                    self.save_then = None;
+                }
                 FileEvent::Failed(failure) => match failure {
                     FileFailure::Open { name, error } => {
+                        self.open_expected = false;
                         let reason = file_error_text(error);
                         self.show_open_failed(&name, reason);
                     }
                     FileFailure::Save { format, error } => {
                         let reason = file_error_text(error);
                         self.show_save_failed(format, reason);
+                    }
+                    FileFailure::SaveNative { error } => {
+                        self.save_then = None;
+                        let reason = file_error_text(error);
+                        self.show_save_native_failed(reason);
                     }
                 },
             }
@@ -557,85 +1039,227 @@ impl RicuciApp {
         }
     }
 
-    /// The title, the document name, the file buttons and the theme switch.
-    fn top_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.horizontal(|ui| {
-            ui.add_space(2.0);
+    /// The title, the document name, the file buttons, Annulla and Ripeti,
+    /// the mode and panel switches, Comandi and the theme.
+    fn header_contents(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let mut chosen_action: Option<Action> = None;
+        let mut chosen_format: Option<Format> = None;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
             ui.label(
                 RichText::new(tr("app.title"))
-                    .font(fonts::serif(20.0))
+                    .font(fonts::serif(18.0))
                     .color(p.ink),
             );
-            ui.add_space(18.0);
-
             let field = egui::TextEdit::singleline(&mut self.document_name)
                 .font(FontId::new(12.0, FontFamily::Monospace))
-                .desired_width(240.0)
-                .min_size(Vec2::new(240.0, theme::FIELD_HEIGHT))
-                .margin(Margin::symmetric(9, 7));
+                .desired_width(130.0)
+                .min_size(Vec2::new(130.0, 28.0))
+                .margin(Margin::symmetric(7, 5));
             ui.add(field).accessible_name(tr("header.document_name"));
 
-            ui.add_space(8.0);
+            if ui
+                .add(theme::small_button(tr("file.new")))
+                .accessible_name(tr("file.new"))
+                .clicked()
+            {
+                chosen_action = Some(Action::New);
+            }
             let open = ui
-                .add(theme::button(tr("file.open")))
-                .accessible_name(tr("file.open_name"));
-            if open.clicked() {
-                self.files.open(ui.ctx());
+                .add(theme::small_button(tr("file.open")))
+                .accessible_name(tr("file.open"));
+            if open.on_hover_text(tr("file.open_name")).clicked() {
+                chosen_action = Some(Action::Open);
+            }
+            if ui
+                .add(theme::small_button(tr("file.save")))
+                .accessible_name(tr("file.save"))
+                .clicked()
+            {
+                chosen_action = Some(Action::Save);
             }
 
-            let mut chosen: Option<Format> = None;
             let has_objects = !self.editor.document().objects.is_empty();
-            ui.add_enabled_ui(has_objects, |ui| {
-                let (response, _) = egui::containers::menu::MenuButton::from_button(theme::button(
-                    tr("file.save_as"),
-                ))
-                .ui(ui, |ui| {
-                    for format in WRITABLE {
-                        if ui
-                            .add(theme::small_button(files::format_label(format)))
-                            .clicked()
-                        {
-                            chosen = Some(format);
-                            ui.close();
-                        }
+            let export = ui
+                .add_enabled(has_objects, theme::small_button(tr("file.export")))
+                .accessible_name(tr("file.export"));
+            let export = export.on_hover_text(tr("file.export_name"));
+            let request = if self.export_menu_open {
+                self.export_menu_open = false;
+                Some(egui::SetOpenCommand::Bool(true))
+            } else if export.clicked() {
+                Some(egui::SetOpenCommand::Toggle)
+            } else {
+                None
+            };
+            let _ = egui::Popup::menu(&export).open_memory(request).show(|ui| {
+                for format in WRITABLE {
+                    if ui
+                        .add(theme::small_button(files::format_label(format)))
+                        .clicked()
+                    {
+                        chosen_format = Some(format);
+                        ui.close();
                     }
-                });
-                response.accessible_name(tr("file.save_as_name"));
+                }
             });
-            if let Some(format) = chosen {
-                self.start_save(ui.ctx(), format);
-            }
 
+            self.history_buttons(ui, p, &mut chosen_action);
+
+            let is_light = ctx.theme() == egui::Theme::Light;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.theme_switch(ui);
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if icons::icon_button(
+                    ui,
+                    p,
+                    &data::THEME_DARK,
+                    tr("header.theme_dark"),
+                    tr("header.theme_dark"),
+                    Vec2::splat(28.0),
+                    !is_light,
+                    None,
+                )
+                .clicked()
+                {
+                    ctx.set_theme(egui::ThemePreference::Dark);
+                }
+                if icons::icon_button(
+                    ui,
+                    p,
+                    &data::THEME_LIGHT,
+                    tr("header.theme_light"),
+                    tr("header.theme_light"),
+                    Vec2::splat(28.0),
+                    is_light,
+                    None,
+                )
+                .clicked()
+                {
+                    ctx.set_theme(egui::ThemePreference::Light);
+                }
+                let floating = self.editor.panels == PanelStyle::Floating;
+                if icons::icon_button(
+                    ui,
+                    p,
+                    &data::PANELS_FLOATING,
+                    tr("header.panels_floating"),
+                    tr("header.panels_floating"),
+                    Vec2::splat(28.0),
+                    floating,
+                    None,
+                )
+                .clicked()
+                {
+                    self.editor.panels = PanelStyle::Floating;
+                }
+                if icons::icon_button(
+                    ui,
+                    p,
+                    &data::PANELS_DOCKED,
+                    tr("header.panels_docked"),
+                    tr("header.panels_docked"),
+                    Vec2::splat(28.0),
+                    !floating,
+                    None,
+                )
+                .clicked()
+                {
+                    self.editor.panels = PanelStyle::Docked;
+                }
+                let commands = ui
+                    .add(theme::small_button(tr("header.commands")))
+                    .accessible_name(tr("header.commands"));
+                if commands.on_hover_text(tr("header.commands_hint")).clicked() {
+                    self.palette.open();
+                }
+                let expert = self.editor.mode == Mode::Expert;
+                if ui
+                    .add(theme::small_button(tr("header.mode_expert")).selected(expert))
+                    .accessible_name(tr("header.mode_expert"))
+                    .clicked()
+                {
+                    self.set_mode(Mode::Expert);
+                }
+                if ui
+                    .add(theme::small_button(tr("header.mode_simple")).selected(!expert))
+                    .accessible_name(tr("header.mode_simple"))
+                    .clicked()
+                {
+                    self.set_mode(Mode::Simple);
+                }
             });
+        });
+        if let Some(format) = chosen_format {
+            self.start_save(&ctx, format);
+        }
+        if let Some(action) = chosen_action {
+            action.run(self, &ctx);
+        }
+    }
+
+    fn history_buttons(&mut self, ui: &mut egui::Ui, p: &Palette, chosen: &mut Option<Action>) {
+        let undo_kind = self.editor.undo_kind();
+        let undo_enabled = undo_kind.is_some();
+        let undo_label = match undo_kind {
+            Some(kind) => tr_args(
+                "header.undo_step",
+                &[("step", actions::undo_step_text(kind))],
+            ),
+            None => tr("header.undo").to_owned(),
+        };
+        ui.add_enabled_ui(undo_enabled, |ui| {
+            if icons::icon_button(
+                ui,
+                p,
+                &extra::UNDO,
+                &undo_label,
+                &undo_label,
+                Vec2::splat(28.0),
+                false,
+                None,
+            )
+            .clicked()
+            {
+                *chosen = Some(Action::Undo);
+            }
+        });
+
+        let redo_kind = self.editor.redo_kind();
+        let redo_enabled = redo_kind.is_some();
+        let redo_label = match redo_kind {
+            Some(kind) => tr_args(
+                "header.redo_step",
+                &[("step", actions::undo_step_text(kind))],
+            ),
+            None => tr("header.redo").to_owned(),
+        };
+        ui.add_enabled_ui(redo_enabled, |ui| {
+            if icons::icon_button(
+                ui,
+                p,
+                &extra::REDO,
+                &redo_label,
+                &redo_label,
+                Vec2::splat(28.0),
+                false,
+                None,
+            )
+            .clicked()
+            {
+                *chosen = Some(Action::Redo);
+            }
         });
     }
 
-    /// The segmented switch between the light and the dark theme.
-    fn theme_switch(&mut self, ui: &mut egui::Ui) {
-        let theme = ui.ctx().theme();
-        let is_light = theme == egui::Theme::Light;
-
-        // Right to left: dark first, so light is drawn on the left.
-        if ui
-            .add(theme::button(tr("header.theme_dark")).selected(!is_light))
-            .clicked()
-        {
-            ui.ctx().set_theme(egui::ThemePreference::Dark);
-        }
-        if ui
-            .add(theme::button(tr("header.theme_light")).selected(is_light))
-            .clicked()
-        {
-            ui.ctx().set_theme(egui::ThemePreference::Light);
-        }
-    }
-
-    /// The size of the hoop, the pointer position and the zoom controls.
-    fn status_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// The size of the hoop, the pointer position, the unsaved dot and the
+    /// zoom controls.
+    fn status_bar_contents(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mono = FontId::new(11.0, FontFamily::Monospace);
+        ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
+        ui.spacing_mut().interact_size.y = 22.0;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             ui.label(
                 RichText::new(hoop_size_text(self.hoop_mm()))
                     .font(mono.clone())
@@ -649,29 +1273,31 @@ impl RicuciApp {
                     "status.design",
                     &[("stitches", &stitches), ("colors", &colors)],
                 );
-                ui.add_space(10.0);
                 ui.label(RichText::new(text).font(mono.clone()).color(p.ink2));
             }
             if let Some(cursor) = self.cursor_mm {
-                ui.add_space(10.0);
                 ui.label(
                     RichText::new(cursor_text(cursor))
                         .font(mono.clone())
                         .color(p.ink2),
                 );
             }
+            if self.editor.is_dirty() {
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.0, p.acc);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(Role::Image, true, tr("status.unsaved"))
+                });
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let fit = ui
-                    .add(theme::small_button(tr("view.fit_label")))
-                    .accessible_name(tr("view.fit"));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let fit = status_button(ui, tr("view.fit_label"), tr("view.fit"));
                 if fit.clicked() {
                     self.fit();
                 }
 
-                let zoom_in = ui
-                    .add(theme::small_button(tr("view.zoom_in_label")))
-                    .accessible_name(tr("view.zoom_in"));
+                let zoom_in = status_button(ui, tr("view.zoom_in_label"), tr("view.zoom_in"));
                 if zoom_in.clicked() {
                     self.zoom_about_center(ZOOM_STEP);
                 }
@@ -682,9 +1308,7 @@ impl RicuciApp {
                 );
                 ui.label(RichText::new(percent).font(mono.clone()).color(p.ink2));
 
-                let zoom_out = ui
-                    .add(theme::small_button(tr("view.zoom_out_label")))
-                    .accessible_name(tr("view.zoom_out"));
+                let zoom_out = status_button(ui, tr("view.zoom_out_label"), tr("view.zoom_out"));
                 if zoom_out.clicked() {
                     self.zoom_about_center(1.0 / ZOOM_STEP);
                 }
@@ -692,46 +1316,105 @@ impl RicuciApp {
         });
     }
 
-    /// Ctrl + 0 frames the hoop, Ctrl + «+» and Ctrl + «−» zoom by a step,
-    /// Ctrl + O opens a file.
+    /// The global shortcuts, outside the text fields (ADR 0015, point 8).
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (open, fit, zoom_in, zoom_out) = ctx.input(|i| {
-            let shortcut = i.modifiers.command || i.modifiers.ctrl;
-            // Ctrl + O once per press: a held key repeats, and each repeat
-            // would ask for another dialog.
-            let open = i.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key: egui::Key::O,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } if modifiers.command || modifiers.ctrl
-                )
-            });
-            (
-                open,
-                shortcut && i.key_pressed(egui::Key::Num0),
-                shortcut && i.key_pressed(egui::Key::Plus),
-                shortcut && i.key_pressed(egui::Key::Minus),
-            )
-        });
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let mut actions_to_run: Vec<Action> = Vec::new();
+        ctx.input_mut(|i| {
+            let cmd = Modifiers::COMMAND;
+            let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
 
-        if open {
-            self.files.open(ctx);
-        } else if fit {
-            self.fit();
-        } else if zoom_in {
-            self.zoom_about_center(ZOOM_STEP);
-        } else if zoom_out {
-            self.zoom_about_center(1.0 / ZOOM_STEP);
+            if i.consume_key(cmd_shift, Key::S) {
+                actions_to_run.push(Action::SaveAs);
+            }
+            if i.consume_key(cmd_shift, Key::Z) {
+                actions_to_run.push(Action::Redo);
+            }
+            if i.consume_key(cmd, Key::Z) {
+                actions_to_run.push(Action::Undo);
+            }
+            if i.consume_key(cmd, Key::Y) {
+                actions_to_run.push(Action::Redo);
+            }
+            if i.consume_key(cmd, Key::N) {
+                actions_to_run.push(Action::New);
+            }
+            if i.consume_key(cmd, Key::O) {
+                actions_to_run.push(Action::Open);
+            }
+            if i.consume_key(cmd, Key::S) {
+                actions_to_run.push(Action::Save);
+            }
+            if i.consume_key(cmd, Key::K) {
+                actions_to_run.push(Action::Commands);
+            }
+            if i.consume_key(cmd, Key::D) {
+                actions_to_run.push(Action::Duplicate);
+            }
+            if i.consume_key(cmd, Key::C) {
+                actions_to_run.push(Action::Copy);
+            }
+            if i.consume_key(cmd, Key::V) {
+                actions_to_run.push(Action::Paste);
+            }
+            if i.consume_key(cmd, Key::A) {
+                actions_to_run.push(Action::SelectAll);
+            }
+            if i.consume_key(cmd, Key::Num0) {
+                actions_to_run.push(Action::Fit);
+            }
+            if i.consume_key(cmd, Key::Plus) {
+                actions_to_run.push(Action::ZoomIn);
+            }
+            if i.consume_key(cmd, Key::Minus) {
+                actions_to_run.push(Action::ZoomOut);
+            }
+            if i.consume_key(Modifiers::SHIFT, Key::E) {
+                actions_to_run.push(Action::ToggleMode);
+            }
+            if i.consume_key(Modifiers::SHIFT, Key::T) {
+                actions_to_run.push(Action::ToggleTheme);
+            }
+            if i.consume_key(Modifiers::SHIFT, Key::P) {
+                actions_to_run.push(Action::TogglePanels);
+            }
+
+            if consume_plain(i, Key::Delete) | consume_plain(i, Key::Backspace) {
+                actions_to_run.push(Action::Delete);
+            }
+            for (key, view) in [
+                (Key::Num1, ViewMode::Realistic),
+                (Key::Num2, ViewMode::Stitches),
+                (Key::Num3, ViewMode::Outlines),
+            ] {
+                if consume_plain(i, key) {
+                    actions_to_run.push(Action::View(view));
+                }
+            }
+            for (key, tool) in [
+                (Key::V, Tool::Select),
+                (Key::H, Tool::Pan),
+                (Key::A, Tool::Nodes),
+                (Key::R, Tool::Line),
+                (Key::S, Tool::Column),
+                (Key::F, Tool::Fill),
+                (Key::U, Tool::Shapes),
+                (Key::M, Tool::Measure),
+            ] {
+                if consume_plain(i, key) && actions::tool_from_key(key) == Some(tool) {
+                    actions_to_run.push(Action::Tool(tool));
+                }
+            }
+        });
+        for action in actions_to_run {
+            action.run(self, ctx);
         }
     }
 
     /// Frames the hoop in the canvas, as «Adatta» and Ctrl + 0 do.
-    fn fit(&mut self) {
+    pub(crate) fn fit(&mut self) {
         if self.viewport.width() < 1.0 || self.viewport.height() < 1.0 {
             self.canvas.fit_pending = true;
             return;
@@ -746,7 +1429,7 @@ impl RicuciApp {
     }
 
     /// Zooms by `factor` around the centre of the canvas.
-    fn zoom_about_center(&mut self, factor: f32) {
+    pub(crate) fn zoom_about_center(&mut self, factor: f32) {
         if self.viewport.width() < 1.0 || self.viewport.height() < 1.0 {
             return;
         }
@@ -768,6 +1451,45 @@ impl RicuciApp {
             }
         }
     }
+}
+
+/// Small button of the status bar, short enough for its 28 px height.
+fn status_button(ui: &mut egui::Ui, text: &str, accessible: &str) -> egui::Response {
+    let response = ui.add(
+        egui::Button::new(RichText::new(text).size(11.5))
+            .min_size(Vec2::new(0.0, 22.0))
+            .corner_radius(CornerRadius::same(theme::FIELD_RADIUS)),
+    );
+    response.accessible_name(accessible)
+}
+
+/// Panel frame of the shell: `panel` fill, a `line` border and `margin`.
+fn shell_frame(p: &Palette, margin: Margin) -> Frame {
+    Frame::NONE
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0, p.line))
+        .inner_margin(margin)
+}
+
+/// Consumes a key press without Ctrl, Alt or Shift.
+fn consume_plain(input: &mut egui::InputState, key: Key) -> bool {
+    let before = input.events.len();
+    input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key {
+                key: event_key,
+                pressed: true,
+                modifiers,
+                ..
+            } if *event_key == key
+                && !modifiers.ctrl
+                && !modifiers.command
+                && !modifiers.alt
+                && !modifiers.shift
+        )
+    });
+    input.events.len() != before
 }
 
 /// «Telaio 100 × 100 mm».
@@ -808,13 +1530,31 @@ fn warning_text(code: WarningCode) -> &'static str {
 
 /// Italian text of an error that stopped a file from opening.
 #[allow(unreachable_patterns)]
-fn open_error_text(err: &OpenError) -> &'static str {
+fn open_error_text(err: &OpenError) -> String {
     match err {
-        OpenError::UnknownFormat => tr("error.unknown_format"),
-        OpenError::TooLarge => tr("error.too_large"),
-        OpenError::DesignTooLarge => tr("error.design_too_large"),
-        OpenError::Read(read) => read_error_text(read),
-        _ => tr("error.other"),
+        OpenError::UnknownFormat => tr("error.unknown_format").to_owned(),
+        OpenError::TooLarge => tr("error.too_large").to_owned(),
+        OpenError::DesignTooLarge => tr("error.design_too_large").to_owned(),
+        OpenError::Read(read) => read_error_text(read).to_owned(),
+        OpenError::Native(native) => native_error_text(native),
+        _ => tr("error.other").to_owned(),
+    }
+}
+
+/// Italian text of a native `.ric` file error (ADR 0014).
+#[allow(unreachable_patterns)]
+fn native_error_text(err: &NativeError) -> String {
+    match err {
+        NativeError::TooLarge => tr("error.native_too_large").to_owned(),
+        NativeError::NotRicuci => tr("error.native_not_ricuci").to_owned(),
+        NativeError::UnsupportedVersion(version) => tr_args(
+            "error.native_unsupported_version",
+            &[("version", &version.to_string())],
+        ),
+        NativeError::Malformed(_) => tr("error.native_malformed").to_owned(),
+        NativeError::Invalid(_) => tr("error.native_invalid").to_owned(),
+        NativeError::NotImplemented => tr("error.native_not_ready").to_owned(),
+        _ => tr("error.other").to_owned(),
     }
 }
 
@@ -868,6 +1608,16 @@ fn file_error_text(err: FileError) -> &'static str {
 impl eframe::App for RicuciApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.cpu_s = frame.info().cpu_usage;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.parent_installed
+            && let Some(window) = frame.winit_window().cloned()
+        {
+            let attach: std::sync::Arc<files::ParentHook> =
+                std::sync::Arc::new(move |dialog| dialog.set_parent(window.as_ref()));
+            self.files.set_parent(attach);
+            self.parent_installed = true;
+        }
+        self.handle_close_request(ui.ctx());
         self.smoke_tick(ui.ctx());
         self.show(ui);
     }
@@ -1121,6 +1871,34 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(write_error_text(&err), expected, "{err:?}");
         }
+    }
+
+    #[test]
+    fn every_native_error_has_its_italian_text() {
+        assert_eq!(
+            native_error_text(&NativeError::TooLarge),
+            "il file supera i 64 MB."
+        );
+        assert_eq!(
+            native_error_text(&NativeError::NotRicuci),
+            "il file non è un disegno di Ricuci."
+        );
+        assert_eq!(
+            native_error_text(&NativeError::UnsupportedVersion(2)),
+            "il file è di una versione più recente di Ricuci (2)."
+        );
+        assert_eq!(
+            native_error_text(&NativeError::Malformed("x".into())),
+            "il file è danneggiato."
+        );
+        assert_eq!(
+            native_error_text(&NativeError::Invalid("x".into())),
+            "il file contiene dati che Ricuci non accetta."
+        );
+        assert_eq!(
+            open_error_text(&OpenError::Native(NativeError::NotRicuci)),
+            "il file non è un disegno di Ricuci."
+        );
     }
 
     #[test]

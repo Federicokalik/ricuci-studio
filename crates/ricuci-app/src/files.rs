@@ -12,6 +12,7 @@
 //! open does nothing. Sizes are checked before reading wherever the platform
 //! gives them, in the browser too.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -20,6 +21,19 @@ use eframe::egui;
 use ricuci_formats::{Format, MAX_INPUT_LEN, READABLE, WarningCode};
 
 use crate::i18n::tr;
+
+/// Largest file the service reads: machine files are still limited by
+/// [`MAX_INPUT_LEN`] when `document::open` parses them; `.ric` files have the
+/// larger native limit (ADR 0014).
+const MAX_READ_LEN: usize = if MAX_INPUT_LEN > ricuci_doc::native::MAX_FILE_BYTES {
+    MAX_INPUT_LEN
+} else {
+    ricuci_doc::native::MAX_FILE_BYTES
+};
+
+/// Builds a native file dialog with the parent window attached.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ParentHook = dyn Fn(rfd::FileDialog) -> rfd::FileDialog + Send + Sync;
 
 /// Why a file operation failed before reaching the open or write code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +63,11 @@ pub enum FileFailure {
         /// What went wrong.
         error: FileError,
     },
+    /// Writing the native `.ric` file failed.
+    SaveNative {
+        /// What went wrong.
+        error: FileError,
+    },
 }
 
 /// What a dialog or a drop did, sent to the application.
@@ -60,6 +79,8 @@ pub enum FileEvent {
         name: String,
         /// Its bytes.
         bytes: Vec<u8>,
+        /// Path on the desktop, when a dialog or a drop gave one.
+        path: Option<PathBuf>,
     },
     /// A file was saved on disk or downloaded.
     Saved {
@@ -68,6 +89,13 @@ pub enum FileEvent {
         /// What the writer had to change, to show with the message.
         warnings: Vec<WarningCode>,
     },
+    /// A native `.ric` file was saved on disk or downloaded.
+    SavedNative {
+        /// Name of the saved file.
+        name: String,
+        /// Path on the desktop, when there is one.
+        path: Option<PathBuf>,
+    },
     /// The user closed the dialog without choosing a file.
     Cancelled,
     /// Opening or saving failed.
@@ -75,12 +103,14 @@ pub enum FileEvent {
 }
 
 /// The file service owned by the application.
-#[derive(Debug)]
 pub struct Files {
     tx: Sender<FileEvent>,
     rx: Receiver<FileEvent>,
     /// Set while a dialog is open.
     busy: Arc<AtomicBool>,
+    /// Attaches the main window to the desktop file dialogs (ADR 0012).
+    #[cfg(not(target_arch = "wasm32"))]
+    parent: Option<Arc<ParentHook>>,
     /// Object URL of the last browser download, revoked at the next one.
     #[cfg(target_arch = "wasm32")]
     last_url: std::cell::RefCell<Option<String>>,
@@ -95,9 +125,17 @@ impl Files {
             tx,
             rx,
             busy: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            parent: None,
             #[cfg(target_arch = "wasm32")]
             last_url: std::cell::RefCell::new(None),
         }
+    }
+
+    /// Sets the parent window for the desktop dialogs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_parent(&mut self, parent: Arc<ParentHook>) {
+        self.parent = Some(parent);
     }
 
     /// Events that arrived since the last call.
@@ -147,6 +185,40 @@ impl Files {
         self.save_browser(ctx, format, file_name, bytes, warnings);
     }
 
+    /// Saves the native `.ric` file: asks for a path on the desktop, downloads
+    /// it in the browser. Nothing happens while another dialog is open.
+    pub fn save_native(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        if !self.begin() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.save_native_desktop(ctx, file_name, bytes);
+        #[cfg(target_arch = "wasm32")]
+        self.save_native_browser(ctx, file_name, bytes);
+    }
+
+    /// Writes the native `.ric` file to an existing `path` on the desktop,
+    /// without asking; in the browser it is a download. Nothing happens while
+    /// another dialog is open.
+    pub fn save_native_to(
+        &self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        file_name: String,
+        bytes: Vec<u8>,
+    ) {
+        if !self.begin() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.save_native_to_desktop(ctx, path, file_name, bytes);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            self.save_native_browser(ctx, file_name, bytes);
+        }
+    }
+
     /// Reads a file dropped on the window.
     pub fn dropped(&self, ctx: &egui::Context, file: egui::DroppedFileHandle) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -155,8 +227,13 @@ impl Files {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let name = dropped_name(&file);
-                let event = match read_path(file.path()) {
-                    Ok(bytes) => FileEvent::Opened { name, bytes },
+                let path = file.path().to_path_buf();
+                let event = match read_path(&path) {
+                    Ok(bytes) => FileEvent::Opened {
+                        name,
+                        bytes,
+                        path: Some(path),
+                    },
                     Err(error) => FileEvent::Failed(FileFailure::Open { name, error }),
                 };
                 send(&tx, &ctx, event);
@@ -171,7 +248,7 @@ impl Files {
                 // The browser gives the size: refuse before reading.
                 if file
                     .web_file()
-                    .is_some_and(|f| f.size() > MAX_INPUT_LEN as f64)
+                    .is_some_and(|f| f.size() > MAX_READ_LEN as f64)
                 {
                     let error = FileError::TooLarge;
                     send(
@@ -182,13 +259,17 @@ impl Files {
                     return;
                 }
                 let event = match file.bytes_async().await {
-                    Ok(bytes) if bytes.len() > MAX_INPUT_LEN => {
+                    Ok(bytes) if bytes.len() > MAX_READ_LEN => {
                         FileEvent::Failed(FileFailure::Open {
                             name,
                             error: FileError::TooLarge,
                         })
                     }
-                    Ok(bytes) => FileEvent::Opened { name, bytes },
+                    Ok(bytes) => FileEvent::Opened {
+                        name,
+                        bytes,
+                        path: None,
+                    },
                     Err(_) => FileEvent::Failed(FileFailure::Open {
                         name,
                         error: FileError::DiskRead,
@@ -203,19 +284,29 @@ impl Files {
     fn open_desktop(&self, ctx: &egui::Context) {
         let tx = self.tx.clone();
         let busy = Arc::clone(&self.busy);
+        let parent = self.parent.clone();
         let ctx = ctx.clone();
         let filter_name = tr("file.filter_name").to_owned();
-        let extensions: Vec<&'static str> = READABLE.iter().map(|f| f.extension()).collect();
+        let extensions: Vec<&'static str> = std::iter::once("ric")
+            .chain(READABLE.iter().map(|f| f.extension()))
+            .collect();
         std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .add_filter(filter_name, &extensions)
-                .pick_file();
+            let dialog = rfd::FileDialog::new().add_filter(filter_name, &extensions);
+            let dialog = match &parent {
+                Some(attach) => attach(dialog),
+                None => dialog,
+            };
+            let picked = dialog.pick_file();
             let event = match picked {
                 None => FileEvent::Cancelled,
                 Some(path) => {
                     let name = file_name_of_path(&path);
                     match read_path(&path) {
-                        Ok(bytes) => FileEvent::Opened { name, bytes },
+                        Ok(bytes) => FileEvent::Opened {
+                            name,
+                            bytes,
+                            path: Some(path),
+                        },
                         Err(error) => FileEvent::Failed(FileFailure::Open { name, error }),
                     }
                 }
@@ -231,7 +322,9 @@ impl Files {
         let busy = Arc::clone(&self.busy);
         let ctx = ctx.clone();
         let filter_name = tr("file.filter_name").to_owned();
-        let extensions: Vec<&'static str> = READABLE.iter().map(|f| f.extension()).collect();
+        let extensions: Vec<&'static str> = std::iter::once("ric")
+            .chain(READABLE.iter().map(|f| f.extension()))
+            .collect();
         wasm_bindgen_futures::spawn_local(async move {
             let picked = rfd::AsyncFileDialog::new()
                 .add_filter(filter_name, &extensions)
@@ -243,20 +336,24 @@ impl Files {
                     let name = handle.file_name();
                     // A picked handle is readable, so `inner` is the file;
                     // the browser gives its size before reading.
-                    if handle.inner().size() > MAX_INPUT_LEN as f64 {
+                    if handle.inner().size() > MAX_READ_LEN as f64 {
                         FileEvent::Failed(FileFailure::Open {
                             name,
                             error: FileError::TooLarge,
                         })
                     } else {
                         let bytes = handle.read().await;
-                        if bytes.len() > MAX_INPUT_LEN {
+                        if bytes.len() > MAX_READ_LEN {
                             FileEvent::Failed(FileFailure::Open {
                                 name,
                                 error: FileError::TooLarge,
                             })
                         } else {
-                            FileEvent::Opened { name, bytes }
+                            FileEvent::Opened {
+                                name,
+                                bytes,
+                                path: None,
+                            }
                         }
                     }
                 }
@@ -277,14 +374,19 @@ impl Files {
     ) {
         let tx = self.tx.clone();
         let busy = Arc::clone(&self.busy);
+        let parent = self.parent.clone();
         let ctx = ctx.clone();
         let filter_name = format_label(format);
         let extension = format.extension();
         std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
+            let dialog = rfd::FileDialog::new()
                 .add_filter(filter_name, &[extension])
-                .set_file_name(&file_name)
-                .save_file();
+                .set_file_name(&file_name);
+            let dialog = match &parent {
+                Some(attach) => attach(dialog),
+                None => dialog,
+            };
+            let picked = dialog.save_file();
             let event = match picked {
                 None => FileEvent::Cancelled,
                 Some(path) => match write_atomic(&path, &bytes) {
@@ -298,6 +400,86 @@ impl Files {
             busy.store(false, Ordering::Release);
             send(&tx, &ctx, event);
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_native_desktop(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        let tx = self.tx.clone();
+        let busy = Arc::clone(&self.busy);
+        let parent = self.parent.clone();
+        let ctx = ctx.clone();
+        let filter_name = tr("file.filter_native").to_owned();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new()
+                .add_filter(filter_name, &["ric"])
+                .set_file_name(&file_name);
+            let dialog = match &parent {
+                Some(attach) => attach(dialog),
+                None => dialog,
+            };
+            let picked = dialog.save_file();
+            let event = match picked {
+                None => FileEvent::Cancelled,
+                Some(path) => match write_atomic(&path, &bytes) {
+                    Ok(()) => FileEvent::SavedNative {
+                        name: file_name_of_path(&path),
+                        path: Some(path),
+                    },
+                    Err(error) => FileEvent::Failed(FileFailure::SaveNative { error }),
+                },
+            };
+            busy.store(false, Ordering::Release);
+            send(&tx, &ctx, event);
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_native_to_desktop(
+        &self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        file_name: String,
+        bytes: Vec<u8>,
+    ) {
+        let tx = self.tx.clone();
+        let busy = Arc::clone(&self.busy);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let name = if file_name.is_empty() {
+                file_name_of_path(&path)
+            } else {
+                file_name
+            };
+            let event = match write_atomic(&path, &bytes) {
+                Ok(()) => FileEvent::SavedNative {
+                    name,
+                    path: Some(path),
+                },
+                Err(error) => FileEvent::Failed(FileFailure::SaveNative { error }),
+            };
+            busy.store(false, Ordering::Release);
+            send(&tx, &ctx, event);
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn save_native_browser(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        let event = match download(&file_name, &bytes) {
+            Ok(url) => {
+                if let Some(old) = self.last_url.replace(Some(url)) {
+                    let _ = web_sys::Url::revoke_object_url(&old);
+                }
+                FileEvent::SavedNative {
+                    name: file_name,
+                    path: None,
+                }
+            }
+            Err(()) => FileEvent::Failed(FileFailure::SaveNative {
+                error: FileError::DiskWrite,
+            }),
+        };
+        self.busy.store(false, Ordering::Release);
+        send(&self.tx, ctx, event);
     }
 
     /// The browser saves by downloading, straight from the click on the format.
@@ -365,6 +547,14 @@ impl Default for Files {
     }
 }
 
+impl std::fmt::Debug for Files {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Files")
+            .field("busy", &self.is_busy())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Sends an event and wakes the application to read it.
 fn send(tx: &Sender<FileEvent>, ctx: &egui::Context, event: FileEvent) {
     let _ = tx.send(event);
@@ -380,7 +570,6 @@ fn dropped_name(file: &egui::DroppedFileHandle) -> String {
 }
 
 /// Name of a file from its path, for messages.
-#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn file_name_of_path(path: &std::path::Path) -> String {
     path.file_name()
@@ -406,7 +595,7 @@ pub fn read_path(path: &std::path::Path) -> Result<Vec<u8>, FileError> {
     if !metadata.is_file() {
         return Err(FileError::DiskRead);
     }
-    let limit = MAX_INPUT_LEN as u64;
+    let limit = MAX_READ_LEN as u64;
     if metadata.len() > limit {
         return Err(FileError::TooLarge);
     }
@@ -414,7 +603,7 @@ pub fn read_path(path: &std::path::Path) -> Result<Vec<u8>, FileError> {
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| FileError::DiskRead)?;
-    if bytes.len() > MAX_INPUT_LEN {
+    if bytes.len() > MAX_READ_LEN {
         return Err(FileError::TooLarge);
     }
     Ok(bytes)
@@ -459,6 +648,17 @@ pub const MAX_STEM_CHARS: usize = 120;
 /// - nothing left becomes `ricamo`.
 #[must_use]
 pub fn proposed_file_name(document_name: &str, format: Format) -> String {
+    format!("{}.{}", clean_stem(document_name), format.extension())
+}
+
+/// Proposed name of a native `.ric` file: the document name made safe, with
+/// the `ric` extension.
+#[must_use]
+pub fn proposed_native_name(document_name: &str) -> String {
+    format!("{}.ric", clean_stem(document_name))
+}
+
+fn clean_stem(document_name: &str) -> String {
     let cleaned: String = document_name
         .chars()
         .filter(|c| {
@@ -471,11 +671,14 @@ pub fn proposed_file_name(document_name: &str, format: Format) -> String {
     let stem = cleaned.trim().trim_end_matches(['.', ' ']);
     let stem = if stem.is_empty() { "ricamo" } else { stem };
     let reserved = is_reserved_name(stem);
-    format!(
-        "{}{stem}.{}",
-        if reserved { "_" } else { "" },
-        format.extension()
-    )
+    format!("{}{stem}", if reserved { "_" } else { "" })
+}
+
+/// `true` when `path` has the `.ric` extension, in any case.
+#[must_use]
+pub fn has_native_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ric"))
 }
 
 /// `true` for the names Windows keeps for devices, with or without an
@@ -525,6 +728,32 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Current UTC time as `YYYYMMDDHHmmss`.
 #[must_use]
 pub fn now_stamp() -> String {
+    stamp_from_unix_seconds(now_unix_seconds())
+}
+
+/// UTC date as ISO 8601 (`2026-12-19T10:30:00Z`) from Unix seconds; the
+/// `saved_at` of the `.ric` file (ADR 0014).
+#[must_use]
+pub fn iso_from_unix_seconds(seconds: i64) -> String {
+    let stamp = stamp_from_unix_seconds(seconds);
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &stamp[0..4],
+        &stamp[4..6],
+        &stamp[6..8],
+        &stamp[8..10],
+        &stamp[10..12],
+        &stamp[12..14]
+    )
+}
+
+/// Current UTC time as ISO 8601 (`2026-12-19T10:30:00Z`).
+#[must_use]
+pub fn now_iso_utc() -> String {
+    iso_from_unix_seconds(now_unix_seconds())
+}
+
+fn now_unix_seconds() -> i64 {
     #[cfg(not(target_arch = "wasm32"))]
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -545,7 +774,7 @@ pub fn now_stamp() -> String {
                 0
             }
         });
-    stamp_from_unix_seconds(seconds)
+    seconds
 }
 
 #[cfg(test)]
@@ -579,6 +808,15 @@ mod tests {
     fn a_date_before_the_epoch_stays_valid() {
         // One day before 1970-01-01.
         assert_eq!(stamp_from_unix_seconds(-86_400), "19691231000000");
+    }
+
+    #[test]
+    fn the_iso_date_of_the_native_file_is_in_utc() {
+        assert_eq!(iso_from_unix_seconds(0), "1970-01-01T00:00:00Z");
+        // 2026-12-18 12:34:56 UTC.
+        assert_eq!(iso_from_unix_seconds(1_797_597_296), "2026-12-18T12:34:56Z");
+        assert_eq!(now_iso_utc().len(), 20);
+        assert!(now_iso_utc().ends_with('Z'));
     }
 
     #[test]
@@ -623,7 +861,7 @@ mod tests {
 
         let big = dir.join("big.dst");
         let file = std::fs::File::create(&big).unwrap();
-        file.set_len(MAX_INPUT_LEN as u64 + 1).unwrap();
+        file.set_len(MAX_READ_LEN as u64 + 1).unwrap();
         drop(file);
         assert_eq!(read_path(&big), Err(FileError::TooLarge));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -633,5 +871,9 @@ mod tests {
     fn an_empty_name_becomes_ricamo() {
         assert_eq!(proposed_file_name("", Format::Dst), "ricamo.dst");
         assert_eq!(proposed_file_name("  \t\u{1}  ", Format::Vp3), "ricamo.vp3");
+        assert_eq!(proposed_native_name("Rosa canina"), "Rosa canina.ric");
+        assert_eq!(proposed_native_name("NUL"), "_NUL.ric");
+        assert!(has_native_extension(std::path::Path::new("a.RIC")));
+        assert!(!has_native_extension(std::path::Path::new("a.pes")));
     }
 }
