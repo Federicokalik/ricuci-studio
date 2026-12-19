@@ -50,7 +50,6 @@ fn needles(out: &MachineOutput, id: ObjectId) -> Vec<Vec2> {
 }
 
 #[test]
-#[ignore = "P6 D"]
 fn a_shape_on_top_makes_a_hole_with_overlap() {
     let mut doc = Document::new();
     let mut history = History::new();
@@ -89,7 +88,6 @@ fn a_shape_on_top_makes_a_hole_with_overlap() {
 }
 
 #[test]
-#[ignore = "P6 D"]
 fn the_hole_follows_the_shape_above() {
     let mut doc = Document::new();
     let mut history = History::new();
@@ -128,7 +126,6 @@ fn the_hole_follows_the_shape_above() {
 }
 
 #[test]
-#[ignore = "P6 D"]
 fn equal_fills_that_touch_are_merged() {
     let mut doc = Document::new();
     let mut history = History::new();
@@ -168,7 +165,6 @@ fn equal_fills_that_touch_are_merged() {
 }
 
 #[test]
-#[ignore = "P6 D"]
 fn different_threads_running_stitches_and_switches_off_only_add() {
     let base = || {
         let mut doc = Document::new();
@@ -216,7 +212,6 @@ fn different_threads_running_stitches_and_switches_off_only_add() {
 }
 
 #[test]
-#[ignore = "P6 D"]
 fn unisci_and_sottrai() {
     let mut doc = Document::new();
     doc.settings.auto_holes = false;
@@ -303,5 +298,136 @@ fn unisci_and_sottrai() {
     assert_eq!(
         auto::merge_command(&plain, &[ObjectId(0)]),
         Err(Refusal::WrongCount)
+    );
+}
+
+#[test]
+fn cache_tracks_linked_geometry_and_ignores_unrelated_objects() {
+    let mut doc = Document::new();
+    let mut base = fill(0, Shape::rect(Vec2::ZERO, Vec2::new(10.0, 10.0)), RED);
+    if let ObjectBody::Shape { knockouts, .. } = &mut base.body {
+        knockouts.push(ObjectId(1));
+    }
+    doc.objects = vec![
+        base,
+        fill(
+            1,
+            Shape::rect(Vec2::new(20.0, 0.0), Vec2::new(25.0, 5.0)),
+            BLUE,
+        ),
+        fill(
+            2,
+            Shape::rect(Vec2::new(30.0, 0.0), Vec2::new(35.0, 5.0)),
+            BLUE,
+        ),
+    ];
+    let mut cache = StitchCache::new();
+    let a = cache.stitches(&doc, &doc.objects[0]).unwrap();
+    if let ObjectBody::Shape { shape, .. } = &mut doc.objects[2].body {
+        shape.nodes[0].pos.x += 1.0;
+    }
+    let b = cache.stitches(&doc, &doc.objects[0]).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    if let ObjectBody::Shape { shape, .. } = &mut doc.objects[1].body {
+        shape.nodes[0].pos.x += 1.0;
+    }
+    let c = cache.stitches(&doc, &doc.objects[0]).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&b, &c));
+}
+
+#[test]
+fn disjoint_pieces_generate_trim_and_pick_contours() {
+    use ricuci_doc::{Contour, ContourRole};
+    let mut doc = Document::new();
+    let mut object = fill(0, Shape::rect(Vec2::ZERO, Vec2::new(10.0, 10.0)), RED);
+    if let ObjectBody::Shape { contours, .. } = &mut object.body {
+        contours.push(Contour {
+            shape: Shape::rect(Vec2::new(50.0, 0.0), Vec2::new(60.0, 10.0)),
+            role: ContourRole::Add,
+        });
+        contours.push(Contour {
+            shape: Shape::rect(Vec2::new(2.0, 2.0), Vec2::new(4.0, 4.0)),
+            role: ContourRole::Cut,
+        });
+    }
+    doc.objects.push(object);
+    assert_eq!(doc.pick(Vec2::new(55.0, 5.0), 0.0), Some(ObjectId(0)));
+    assert_eq!(doc.pick(Vec2::new(3.0, 3.0), 0.0), None);
+    assert_eq!(
+        doc.pick_node(ObjectId(0), Vec2::new(50.0, 0.0), 0.01, false)
+            .unwrap()
+            .contour,
+        Some(0)
+    );
+    // Remove the hole so this test does not depend on the zone worker.
+    if let ObjectBody::Shape { contours, .. } = &mut doc.objects[0].body {
+        contours.pop();
+    }
+    let out = output(&doc);
+    assert_eq!(
+        out.design
+            .records
+            .iter()
+            .filter(|r| r.command == ricuci_doc::machine::Command::Trim)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn command_refusals_report_the_reason() {
+    use ricuci_doc::{Contour, ContourRole};
+    let mut doc = Document::new();
+    let rect = Shape::rect(Vec2::ZERO, Vec2::new(10.0, 10.0));
+    doc.objects = vec![fill(0, rect.clone(), RED), fill(1, rect.clone(), BLUE)];
+    assert_eq!(
+        auto::merge_command(&doc, &[ObjectId(0)]),
+        Err(Refusal::WrongCount)
+    );
+    assert_eq!(
+        auto::subtract_command(&doc, ObjectId(0), ObjectId(0)),
+        Err(Refusal::WrongCount)
+    );
+    let mut open = rect.clone();
+    open.closed = false;
+    if let ObjectBody::Shape { shape, .. } = &mut doc.objects[1].body {
+        *shape = open;
+    }
+    assert_eq!(
+        auto::subtract_command(&doc, ObjectId(1), ObjectId(0)),
+        Err(Refusal::Open(ObjectId(1)))
+    );
+    if let ObjectBody::Shape {
+        shape, contours, ..
+    } = &mut doc.objects[1].body
+    {
+        *shape = rect.clone();
+        contours.push(Contour {
+            shape: rect.clone(),
+            role: ContourRole::Cut,
+        });
+    }
+    assert_eq!(
+        auto::subtract_command(&doc, ObjectId(1), ObjectId(0)),
+        Err(Refusal::HasContours(ObjectId(1)))
+    );
+    assert_eq!(
+        auto::merge_command(&doc, &[ObjectId(0), ObjectId(1)]),
+        Err(Refusal::HasContours(ObjectId(1)))
+    );
+    assert_eq!(
+        auto::merge_command(&doc, &[ObjectId(0), ObjectId(9)]),
+        Err(Refusal::NotAFill(ObjectId(9)))
+    );
+    if let ObjectBody::Shape {
+        contours, shape, ..
+    } = &mut doc.objects[1].body
+    {
+        contours.clear();
+        *shape = Shape::rect(Vec2::new(30.0, 30.0), Vec2::new(40.0, 40.0));
+    }
+    assert_eq!(
+        auto::subtract_command(&doc, ObjectId(1), ObjectId(0)),
+        Err(Refusal::NoOverlap)
     );
 }

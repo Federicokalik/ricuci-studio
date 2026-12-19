@@ -134,7 +134,6 @@ impl StitchCache {
     ///
     /// [`Document::sewn_area`]: crate::Document::sewn_area
     pub fn stitches(&mut self, doc: &Document, object: &Object) -> Stitched {
-        let _ = doc;
         match &object.body {
             ObjectBody::Shape {
                 shape,
@@ -144,8 +143,117 @@ impl StitchCache {
             } if contours.is_empty() && knockouts.is_empty() => {
                 self.shape_stitches(object.id, shape, stitch)
             }
-            // Slice D of the P6: stitches of the sewn area.
-            ObjectBody::Shape { .. } => Err(StitchError::ConcaveRegion),
+            ObjectBody::Shape {
+                shape,
+                stitch: StitchSpec::Fill(params),
+                contours,
+                knockouts,
+            } => {
+                let mut hash = Fingerprint::of(shape, &StitchSpec::Fill(*params)).0;
+                let mut add = |value: u64| {
+                    for byte in value.to_le_bytes() {
+                        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                    }
+                };
+                add(0x706965636573);
+                add(doc.settings.overlap_mm.to_bits());
+                add(doc.settings.trim_jump_mm.to_bits());
+                add(contours.len() as u64);
+                for contour in contours {
+                    add(contour.role as u64);
+                    add(Fingerprint::of(&contour.shape, &StitchSpec::Fill(*params)).0);
+                }
+                if let Some(index) = doc.index_of(object.id) {
+                    for id in knockouts {
+                        if let Some(above) = doc.index_of(*id).filter(|&i| i > index)
+                            && let ObjectBody::Shape {
+                                shape,
+                                stitch,
+                                contours,
+                                ..
+                            } = &doc.objects[above].body
+                        {
+                            add(id.0);
+                            add(Fingerprint::of(shape, stitch).0);
+                            add(contours.len() as u64);
+                            for contour in contours {
+                                add(contour.role as u64);
+                                add(Fingerprint::of(&contour.shape, stitch).0);
+                            }
+                        }
+                    }
+                }
+                let fingerprint = Fingerprint(hash);
+                if let Some((old, result)) = self.entries.get(&object.id)
+                    && *old == fingerprint
+                {
+                    return result.clone();
+                }
+                let result = doc
+                    .sewn_area(object.id)
+                    .map_err(|error| match error {
+                        ricuci_geom::BooleanError::TooManyVertices => StitchError::TooLarge,
+                        _ => StitchError::NonFinite,
+                    })
+                    .and_then(|area| {
+                        let area = area.ok_or(StitchError::EmptyGeometry)?;
+                        let mut pieces = Vec::new();
+                        let mut count = 0usize;
+                        for piece in &area.pieces {
+                            let stitches = ricuci_stitch::fill(&piece.to_region(), params)?;
+                            count = count.saturating_add(stitches.len());
+                            if count > ricuci_stitch::MAX_STITCHES as usize {
+                                return Err(StitchError::TooLarge);
+                            }
+                            pieces.push(stitches);
+                        }
+                        let mut points: Vec<StitchPoint> = Vec::new();
+                        while !pieces.is_empty() {
+                            let chosen = if let Some(last) = points.last() {
+                                pieces
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, piece)| {
+                                        piece.first().map_or(i128::MAX, |p| {
+                                            let dx = i128::from(p.x) - i128::from(last.x);
+                                            let dy = i128::from(p.y) - i128::from(last.y);
+                                            dx * dx + dy * dy
+                                        })
+                                    })
+                                    .map_or(0, |(i, _)| i)
+                            } else {
+                                0
+                            };
+                            let piece = pieces.remove(chosen);
+                            if let (Some(last), Some(first)) =
+                                (points.last().copied(), piece.first())
+                            {
+                                let dx = f64::from(first.x) - f64::from(last.x);
+                                let dy = f64::from(first.y) - f64::from(last.y);
+                                let limit = doc.settings.trim_jump_mm * 10.0;
+                                if dx * dx + dy * dy > limit * limit {
+                                    points.push(StitchPoint {
+                                        kind: ricuci_stitch::Kind::Trim,
+                                        ..last
+                                    });
+                                }
+                            }
+                            if points.len().saturating_add(piece.len())
+                                > ricuci_stitch::MAX_STITCHES as usize
+                            {
+                                return Err(StitchError::TooLarge);
+                            }
+                            points.extend(piece);
+                        }
+                        Ok(Arc::from(points))
+                    });
+                self.entries
+                    .insert(object.id, (fingerprint, result.clone()));
+                result
+            }
+            ObjectBody::Shape { shape, stitch, .. } => {
+                self.shape_stitches(object.id, shape, stitch)
+            }
             ObjectBody::StitchBlock { .. } => Err(StitchError::EmptyGeometry),
         }
     }
