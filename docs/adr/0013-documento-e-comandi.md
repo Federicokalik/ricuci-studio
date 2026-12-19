@@ -35,9 +35,14 @@ comando, esiste il «blocco di punti» per i file importati.
      casuale, mai riusato.
    - `ObjectBody::Shape { shape, stitch }`: geometria vettoriale più
      parametri.
-   - `ObjectBody::StitchBlock { points }`: punti importati da un file
-     macchina, in mm con y verso l'alto.
-   - `thread` è il `Thread` del disegno macchina (`machine.rs`).
+   - `ObjectBody::StitchBlock { points, color_change_at }`: punti importati
+     da un file macchina, in mm con y verso l'alto, con i comandi `Stitch`,
+     `Jump`, `Trim`, `Stop`; `color_change_at` è la posizione del cambio
+     colore che apriva il blocco nel file.
+   - `thread: Option<Thread>` (il `Thread` di `machine.rs`). `None` solo per i
+     blocchi di un file senza colori (DST, EXP): l'anteprima usa
+     `FALLBACK_PALETTE`, l'esportazione lascia la lista dei fili vuota come
+     nel file.
 3. **Geometria**: `Shape { nodes: Vec<Node>, closed }`.
    - `Node { pos, kind }` con `NodeKind::Auto`, `NodeKind::Curve {
      handle_in, handle_out }` (maniglie relative al nodo) e
@@ -100,16 +105,28 @@ comando, esiste il «blocco di punti» per i file importati.
 9. **Esportazione**: `Document::to_machine(&mut StitchCache) ->
    MachineOutput { design, spans, skipped }`.
    - Concatena i punti degli oggetti nell'ordine del documento.
-   - Fra due fili diversi: `ColorChange`.
+   - `ColorChange` fra due oggetti, salvo che abbiano entrambi un filo e lo
+     stesso filo. Prima di un blocco con `color_change_at` il record va lì:
+     un file aperto ed esportato torna uguale.
    - Fra due oggetti dello stesso filo: `Trim` prima del salto se il salto è
      più lungo di `settings.trim_jump_mm` (2,0 mm; da verificare con S1).
-   - Alla fine: `End`. I fili del disegno sono quelli dei blocchi colore.
+   - Nessun record `End`: come nei disegni letti, lo aggiunge lo scrittore.
+   - Fili: uno per blocco colore; nessuno se nessun oggetto ne ha uno,
+     altrimenti `FALLBACK_PALETTE` per i blocchi senza.
    - Unità: i `StitchPoint` (0,1 mm interi, y in giù) diventano `Record`
-     `f64` senza altri arrotondamenti.
+     `f64` senza altri arrotondamenti. I punti dei blocchi tornano record
+     (`x · 10`, `−y · 10`) senza arrotondare: li quantizza lo scrittore, come
+     quando il file è stato letto.
+   - Il telaio va nel disegno solo se è dichiarato (`HoopSize::declared`).
    - `spans`: per ogni oggetto l'intervallo dei suoi record. `skipped`: gli
      oggetti senza punti, con l'errore.
-10. **Importazione**: `Document::from_machine(&MachineDesign)`.
+10. **Importazione**: `Document::from_machine(&MachineDesign, nome)`.
     - Un blocco di punti per ogni blocco colore, con il suo filo.
+    - Telaio: quello del file se il disegno ci sta, altrimenti la regola della
+      P4 (misura + 10 mm, a passi di 10, almeno 100), non dichiarato.
+    - Un disegno che non sta nel suo telaio attorno all'origine si sposta con
+      il centro all'origine, di un numero intero di decimi di millimetro. Gli
+      altri restano dove sono: aperti ed esportati, danno gli stessi byte.
     - La conversione 0,1 mm, y in giù → mm, y in su avviene solo qui.
 11. **Limiti** (input non fidato, ADR 0014): `MAX_OBJECTS` = 10 000,
     `MAX_NODES` = 200 000 nodi in tutto il documento, coordinate entro
@@ -127,6 +144,10 @@ comando, esiste il «blocco di punti» per i file importati.
 - Il formato nativo (ADR 0014) serializza questi tipi: cambiarli richiede una
   nuova versione del file.
 - La regola dei tagli è una stima: S1 la verifica sui campioni.
+- Nella P4 l'anteprima centrava ogni disegno ma l'esportazione teneva le
+  coordinate del file. Ora un disegno fuori dal suo telaio si centra davvero:
+  la macchina cuce ciò che l'editor mostra. L'esportazione di quei file non
+  è più uguale al byte a `cargo xtask convert`.
 
 ## Alternative scartate
 
