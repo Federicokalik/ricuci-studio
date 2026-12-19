@@ -286,7 +286,6 @@ fn undo_and_redo_after_each_drawing() {
 }
 
 #[test]
-#[ignore = "P5 S"]
 fn ctrl_z_undoes_the_last_drawing_from_the_keyboard() {
     let mut harness = harness();
     let viewport = canvas_rect(&harness);

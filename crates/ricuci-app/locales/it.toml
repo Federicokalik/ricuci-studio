@@ -40,7 +40,7 @@ hoop_size = "Telaio {width} × {height} mm"
 design = "{stitches} punti · {colors} colori"
 cursor = "X {x} mm · Y {y} mm"
 zoom = "{value} %"
-unsaved = "Modifiche non salvate"
+unsaved = "Il disegno ha modifiche non salvate"
 
 [view]
 zoom_out = "Riduci"
@@ -88,6 +88,10 @@ unsaved_body = "Vuoi salvare le modifiche prima di continuare?"
 unsaved_save = "Salva"
 unsaved_discard = "Non salvare"
 unsaved_cancel = "Annulla"
+# Accessible names of the dialog buttons: distinct from «Salva» and «Annulla»
+# of the header.
+unsaved_save_name = "Salva le modifiche e continua"
+unsaved_cancel_name = "Annulla e torna al disegno"
 close = "Chiudi"
 
 [command]

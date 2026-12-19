@@ -222,7 +222,6 @@ fn undo_and_redo_are_off_without_steps() {
 }
 
 #[test]
-#[ignore = "P5 D1"]
 fn new_on_a_dirty_document_asks_before_discarding() {
     use ricuci_doc::Command;
 
@@ -244,11 +243,13 @@ fn new_on_a_dirty_document_asks_before_discarding() {
     harness.get_by_label(tr("file.new")).click();
     harness.run();
     harness.get_by_label(tr("message.unsaved_title"));
-    harness.get_by_label(tr("message.unsaved_save"));
+    harness.get_by_label(tr("message.unsaved_save_name"));
     harness.get_by_label(tr("message.unsaved_discard"));
-    harness.get_by_label(tr("message.unsaved_cancel"));
+    harness.get_by_label(tr("message.unsaved_cancel_name"));
 
-    harness.get_by_label(tr("message.unsaved_cancel")).click();
+    harness
+        .get_by_label(tr("message.unsaved_cancel_name"))
+        .click();
     harness.run();
     assert!(
         harness
@@ -256,4 +257,40 @@ fn new_on_a_dirty_document_asks_before_discarding() {
             .is_none()
     );
     assert_eq!(harness.state().document_name(), "lobster");
+}
+
+#[test]
+fn discarding_the_changes_starts_a_new_document() {
+    use ricuci_doc::Command;
+
+    let mut harness = harness();
+    harness
+        .state_mut()
+        .open_bytes("lobster.pes", &corpus("lobster.pes"))
+        .unwrap();
+    harness.run();
+    let id = harness.state().editor().document().objects[0].id;
+    harness
+        .state_mut()
+        .editor_mut()
+        .execute(Command::RemoveObjects { ids: vec![id] })
+        .unwrap();
+    harness.run();
+
+    harness.get_by_label(tr("file.new")).click();
+    harness.run();
+    // The dialog stays open until the user chooses (bug found at the merge:
+    // it closed on the frame it opened).
+    for _ in 0..3 {
+        harness.step();
+    }
+    harness.get_by_label(tr("message.unsaved_discard")).click();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label(tr("message.unsaved_title"))
+            .is_none()
+    );
+    assert!(harness.state().editor().document().objects.is_empty());
+    assert!(!harness.state().editor().is_dirty());
 }

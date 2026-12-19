@@ -221,6 +221,9 @@ pub struct RicuciApp {
     open_expected: bool,
     force_close: bool,
     unsaved: Option<PendingAction>,
+    /// Frame in which the unsaved-changes dialog first showed: the click that
+    /// opened it must not also close it as a click on the backdrop.
+    unsaved_since: Option<u64>,
     save_then: Option<PendingAction>,
     #[cfg(not(target_arch = "wasm32"))]
     parent_installed: bool,
@@ -308,6 +311,7 @@ impl RicuciApp {
             open_expected: false,
             force_close: false,
             unsaved: None,
+            unsaved_since: None,
             save_then: None,
             #[cfg(not(target_arch = "wasm32"))]
             parent_installed: false,
@@ -542,8 +546,11 @@ impl RicuciApp {
 
     fn show_unsaved_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         if self.unsaved.is_none() {
+            self.unsaved_since = None;
             return;
         }
+        let frame = ctx.cumulative_frame_nr();
+        let first_frame = *self.unsaved_since.get_or_insert(frame) == frame;
         let mut choice: Option<UnsavedChoice> = None;
         let modal = egui::Modal::new(egui::Id::unique("unsaved_changes_modal"))
             .backdrop_color(Color32::from_black_alpha(90))
@@ -568,7 +575,7 @@ impl RicuciApp {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if ui
                         .add(theme::button(tr("message.unsaved_save")))
-                        .accessible_name(tr("message.unsaved_save"))
+                        .accessible_name(tr("message.unsaved_save_name"))
                         .clicked()
                     {
                         choice = Some(UnsavedChoice::Save);
@@ -582,14 +589,15 @@ impl RicuciApp {
                     }
                     if ui
                         .add(theme::button(tr("message.unsaved_cancel")))
-                        .accessible_name(tr("message.unsaved_cancel"))
+                        .accessible_name(tr("message.unsaved_cancel_name"))
                         .clicked()
                     {
                         choice = Some(UnsavedChoice::Cancel);
                     }
                 });
             });
-        let choice = choice.or_else(|| modal.should_close().then_some(UnsavedChoice::Cancel));
+        let choice = choice
+            .or_else(|| (!first_frame && modal.should_close()).then_some(UnsavedChoice::Cancel));
         match choice {
             Some(UnsavedChoice::Save) => {
                 if let Some(pending) = self.unsaved.take() {
@@ -602,9 +610,11 @@ impl RicuciApp {
                     self.resolve_pending(pending, ctx);
                 }
             }
-            Some(UnsavedChoice::Cancel) | None => {
+            Some(UnsavedChoice::Cancel) => {
                 self.unsaved = None;
             }
+            // No choice yet: the dialog stays open.
+            None => {}
         }
     }
 

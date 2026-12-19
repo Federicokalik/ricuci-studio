@@ -117,7 +117,6 @@ fn designs_too_large_to_show_are_refused() {
 }
 
 #[test]
-#[ignore = "P5 D2"]
 fn a_native_file_saves_and_opens_again() {
     let opened = document::open("lobster.pes", &corpus("lobster.pes")).unwrap();
     let meta = SaveMeta {
