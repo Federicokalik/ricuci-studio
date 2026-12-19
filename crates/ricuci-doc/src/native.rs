@@ -87,10 +87,10 @@ pub fn save(doc: &Document, meta: &SaveMeta) -> Vec<u8> {
             bytes.push(b'\n');
             bytes
         }
-        Err(error) => {
-            eprintln!("native serialization failed: {error}");
-            Vec::new()
-        }
+        // A valid document always serialises (numbers are finite, keys are
+        // strings): an error would be a bug, and this crate does no I/O to
+        // report it. The empty file fails to load, so nothing is lost silently.
+        Err(_) => Vec::new(),
     }
 }
 

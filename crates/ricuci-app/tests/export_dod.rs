@@ -3,7 +3,7 @@
 //! P5 DoD: a rectangle, an ellipse and a curve drawn from scratch export to
 //! PES and DST and read back with the same stitches (ADR 0013).
 //!
-//! The objects come from the same commands the tools give. Â«Same stitchesÂ»:
+//! The objects come from the same commands the tools give. «Same stitches»:
 //! the needle points (`Stitch` records) are the same, in the same order, and
 //! the colour changes are as many. DST splits long jumps into several records
 //! and has no trims of its own: jumps and trims are not compared.
