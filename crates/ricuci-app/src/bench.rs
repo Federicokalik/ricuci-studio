@@ -28,6 +28,8 @@ pub struct BenchOptions {
     pub seconds_per_view: f64,
     /// Measure with the floating glass panels (`--glass`, `?glass`; P5).
     pub glass: bool,
+    /// Measure with the density map on (`--density`, `?density`; P6).
+    pub density: bool,
 }
 
 impl Default for BenchOptions {
@@ -36,6 +38,7 @@ impl Default for BenchOptions {
             stitches: bench_design::STITCHES,
             seconds_per_view: 5.0,
             glass: false,
+            density: false,
         }
     }
 }
@@ -171,7 +174,10 @@ impl BenchRun {
             };
         }
 
-        let line = format_line(current, stitches, &self.stats, backend, self.options.glass);
+        let mut line = format_line(current, stitches, &self.stats, backend, self.options.glass);
+        if self.options.density {
+            line.push_str(" density=on");
+        }
         emit_line(&line);
 
         if self.view_index + 1 >= ViewMode::ALL.len() {
@@ -257,6 +263,7 @@ mod tests {
             stitches: 50_000,
             seconds_per_view: 0.2,
             glass: false,
+            density: false,
         };
         let mut run = BenchRun::new(options);
         let mut lines = Vec::new();
@@ -291,6 +298,7 @@ mod tests {
             stitches: 100,
             seconds_per_view: 0.2,
             glass: false,
+            density: false,
         };
         let mut run = BenchRun::new(options);
         // Start, then warm-up frames, then measured frames until the end of the

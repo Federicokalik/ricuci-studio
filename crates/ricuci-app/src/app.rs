@@ -67,6 +67,7 @@ impl StartOptions {
     /// - `--bench` measures the frame rate, optionally of the file that
     ///   follows it when that argument does not start with `--`;
     /// - `--glass` measures with the floating glass panels;
+    /// - `--density` measures with the density map on;
     /// - the first free argument is the file to open.
     #[must_use]
     ///
@@ -81,6 +82,7 @@ impl StartOptions {
         let is_flag = |arg: &std::ffi::OsString| arg.to_str().is_some_and(|a| a.starts_with("--"));
         let mut options = Self::default();
         let mut glass = false;
+        let mut density = false;
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
@@ -88,6 +90,7 @@ impl StartOptions {
                 Some("--smoke") => options.smoke_frames = Some(RicuciApp::SMOKE_FRAMES),
                 Some("--dev") => options.dev = true,
                 Some("--glass") => glass = true,
+                Some("--density") => density = true,
                 Some("--bench") => {
                     options.bench = Some(BenchOptions::default());
                     if let Some(next) = args.get(i + 1)
@@ -108,6 +111,7 @@ impl StartOptions {
         }
         if let Some(bench) = options.bench.as_mut() {
             bench.glass = glass;
+            bench.density = density;
         }
         options
     }
@@ -122,6 +126,7 @@ impl StartOptions {
             dev: query.dev,
             bench: query.bench.then(|| BenchOptions {
                 glass: query.glass,
+                density: query.density,
                 ..BenchOptions::default()
             }),
             open_path: None,
@@ -138,6 +143,8 @@ pub struct QueryOptions {
     pub bench: bool,
     /// Measure with the floating glass panels (`?glass`).
     pub glass: bool,
+    /// Measure with the density map on (`?density`).
+    pub density: bool,
     /// Use only the WebGL backend (`?gl`).
     pub gl: bool,
 }
@@ -152,6 +159,7 @@ pub fn parse_query(search: &str) -> QueryOptions {
             "dev" => query.dev = true,
             "bench" => query.bench = true,
             "glass" => query.glass = true,
+            "density" => query.density = true,
             "gl" => query.gl = true,
             _ => {}
         }
@@ -353,7 +361,7 @@ impl RicuciApp {
             viewport: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
             free_area: None,
             smooth_zoom: true,
-            density_map: false,
+            density_map: options.bench.as_ref().is_some_and(|b| b.density),
             check_reveal: false,
             files: Files::new(),
             message: None,
@@ -1944,11 +1952,12 @@ mod tests {
     fn the_query_string_gives_the_browser_flags() {
         assert_eq!(parse_query(""), QueryOptions::default());
         assert_eq!(
-            parse_query("?dev&bench&gl&glass"),
+            parse_query("?dev&bench&gl&glass&density"),
             QueryOptions {
                 dev: true,
                 bench: true,
                 glass: true,
+                density: true,
                 gl: true,
             }
         );
@@ -1958,6 +1967,7 @@ mod tests {
                 dev: false,
                 bench: true,
                 glass: false,
+                density: false,
                 gl: false,
             }
         );
@@ -1967,6 +1977,7 @@ mod tests {
                 dev: false,
                 bench: false,
                 glass: false,
+                density: false,
                 gl: true,
             }
         );

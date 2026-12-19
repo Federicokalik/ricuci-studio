@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `cargo xtask bench [--runs N] [--glass] [file]`: runs the native app with
+//! `cargo xtask bench [--runs N] [--glass] [--density] [file]`: runs the native app with
 //! `--bench` N times (default 5), then prints a table with one row per run and
 //! view and a summary per view. Each run must print one `RICUCI_BENCH` line
-//! per view. `--glass` measures with the floating glass panels.
+//! per view. `--glass` measures with the floating glass panels, `--density`
+//! with the density map on.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -36,6 +37,7 @@ struct Sample {
 struct Options {
     runs: usize,
     glass: bool,
+    density: bool,
     file: Option<String>,
 }
 
@@ -59,7 +61,13 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let mut runs: Vec<(usize, Sample)> = Vec::new();
     for run in 1..=options.runs {
         eprintln!("bench: run {run} of {}", options.runs);
-        let samples = run_once(&exe, root, options.glass, options.file.as_deref())?;
+        let samples = run_once(
+            &exe,
+            root,
+            options.glass,
+            options.density,
+            options.file.as_deref(),
+        )?;
         runs.extend(samples.into_iter().map(|sample| (run, sample)));
     }
 
@@ -77,6 +85,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut runs = DEFAULT_RUNS;
     let mut glass = false;
+    let mut density = false;
     let mut file = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -89,9 +98,11 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 .ok_or_else(|| format!("`--runs` needs a number of at least 1, got `{value}`"))?;
         } else if arg == "--glass" {
             glass = true;
+        } else if arg == "--density" {
+            density = true;
         } else if arg.starts_with("--") {
             return Err(format!(
-                "unknown option `{arg}`\nusage: cargo xtask bench [--runs N] [--glass] [file]"
+                "unknown option `{arg}`\nusage: cargo xtask bench [--runs N] [--glass] [--density] [file]"
             ));
         } else if file.is_some() {
             return Err(format!("only one file is allowed, got `{arg}` too"));
@@ -99,7 +110,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             file = Some(arg.clone());
         }
     }
-    Ok(Options { runs, glass, file })
+    Ok(Options {
+        runs,
+        glass,
+        density,
+        file,
+    })
 }
 
 /// Runs the app once with `--bench` and parses its output.
@@ -112,12 +128,16 @@ fn run_once(
     exe: &Path,
     root: &Path,
     glass: bool,
+    density: bool,
     file: Option<&str>,
 ) -> Result<Vec<Sample>, String> {
     let mut command = Command::new(exe);
     command.arg("--bench");
     if glass {
         command.arg("--glass");
+    }
+    if density {
+        command.arg("--density");
     }
     if let Some(file) = file {
         command.arg(file);
@@ -414,6 +434,7 @@ mod tests {
             Ok(Options {
                 runs: 5,
                 glass: false,
+                density: false,
                 file: None
             })
         );
@@ -422,14 +443,16 @@ mod tests {
             Ok(Options {
                 runs: 2,
                 glass: false,
+                density: false,
                 file: Some("scene.ric".to_owned())
             })
         );
         assert_eq!(
-            parse_args(&strings(&["--glass", "--runs", "1"])),
+            parse_args(&strings(&["--glass", "--density", "--runs", "1"])),
             Ok(Options {
                 runs: 1,
                 glass: true,
+                density: true,
                 file: None
             })
         );
