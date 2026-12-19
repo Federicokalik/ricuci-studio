@@ -243,34 +243,22 @@ mod tests {
     }
 
     #[test]
-    fn concave_fill_error_is_cached() {
+    fn a_stitch_error_is_cached() {
         use crate::object::{Node, NodeKind};
+        // A fill on an open shape: the engine refuses it. (A concave shape
+        // was the example of the P5; the P6 fills it.)
         let shape = Shape {
-            nodes: [
-                (0.0, 0.0),
-                (10.0, 0.0),
-                (10.0, 10.0),
-                (5.0, 5.0),
-                (0.0, 10.0),
-            ]
-            .into_iter()
-            .map(|(x, y)| Node::new(Vec2::new(x, y), NodeKind::Corner))
-            .collect(),
-            closed: true,
+            nodes: [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]
+                .into_iter()
+                .map(|(x, y)| Node::new(Vec2::new(x, y), NodeKind::Corner))
+                .collect(),
+            closed: false,
         };
-        let stitch = StitchSpec::Fill(FillParams {
-            angle_deg: 0.0,
-            ..FillParams::default()
-        });
+        let stitch = StitchSpec::Fill(FillParams::default());
         let mut cache = StitchCache::new();
-        assert_eq!(
-            cache.shape_stitches(ObjectId(2), &shape, &stitch),
-            Err(StitchError::ConcaveRegion)
-        );
-        assert_eq!(
-            cache.shape_stitches(ObjectId(2), &shape, &stitch),
-            Err(StitchError::ConcaveRegion)
-        );
+        let first = cache.shape_stitches(ObjectId(2), &shape, &stitch);
+        assert!(first.is_err());
+        assert_eq!(cache.shape_stitches(ObjectId(2), &shape, &stitch), first);
         assert_eq!(cache.len(), 1);
     }
 
