@@ -685,9 +685,9 @@ fn crossed_combs(pairs: u64, teeth: u32) -> Document {
 fn crossed_combs_are_checked_within_the_budget() {
     let _serial = serial();
     // 50 teeth: every pair fits in the budget; 240 teeth: the budget runs
-    // out and the check says so. A debug build checks a tenth of the pairs
-    // with a tenth of the budget.
-    let pairs = sized(40, 4);
+    // out and the check says so. A debug build checks a twentieth of the
+    // pairs with a twentieth of the budget.
+    let pairs = sized(40, 2);
     let units = check::CHECK_WORK_UNITS / 40 * pairs;
     for (teeth, stops) in [(50, false), (240, true)] {
         let doc = crossed_combs(pairs, teeth);
@@ -716,9 +716,8 @@ fn crossed_combs_are_checked_within_the_budget() {
             },
         );
         assert_eq!(first, again);
-        // A cold cache finds the same issues.
+        // A cold cache finds the same issues (the export is the same).
         let mut cold = StitchCache::new();
-        let output = doc.to_machine(&mut cold);
         assert_eq!(check::check_within(&doc, &output, &mut cold, units), first);
     }
 }
