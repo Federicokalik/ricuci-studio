@@ -7,9 +7,11 @@
 //! - Same grid, limits and canonical output as the boolean operations
 //!   ([`crate::boolean`]).
 //! - Every edge gets a band of `|delta|` on both sides, every vertex a mitre
-//!   join; a mitre longer than `miter_limit × |delta|` is cut (bevel). No
-//!   trigonometry (ADR 0010). Growing is the union with the bands, shrinking
-//!   the difference.
+//!   join on the outer side of the turn; a mitre longer than
+//!   `miter_limit × |delta|` is cut (bevel). The inner side of the turn gets
+//!   the bevel triangle: the bands overlap there. No trigonometry
+//!   (ADR 0010). Growing is the union with the bands, shrinking the
+//!   difference.
 //! - A shrink that makes a piece vanish removes it; a shrink can split a
 //!   piece in two. A grow can merge pieces and close holes.
 //! - `delta == 0` returns the area made canonical.
@@ -78,9 +80,11 @@ fn band_rings(
             continue;
         };
         let normal = Vec2::new(-direction.y, direction.x) * width;
+        // The ends of the band are vertices too: the joins start there, and
+        // their sides then match the ends of the band on the grid exactly.
         push_ring(
             &mut rings,
-            vec![a + normal, a - normal, b - normal, b + normal],
+            vec![a + normal, a, a - normal, b - normal, b, b + normal],
         )?;
         directions.push(direction);
     }
@@ -103,9 +107,14 @@ fn band_rings(
         for side in [-1.0, 1.0] {
             let n1 = Vec2::new(-previous.y, previous.x) * (width * side);
             let n2 = Vec2::new(-next.y, next.x) * (width * side);
-            let offset = n1 + previous * ((n2 - n1).cross(next) / denominator);
             let p = points[i];
-            if offset.length_squared() <= (limit * width) * (limit * width) {
+            // On the inner side of the turn the two bands overlap: a mitre
+            // point there would lie on both inner edges, and its rounding to
+            // the grid would leave a sliver between them. The triangle
+            // covers what short bands leave open.
+            let inner = side * denominator > 0.0;
+            let offset = n1 + previous * ((n2 - n1).cross(next) / denominator);
+            if !inner && offset.length_squared() <= (limit * width) * (limit * width) {
                 push_ring(&mut rings, vec![p, p + n1, p + offset, p + n2])?;
             } else {
                 push_ring(&mut rings, vec![p, p + n1, p + n2])?;
