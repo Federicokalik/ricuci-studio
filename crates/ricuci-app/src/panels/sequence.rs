@@ -49,9 +49,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
             ("changes", &format::count(changes)),
         ],
     );
-    let optimal = ricuci_doc::order::optimal_order(editor.document());
+    let optimal = editor.optimal_order();
     let current: Vec<ObjectId> = rows.iter().map(|row| row.id).collect();
-    let already_optimal = optimal == current;
+    let already_optimal = *optimal == current;
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -67,7 +67,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
                 .add_enabled(!already_optimal, theme::small_button(label))
                 .accessible_name(label);
             if response.clicked() && !already_optimal {
-                let command = Command::Reorder { order: optimal };
+                let command = Command::Reorder {
+                    order: optimal.as_ref().clone(),
+                };
                 run(editor, command, CommandKind::Reorder);
             }
         });

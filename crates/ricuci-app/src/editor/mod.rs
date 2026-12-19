@@ -194,6 +194,9 @@ pub struct Editor {
     issues: Vec<Issue>,
     /// Density map and the generation it was built for.
     density: Option<(u64, Arc<DensityGrid>)>,
+    /// Order with the fewest colour changes and the generation it was
+    /// computed for (the Sequence panel asks for it at every frame).
+    optimal_order: Option<(u64, Arc<Vec<ObjectId>>)>,
 }
 
 impl Default for Editor {
@@ -237,6 +240,7 @@ impl Editor {
             mesh: Arc::default(),
             issues: Vec::new(),
             density: None,
+            optimal_order: None,
         };
         editor.refresh();
         editor
@@ -498,6 +502,23 @@ impl Editor {
         ));
         self.density = Some((self.generation, Arc::clone(&grid)));
         grid
+    }
+
+    /// The order of [`ricuci_doc::order::optimal_order`] for the current
+    /// document, computed once per generation with the covers of the cache.
+    pub fn optimal_order(&mut self) -> Arc<Vec<ObjectId>> {
+        self.refresh();
+        if let Some((generation, order)) = &self.optimal_order
+            && *generation == self.generation
+        {
+            return Arc::clone(order);
+        }
+        let order = Arc::new(ricuci_doc::order::optimal_order_with(
+            &self.doc,
+            &mut self.cache,
+        ));
+        self.optimal_order = Some((self.generation, Arc::clone(&order)));
+        order
     }
 
     /// Changes the document settings (the switches of the check) as one step.
