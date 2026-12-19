@@ -27,7 +27,7 @@ use std::fmt;
 
 use ricuci_geom::Vec2;
 
-use crate::document::{Document, HoopSize, MAX_BLOCK_POINTS, MAX_OBJECTS};
+use crate::document::{DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_OBJECTS};
 use crate::machine::{Command, MachineDesign};
 use crate::object::{BlockKind, BlockPoint, Object, ObjectBody, ObjectId};
 
@@ -111,6 +111,9 @@ impl Document {
                 declared: false,
                 ..HoopSize::default()
             },
+            // A file read from a machine: no automatic holes or merges
+            // (ADR 0017, point 3).
+            settings: DocSettings::imported(),
             ..Self::default()
         };
         let Some(e) = extents(&records) else {

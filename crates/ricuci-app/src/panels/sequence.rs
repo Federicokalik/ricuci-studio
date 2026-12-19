@@ -22,7 +22,6 @@ struct Row {
     id: ObjectId,
     name: String,
     type_name: &'static str,
-    color_key: Option<u32>,
     color: Color32,
     thread_name: String,
     run: usize,
@@ -50,9 +49,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
             ("changes", &format::count(changes)),
         ],
     );
-    let optimal = optimal_order(&rows);
+    let optimal = editor.optimal_order();
     let current: Vec<ObjectId> = rows.iter().map(|row| row.id).collect();
-    let already_optimal = optimal == current;
+    let already_optimal = *optimal == current;
 
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -68,7 +67,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
                 .add_enabled(!already_optimal, theme::small_button(label))
                 .accessible_name(label);
             if response.clicked() && !already_optimal {
-                let command = Command::Reorder { order: optimal };
+                let command = Command::Reorder {
+                    order: optimal.as_ref().clone(),
+                };
                 run(editor, command, CommandKind::Reorder);
             }
         });
@@ -107,7 +108,6 @@ fn snapshot(editor: &Editor) -> Vec<Row> {
             id: obj.id,
             name: obj.name.clone(),
             type_name: widgets::object_type_name(obj),
-            color_key: key,
             color: widgets::thread_color(obj.thread.as_ref()),
             thread_name: widgets::thread_display_name(obj.thread.as_ref()),
             run,
@@ -115,24 +115,6 @@ fn snapshot(editor: &Editor) -> Vec<Row> {
         });
     }
     rows
-}
-
-/// Stable order by first use of the thread colour: the `optOrder` of the
-/// mockup.
-fn optimal_order(rows: &[Row]) -> Vec<ObjectId> {
-    let mut indexed: Vec<(usize, usize, ObjectId)> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let first = rows
-                .iter()
-                .position(|other| other.color_key == row.color_key)
-                .unwrap_or(i);
-            (first, i, row.id)
-        })
-        .collect();
-    indexed.sort_by_key(|(first, i, _)| (*first, *i));
-    indexed.into_iter().map(|(_, _, id)| id).collect()
 }
 
 fn group_header(ui: &mut Ui, p: &Palette, row: &Row) {

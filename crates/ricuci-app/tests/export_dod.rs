@@ -63,7 +63,12 @@ fn drawn() -> Document {
                         id,
                         name: name.into(),
                         thread: Some(Thread::rgb(rgb)),
-                        body: ObjectBody::Shape { shape, stitch },
+                        body: ObjectBody::Shape {
+                            shape,
+                            stitch,
+                            contours: Vec::new(),
+                            knockouts: Vec::new(),
+                        },
                     }],
                 },
             )

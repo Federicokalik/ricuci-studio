@@ -13,6 +13,7 @@ use eframe::egui::{
     Order, Pos2, Rect, RichText, Role, Sense, Stroke, Vec2,
 };
 use eframe::egui_wgpu::RenderState;
+use ricuci_doc::auto::AutoEffect;
 use ricuci_doc::native::{self, NativeError, SaveMeta};
 use ricuci_doc::{Command, CommandKind, Object};
 use ricuci_formats::{Format, ReadError, UnsupportedReason, WRITABLE, WarningCode, WriteError};
@@ -23,6 +24,7 @@ use crate::bench_design;
 use crate::camera::ZOOM_STEP;
 use crate::canvas::{self, CanvasState, Scene};
 use crate::document::{self, OpenError};
+use crate::editor::tools::AddNotice;
 use crate::editor::{Editor, Mode, PanelStyle, Tool};
 use crate::files::{self, FileError, FileEvent, FileFailure, Files};
 use crate::fonts;
@@ -30,6 +32,7 @@ use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
 use crate::palette::{self, PaletteState};
+use crate::panels::check;
 use crate::panels::layout::{self, RightTab};
 use crate::render;
 use crate::theme::{self, Palette};
@@ -64,6 +67,7 @@ impl StartOptions {
     /// - `--bench` measures the frame rate, optionally of the file that
     ///   follows it when that argument does not start with `--`;
     /// - `--glass` measures with the floating glass panels;
+    /// - `--density` measures with the density map on;
     /// - the first free argument is the file to open.
     #[must_use]
     ///
@@ -78,6 +82,7 @@ impl StartOptions {
         let is_flag = |arg: &std::ffi::OsString| arg.to_str().is_some_and(|a| a.starts_with("--"));
         let mut options = Self::default();
         let mut glass = false;
+        let mut density = false;
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
@@ -85,6 +90,7 @@ impl StartOptions {
                 Some("--smoke") => options.smoke_frames = Some(RicuciApp::SMOKE_FRAMES),
                 Some("--dev") => options.dev = true,
                 Some("--glass") => glass = true,
+                Some("--density") => density = true,
                 Some("--bench") => {
                     options.bench = Some(BenchOptions::default());
                     if let Some(next) = args.get(i + 1)
@@ -105,6 +111,7 @@ impl StartOptions {
         }
         if let Some(bench) = options.bench.as_mut() {
             bench.glass = glass;
+            bench.density = density;
         }
         options
     }
@@ -119,6 +126,7 @@ impl StartOptions {
             dev: query.dev,
             bench: query.bench.then(|| BenchOptions {
                 glass: query.glass,
+                density: query.density,
                 ..BenchOptions::default()
             }),
             open_path: None,
@@ -135,6 +143,8 @@ pub struct QueryOptions {
     pub bench: bool,
     /// Measure with the floating glass panels (`?glass`).
     pub glass: bool,
+    /// Measure with the density map on (`?density`).
+    pub density: bool,
     /// Use only the WebGL backend (`?gl`).
     pub gl: bool,
 }
@@ -149,11 +159,19 @@ pub fn parse_query(search: &str) -> QueryOptions {
             "dev" => query.dev = true,
             "bench" => query.bench = true,
             "glass" => query.glass = true,
+            "density" => query.density = true,
             "gl" => query.gl = true,
             _ => {}
         }
     }
     query
+}
+
+/// An action a message at the bottom of the canvas offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageAction {
+    /// Undo the step that showed the message.
+    Undo,
 }
 
 /// A message shown at the bottom of the canvas.
@@ -163,6 +181,7 @@ struct MessageState {
     warnings: Vec<String>,
     error: bool,
     shown_at: Option<f64>,
+    action: Option<MessageAction>,
 }
 
 impl MessageState {
@@ -172,11 +191,23 @@ impl MessageState {
             warnings,
             error,
             shown_at: None,
+            action: None,
+        }
+    }
+
+    /// A message that offers «Annulla» and stays until it is used or closed.
+    fn undo(text: String) -> Self {
+        Self {
+            text,
+            warnings: Vec::new(),
+            error: false,
+            shown_at: None,
+            action: Some(MessageAction::Undo),
         }
     }
 
     fn persistent(&self) -> bool {
-        self.error || !self.warnings.is_empty()
+        self.error || !self.warnings.is_empty() || self.action.is_some()
     }
 }
 
@@ -240,6 +271,10 @@ pub struct RicuciApp {
     free_area: Option<Rect>,
     /// Zoom steps are eased (see [`canvas::smooth_zoom`]).
     smooth_zoom: bool,
+    /// The density map is shown on the hoop (state of the app, not the file).
+    pub(crate) density_map: bool,
+    /// Scroll the «Prima di ricamare» card of Simple into view at the next frame.
+    check_reveal: bool,
     files: Files,
     message: Option<MessageState>,
 }
@@ -326,6 +361,8 @@ impl RicuciApp {
             viewport: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
             free_area: None,
             smooth_zoom: true,
+            density_map: options.bench.as_ref().is_some_and(|b| b.density),
+            check_reveal: false,
             files: Files::new(),
             message: None,
         };
@@ -452,6 +489,7 @@ impl RicuciApp {
         self.document_name = tr("header.untitled").to_owned();
         self.file_path = None;
         self.panel_tab = RightTab::Properties;
+        self.check_reveal = false;
         self.canvas.fit_pending = true;
         self.canvas.frame_stats.clear();
         self.message = None;
@@ -544,7 +582,10 @@ impl RicuciApp {
 
     pub(crate) fn execute_command(&mut self, command: Command, kind: CommandKind) -> bool {
         match self.editor.execute_as(command, kind) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.clear_undo_notice();
+                true
+            }
             Err(err) => {
                 log::error!("command failed: {err}");
                 self.message = Some(MessageState::new(
@@ -664,6 +705,28 @@ impl RicuciApp {
         self.canvas.camera.zoom_percent()
     }
 
+    /// The density map is on.
+    #[must_use]
+    pub fn density_map_active(&self) -> bool {
+        self.density_map
+    }
+
+    /// Opens the sewing check: the Controllo tab in Expert, the «Prima di
+    /// ricamare» card in Simple.
+    pub(crate) fn open_check(&mut self) {
+        if self.editor.mode == Mode::Expert {
+            self.panel_tab = RightTab::Check;
+        } else {
+            self.panel_tab = RightTab::Properties;
+            self.check_reveal = true;
+        }
+    }
+
+    /// Turns the density map on or off.
+    pub(crate) fn toggle_density_map(&mut self) {
+        self.density_map = !self.density_map;
+    }
+
     /// The name of the document, as typed in the top bar.
     #[must_use]
     pub fn document_name(&self) -> &str {
@@ -704,16 +767,69 @@ impl RicuciApp {
 
     fn draw_canvas(&mut self, ui: &mut egui::Ui) {
         self.editor.refresh();
+        let show_issues = self.editor.mode == Mode::Simple || self.panel_tab == RightTab::Check;
         let scene = Scene {
             dev: self.dev,
             cpu_s: self.cpu_s,
             glass: self.editor.panels == PanelStyle::Floating,
             playhead: self.trama.playhead(),
             free: self.free_area,
+            density: self.density_map,
+            show_issues,
         };
         let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
         self.viewport = output.viewport;
         self.cursor_mm = output.cursor_mm;
+        if output.toggle_density {
+            self.toggle_density_map();
+        }
+        if let Some(notice) = self.canvas.tools.take_notice() {
+            self.show_add_notice(notice);
+        }
+    }
+
+    /// Dismisses the notice with its «Annulla», if it is shown.
+    pub(crate) fn clear_undo_notice(&mut self) {
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| message.action.is_some())
+        {
+            self.message = None;
+        }
+    }
+
+    /// Shows the notice of an automatic hole or merge; its «Annulla» undoes
+    /// the addition.
+    fn show_add_notice(&mut self, notice: AddNotice) {
+        let text = match notice.effect {
+            AutoEffect::Holes { under } => {
+                let names = under
+                    .iter()
+                    .filter_map(|id| self.editor.document().object(*id))
+                    .map(|object| format!("\u{ab}{}\u{bb}", object.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let overlap = format::number(self.editor.document().settings.overlap_mm, 1);
+                tr_args(
+                    "message.auto_holes",
+                    &[("names", &names), ("overlap", &overlap)],
+                )
+            }
+            AutoEffect::Merged { into } => {
+                let name = self
+                    .editor
+                    .document()
+                    .object(into)
+                    .map_or_else(String::new, |object| object.name.clone());
+                tr_args("message.auto_merge", &[("name", &name)])
+            }
+            AutoEffect::None => {
+                self.clear_undo_notice();
+                return;
+            }
+        };
+        self.message = Some(MessageState::undo(text));
     }
 
     fn show_docked(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -745,7 +861,14 @@ impl RicuciApp {
             .resizable(false)
             .frame(shell_frame(p, Margin::symmetric(8, 0)))
             .show(ui, |ui| {
-                layout::right_panel(ui, p, &mut self.panel_tab, &mut self.editor);
+                layout::right_panel(
+                    ui,
+                    p,
+                    &mut self.panel_tab,
+                    &mut self.editor,
+                    &mut self.density_map,
+                    &mut self.check_reveal,
+                );
             });
 
         egui::Panel::bottom("trama_bar")
@@ -844,7 +967,14 @@ impl RicuciApp {
                     .show(ui, |ui| {
                         ui.set_width((rect.width() - 16.0).max(0.0));
                         ui.set_min_height(rect.height());
-                        layout::right_panel(ui, p, &mut self.panel_tab, &mut self.editor);
+                        layout::right_panel(
+                            ui,
+                            p,
+                            &mut self.panel_tab,
+                            &mut self.editor,
+                            &mut self.density_map,
+                            &mut self.check_reveal,
+                        );
                     });
             });
 
@@ -1041,6 +1171,7 @@ impl RicuciApp {
             return;
         }
         let mut close = false;
+        let mut undo = false;
         egui::Area::new(egui::Id::unique("status_message"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -1066,15 +1197,31 @@ impl RicuciApp {
                                         .extend(),
                                 );
                             }
-                            if message.persistent()
-                                && ui.add(theme::small_button(tr("message.close"))).clicked()
-                            {
-                                close = true;
+                            if message.persistent() {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if message.action == Some(MessageAction::Undo) {
+                                        let label = tr("header.undo");
+                                        if ui
+                                            .add(theme::small_button(label))
+                                            .accessible_name(label)
+                                            .clicked()
+                                        {
+                                            undo = true;
+                                        }
+                                    }
+                                    if ui.add(theme::small_button(tr("message.close"))).clicked() {
+                                        close = true;
+                                    }
+                                });
                             }
                         });
                     });
             });
-        if close {
+        if undo {
+            let _ = self.editor.undo();
+            self.message = None;
+        } else if close {
             self.message = None;
         }
     }
@@ -1300,6 +1447,18 @@ impl RicuciApp {
         ui.spacing_mut().interact_size.y = 22.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
+            let highest = check::highest_severity(self.editor.issues());
+            let count = self.editor.issues().len();
+            let state_text = if count == 0 {
+                tr("check.ready").to_owned()
+            } else {
+                tr_args("status.issues", &[("n", &format::count(count))])
+            };
+            let color = check::semaphore_color(highest, p);
+            let accessible = tr_args("status.check_name", &[("state", &state_text)]);
+            if status_semaphore(ui, p, &state_text, color, &accessible).clicked() {
+                self.open_check();
+            }
             ui.label(
                 RichText::new(hoop_size_text(self.hoop_mm()))
                     .font(mono.clone())
@@ -1369,6 +1528,9 @@ impl RicuciApp {
             if i.consume_key(cmd_shift, Key::S) {
                 actions_to_run.push(Action::SaveAs);
             }
+            if i.consume_key(cmd_shift, Key::C) {
+                actions_to_run.push(Action::OpenCheck);
+            }
             if i.consume_key(cmd_shift, Key::Z) {
                 actions_to_run.push(Action::Redo);
             }
@@ -1392,6 +1554,9 @@ impl RicuciApp {
             }
             if i.consume_key(cmd, Key::D) {
                 actions_to_run.push(Action::Duplicate);
+            }
+            if i.consume_key(cmd, Key::J) {
+                actions_to_run.push(Action::Merge);
             }
             if i.consume_key(cmd, Key::C) {
                 actions_to_run.push(Action::Copy);
@@ -1423,6 +1588,9 @@ impl RicuciApp {
 
             if consume_plain(i, Key::Delete) | consume_plain(i, Key::Backspace) {
                 actions_to_run.push(Action::Delete);
+            }
+            if consume_plain(i, Key::D) {
+                actions_to_run.push(Action::ToggleDensity);
             }
             for (key, view) in [
                 (Key::Num1, ViewMode::Realistic),
@@ -1503,6 +1671,41 @@ fn status_button(ui: &mut egui::Ui, text: &str, accessible: &str) -> egui::Respo
             .corner_radius(CornerRadius::same(theme::FIELD_RADIUS)),
     );
     response.accessible_name(accessible)
+}
+
+/// Semaphore of the sewing check in the status bar: a dot in `color` and
+/// `text`, clickable with its own accessible name.
+fn status_semaphore(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    text: &str,
+    color: Color32,
+    accessible: &str,
+) -> egui::Response {
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let width = 15.0 + galley.size().x + 8.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(theme::FIELD_RADIUS), p.line);
+    }
+    painter.circle_filled(Pos2::new(rect.left() + 8.0, rect.center().y), 4.0, color);
+    painter.galley(
+        Pos2::new(rect.left() + 15.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(theme::FIELD_RADIUS),
+            Stroke::new(theme::FOCUS_WIDTH, p.acc),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(Role::Button, true, accessible));
+    response
 }
 
 /// Panel frame of the shell: `panel` fill, a `line` border and `margin`.
@@ -1595,7 +1798,6 @@ fn native_error_text(err: &NativeError) -> String {
         ),
         NativeError::Malformed(_) => tr("error.native_malformed").to_owned(),
         NativeError::Invalid(_) => tr("error.native_invalid").to_owned(),
-        NativeError::NotImplemented => tr("error.native_not_ready").to_owned(),
         _ => tr("error.other").to_owned(),
     }
 }
@@ -1749,11 +1951,12 @@ mod tests {
     fn the_query_string_gives_the_browser_flags() {
         assert_eq!(parse_query(""), QueryOptions::default());
         assert_eq!(
-            parse_query("?dev&bench&gl&glass"),
+            parse_query("?dev&bench&gl&glass&density"),
             QueryOptions {
                 dev: true,
                 bench: true,
                 glass: true,
+                density: true,
                 gl: true,
             }
         );
@@ -1763,6 +1966,7 @@ mod tests {
                 dev: false,
                 bench: true,
                 glass: false,
+                density: false,
                 gl: false,
             }
         );
@@ -1772,6 +1976,7 @@ mod tests {
                 dev: false,
                 bench: false,
                 glass: false,
+                density: false,
                 gl: true,
             }
         );

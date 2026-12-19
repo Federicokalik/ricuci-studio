@@ -4,6 +4,23 @@
 //! the decimals and the true minus sign «−» for negative values. The unit and
 //! the space before it come from the text of the catalogue.
 
+use ricuci_doc::StitchError;
+
+use crate::i18n::tr;
+
+/// Italian text of the engine error that left a shape without stitches.
+#[must_use]
+pub fn stitch_error_text(err: &StitchError) -> String {
+    match err {
+        StitchError::TooLarge => tr("props.error_too_large").to_owned(),
+        StitchError::EmptyGeometry => tr("props.error_empty").to_owned(),
+        StitchError::InvalidParameter { .. } => tr("props.error_invalid").to_owned(),
+        StitchError::NonFinite => tr("props.error_non_finite").to_owned(),
+        StitchError::OpenRegion => tr("props.error_open_region").to_owned(),
+        _ => tr("props.error_generic").to_owned(),
+    }
+}
+
 /// `value` with `decimals` digits, Italian comma and the minus sign «−».
 ///
 /// A value that rounds to zero has no minus sign.

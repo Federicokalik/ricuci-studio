@@ -68,6 +68,7 @@ mod quant;
 mod running;
 mod satin;
 mod ties;
+mod zones;
 
 /// What the machine does at a [`StitchPoint`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,6 +154,10 @@ pub struct SatinParams {
     pub underlay: bool,
     /// Half stitches near sharp corners (on).
     pub half_stitch: bool,
+    /// A cover stitch longer than this, mm, gets a penetration in the middle,
+    /// staggered on alternate stitches (ADR 0017, point 6). `None` (default):
+    /// no split, the stitches of the P2.
+    pub split_mm: Option<f64>,
 }
 
 impl Default for SatinParams {
@@ -162,6 +167,7 @@ impl Default for SatinParams {
             density: 4.5,
             underlay: true,
             half_stitch: true,
+            split_mm: None,
         }
     }
 }
@@ -218,9 +224,6 @@ pub enum StitchError {
     NonFinite,
     /// A region's contour is not closed.
     OpenRegion,
-    /// A fill row crosses the contour more than twice. Concave regions are
-    /// split into zones in a later release (P6).
-    ConcaveRegion,
     /// The shape is larger than [`MAX_COORDINATE_MM`], or the shape with its
     /// parameters would give more than [`MAX_STITCHES`] stitches.
     TooLarge,
@@ -233,7 +236,6 @@ impl fmt::Display for StitchError {
             Self::EmptyGeometry => f.write_str("the shape has no length or no area"),
             Self::NonFinite => f.write_str("the shape has a non-finite coordinate"),
             Self::OpenRegion => f.write_str("the region's contour is not closed"),
-            Self::ConcaveRegion => f.write_str("concave regions are not supported yet"),
             Self::TooLarge => f.write_str("the shape would give too many stitches"),
         }
     }
@@ -287,6 +289,15 @@ pub fn satin_line(path: &Path, params: &SatinParams) -> Result<Vec<StitchPoint>,
 /// invalid parameter.
 pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, StitchError> {
     check_path(&region.outer)?;
+    let mut hole_vertices = 0usize;
+    for hole in &region.holes {
+        check_path(hole)?;
+        if !hole.closed {
+            return Err(StitchError::OpenRegion);
+        }
+        hole_vertices = hole_vertices.saturating_add(flatten_count(hole, 0.01)?);
+        within_budget(hole_vertices as f64)?;
+    }
     at_least("pitch", params.pitch, MIN_STEP_MM)?;
     at_most("density", params.density, 1.0 / MIN_STEP_MM)?;
     at_least("underlay_spacing", params.underlay_spacing, MIN_STEP_MM)?;
@@ -304,7 +315,10 @@ pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, St
     let cover = (diagonal * params.density + 1.0) * (diagonal / params.pitch + 2.0);
     let underlay = (diagonal / params.underlay_spacing + 1.0) * (diagonal / 4.0 + 2.0);
     let vertices = flatten_count(&region.outer, 0.01)? as f64;
-    within_budget(cover + underlay + 4.0 * diagonal + vertices)?;
+    let zone_overhead = (region.holes.len() as f64) * (diagonal * params.density + 1.0) * 2.0;
+    within_budget(
+        cover + underlay + 4.0 * diagonal + vertices + hole_vertices as f64 + zone_overhead,
+    )?;
     check_result(fill::generate(region, params)?)
 }
 
@@ -459,9 +473,7 @@ mod tests {
             satin_line(&rect(30.0, 20.0), &dense),
             Err(StitchError::InvalidParameter { name: "density" })
         );
-        let region = Region {
-            outer: rect(30.0, 20.0),
-        };
+        let region = Region::new(rect(30.0, 20.0));
         let fine = FillParams {
             pitch: 0.01,
             ..FillParams::default()
@@ -507,9 +519,7 @@ mod tests {
             Err(StitchError::TooLarge)
         );
         // 1.5 m × 1.5 m at the finest settings: about 500 million stitches.
-        let region = Region {
-            outer: rect(1_500.0, 1_500.0),
-        };
+        let region = Region::new(rect(1_500.0, 1_500.0));
         let finest = FillParams {
             density: 10.0,
             pitch: 0.1,

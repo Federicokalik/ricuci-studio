@@ -4,8 +4,9 @@
 //!
 //! Content: `Vec2`, paths of lines and cubic Bézier curves, regions and a
 //! deterministic sine and cosine. Flattening, offsets, intersections and the
-//! other algorithms of the P2 live in their own modules; boolean operations
-//! come in P6.
+//! other algorithms of the P2 live in their own modules. Boolean operations,
+//! offsets and strokes (P6, ADR 0016) work on [`Area`]s on an integer grid of
+//! [`GRID_MM`].
 //!
 //! Rules (ADR 0004, ADR 0006, ADR 0010):
 //! - only `std`, no external dependencies;
@@ -20,8 +21,16 @@
 
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
+mod boolean;
+mod offset;
 mod polyline;
 mod trig;
+
+pub use boolean::{
+    Area, BooleanError, FillRule, GRID_MM, MAX_BOOLEAN_COORDINATE_MM, MAX_BOOLEAN_VERTICES, Piece,
+    Ring, Work, ring_from_path,
+};
+pub use offset::{offset, offset_within, stroke, stroke_within};
 
 pub use polyline::{
     Vertex, bounds, divide_segment, flatten, horizontal_intersections, inset_polygon, is_convex,
@@ -306,11 +315,27 @@ impl Path {
     }
 }
 
-/// A filled region. First release: one outer contour, no holes (P6).
+/// A filled region: one connected piece with its holes (ADR 0016, point 8).
+///
+/// A region without holes goes to the fill generator with its curves, as in
+/// the P2. Regions with holes come from [`Area`] pieces (polylines).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Region {
     /// The outer contour; it must be closed.
     pub outer: Path,
+    /// Holes inside `outer`, closed, disjoint from each other.
+    pub holes: Vec<Path>,
+}
+
+impl Region {
+    /// A region without holes.
+    #[must_use]
+    pub const fn new(outer: Path) -> Self {
+        Self {
+            outer,
+            holes: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]

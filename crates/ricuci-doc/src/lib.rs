@@ -8,7 +8,11 @@
 //! - the document (P5, ADR 0013): objects (vector shapes with stitch
 //!   parameters, stitch blocks), commands with undo, the stitch cache, the
 //!   export to and import from the machine design;
-//! - [`native`] (P5, ADR 0014): the `.ric` file.
+//! - [`native`] (P5, ADR 0014): the `.ric` file;
+//! - P6 (ADR 0017): more contours and knockouts of a fill, their areas
+//!   ([`area`]), automatic holes and merges ([`auto`]), the sewing check
+//!   ([`check`]), the order with fewest colour changes ([`order`]) and the
+//!   density map ([`density`]).
 //!
 //! Rules (ADR 0004, ADR 0006):
 //! - the object is the source of truth; stitches are derived;
@@ -18,6 +22,12 @@
 
 pub mod machine;
 pub mod native;
+
+pub mod area;
+pub mod auto;
+pub mod check;
+pub mod density;
+pub mod order;
 
 mod command;
 mod document;
@@ -33,22 +43,22 @@ pub mod validate;
 
 pub use command::{Command, CommandError, CommandKind};
 pub use document::{
-    DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_DOCUMENT_STITCHES, MAX_NEXT_ID,
-    MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
+    DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_CONTOURS, MAX_DOCUMENT_STITCHES,
+    MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
 };
-pub use export::{MachineOutput, ObjectSpan, SkippedObject};
+pub use export::{DOC_WORK_UNITS, MachineOutput, ObjectSpan, SkippedObject};
 pub use history::History;
 pub use import::ImportError;
 pub use machine::{DesignInfo, Extents, Hoop, MachineDesign, Record, Thread};
 pub use object::{
-    BlockKind, BlockPoint, Bounds, Node, NodeKind, Object, ObjectBody, ObjectId, Quality, Shape,
-    StitchKind, StitchSpec,
+    BlockKind, BlockPoint, Bounds, Contour, ContourRole, Node, NodeKind, Object, ObjectBody,
+    ObjectId, Quality, Shape, StitchKind, StitchSpec,
 };
 pub use pick::{NodeHit, NodePart};
-pub use stitching::{Fingerprint, StitchCache, Stitched};
+pub use stitching::{Fingerprint, MAX_CACHED_VERTICES, StitchCache, Stitched};
 pub use transform::{MirrorAxis, TransformOp};
 
-pub use ricuci_geom::{Path, Seg, Vec2, Vertex, flatten};
+pub use ricuci_geom::{Area, BooleanError, Path, Piece, Ring, Seg, Vec2, Vertex, flatten};
 pub use ricuci_stitch::{FillParams, RunningParams, SatinParams, StitchError, StitchPoint};
 
 /// Colours of the blocks whose thread the file does not give, as `0xRRGGBB`.

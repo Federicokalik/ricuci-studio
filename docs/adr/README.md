@@ -36,3 +36,6 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0013](0013-documento-e-comandi.md) | Modello del documento, comandi e Annulla | Accettato |
 | [0014](0014-formato-nativo-ric.md) | Formato nativo `.ric` | Accettato |
 | [0015](0015-interfaccia-editor.md) | Interfaccia dell'editor | Accettato |
+| [0016](0016-booleane-e-offset.md) | Booleane e offset in `ricuci-geom` | Accettato |
+| [0017](0017-contorni-fori-controllo.md) | Contorni, fori legati, unione, zone e controllo cucitura | Accettato |
+| [0018](0018-budget-di-lavoro.md) | Budget di lavoro della geometria e determinismo con la cache | Accettato |

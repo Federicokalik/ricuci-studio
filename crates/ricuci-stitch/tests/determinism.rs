@@ -118,7 +118,8 @@ const CASES: [(&str, Generate, u64); 15] = [
                 },
             )
         },
-        0xee9e_ad28_709e_8e3f,
+        // P6: ultima riga a 90° fino al bordo (P2, Resta aperto).
+        0xaa4c_c233_088a_3170,
     ),
     (
         "13",

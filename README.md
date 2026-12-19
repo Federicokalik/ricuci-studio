@@ -5,11 +5,10 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P5 «Editor di base» completata il 2026-12-19: si disegnano
-> linee, colonne, riempimenti e forme, si modificano con selezione, nodi e
-> pannello Proprietà in Semplice ed Esperto, si salvano nel file `.ric` e si
-> esportano in 10 formati macchina, sul desktop e nel browser. Prossima fase:
-> P6, geometria booleana e controllo cucitura (vedi
+> **Stato:** P6 «Geometria booleana e controllo cucitura» completata il
+> 2026-12-19: forme concave e con buchi, fori e unione automatici, Unisci e
+> Sottrai, controllo cucitura con correzione in un clic e mappa densità, sul
+> desktop e nel browser. Prossima fase: P7, lettering e appliqué (vedi
 > [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
@@ -78,6 +77,9 @@ gitleaks.
 | Ctrl+D, Ctrl+C, Ctrl+V, Ctrl+A, Canc | Duplica, Copia, Incolla, Seleziona tutto, Elimina |
 | 1, 2, 3 | Viste Realistica, Punti, Contorni |
 | Ctrl+K | Palette dei comandi |
+| Ctrl+J | Unisci gli oggetti selezionati (Esperto) |
+| Ctrl+Maiusc+C, D | Controllo cucitura, mappa densità |
+| Doppio clic su un tratto (Nodi) | Aggiunge un nodo |
 | Maiusc+E, Maiusc+P, Maiusc+T | Semplice/Esperto, pannelli agganciati/flottanti, tema |
 | Ctrl+0, Ctrl++, Ctrl+− | Adatta, ingrandisci, riduci |
 

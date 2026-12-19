@@ -19,7 +19,9 @@ use ricuci_geom::Vec2;
 
 use crate::command::CommandError;
 use crate::document::Document;
-use crate::object::{Bounds, NodeKind, Object, ObjectBody, ObjectId, StitchSpec};
+use crate::object::{
+    Bounds, ContourRole, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec,
+};
 use ricuci_geom::flatten;
 
 /// The line a mirror reflects across.
@@ -119,18 +121,29 @@ impl Object {
             return Err(CommandError::InvalidParameter("transform"));
         }
         let mut result = self.clone();
+        let transform_shape = |shape: &mut Shape| {
+            for node in &mut shape.nodes {
+                node.pos = op.apply_point(node.pos);
+                if let NodeKind::Curve {
+                    handle_in,
+                    handle_out,
+                } = &mut node.kind
+                {
+                    *handle_in = op.apply_vector(*handle_in);
+                    *handle_out = op.apply_vector(*handle_out);
+                }
+            }
+        };
         match &mut result.body {
-            ObjectBody::Shape { shape, stitch } => {
-                for node in &mut shape.nodes {
-                    node.pos = op.apply_point(node.pos);
-                    if let NodeKind::Curve {
-                        handle_in,
-                        handle_out,
-                    } = &mut node.kind
-                    {
-                        *handle_in = op.apply_vector(*handle_in);
-                        *handle_out = op.apply_vector(*handle_out);
-                    }
+            ObjectBody::Shape {
+                shape,
+                stitch,
+                contours,
+                ..
+            } => {
+                transform_shape(shape);
+                for contour in contours.iter_mut() {
+                    transform_shape(&mut contour.shape);
                 }
                 if let StitchSpec::Fill(p) = stitch {
                     p.angle_deg = match *op {
@@ -159,14 +172,27 @@ impl Object {
         Ok(result)
     }
 
-    /// Bounding box of what the object sews: the curve of a shape (satin
-    /// width included), the records of a block. `None` for an empty object.
+    /// Bounding box of what the object sews: the curve of a shape and of its
+    /// added contours (satin width included), the records of a block. `None`
+    /// for an empty object.
     #[must_use]
     pub fn bounds(&self) -> Option<Bounds> {
         let (points, width): (Vec<Vec2>, f64) = match &self.body {
-            ObjectBody::Shape { shape, stitch } => {
-                let path = shape.to_path()?;
-                let points = flatten(&path, 0.01)?.into_iter().map(|v| v.point).collect();
+            ObjectBody::Shape {
+                shape,
+                stitch,
+                contours,
+                ..
+            } => {
+                let mut points = Vec::new();
+                let added = contours
+                    .iter()
+                    .filter(|c| c.role == ContourRole::Add)
+                    .map(|c| &c.shape);
+                for s in std::iter::once(shape).chain(added) {
+                    let path = s.to_path()?;
+                    points.extend(flatten(&path, 0.01)?.into_iter().map(|v| v.point));
+                }
                 let width = match stitch {
                     StitchSpec::Satin(p) => p.width / 2.0,
                     _ => 0.0,

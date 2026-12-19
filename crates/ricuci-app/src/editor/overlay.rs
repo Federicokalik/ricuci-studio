@@ -9,7 +9,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, RichText, Role,
     Shadow, Stroke, StrokeKind, Vec2, WidgetInfo,
 };
-use ricuci_doc::{Object, ObjectBody, Shape, Vec2 as ModelVec2};
+use ricuci_doc::{ContourRole, Object, ObjectBody, ObjectId, Shape, Vec2 as ModelVec2};
 
 use crate::camera::Camera;
 use crate::editor::tools::{
@@ -124,6 +124,52 @@ fn paint_dashed(painter: &egui::Painter, points: &[Pos2], stroke: Stroke, dash: 
     }
 }
 
+/// Nodes and curve handles of `shape` (the main shape or more contour
+/// `contour`) of the object `id`, for the Nodes tool.
+#[allow(clippy::too_many_arguments)]
+fn paint_shape_nodes(
+    painter: &egui::Painter,
+    camera: &Camera,
+    viewport: egui::Rect,
+    id: ObjectId,
+    contour: Option<usize>,
+    shape: &Shape,
+    selected_node: Option<NodeRef>,
+    p: &Palette,
+) {
+    for (index, node) in shape.nodes.iter().enumerate() {
+        let Some((handle_in, handle_out)) = shape.handles(index) else {
+            continue;
+        };
+        let origin = to_screen(camera, viewport, node.pos);
+        for handle in [handle_in, handle_out] {
+            if handle == ModelVec2::ZERO {
+                continue;
+            }
+            let tip = to_screen(camera, viewport, node.pos + handle);
+            painter.line_segment([origin, tip], Stroke::new(1.0, p.acc));
+            painter.circle(tip, HANDLE_DOT_PT, p.panel_solid, Stroke::new(1.4, p.acc));
+        }
+    }
+    for (index, node) in shape.nodes.iter().enumerate() {
+        let pos = to_screen(camera, viewport, node.pos);
+        let rect = egui::Rect::from_center_size(pos, Vec2::splat(HANDLE_SIZE_PT));
+        let on = selected_node
+            == Some(NodeRef {
+                object: id,
+                contour,
+                index,
+            });
+        painter.rect(
+            rect,
+            1,
+            if on { p.acc } else { p.panel_solid },
+            Stroke::new(1.4, p.acc),
+            StrokeKind::Middle,
+        );
+    }
+}
+
 /// Paints the overlays above the stitches.
 pub fn paint(
     painter: &egui::Painter,
@@ -234,33 +280,35 @@ pub fn paint(
     if editor.tool == Tool::Nodes
         && let Some(id) = single_shape(editor)
         && let Some(object) = editor.document().object(id)
-        && let ObjectBody::Shape { shape, .. } = &object.body
+        && let ObjectBody::Shape {
+            shape, contours, ..
+        } = &object.body
     {
         let selected_node = editor.selected_node();
-        for (index, node) in shape.nodes.iter().enumerate() {
-            let Some((handle_in, handle_out)) = shape.handles(index) else {
-                continue;
-            };
-            let origin = to_screen(camera, viewport, node.pos);
-            for handle in [handle_in, handle_out] {
-                if handle == ModelVec2::ZERO {
-                    continue;
-                }
-                let tip = to_screen(camera, viewport, node.pos + handle);
-                painter.line_segment([origin, tip], Stroke::new(1.0, p.acc));
-                painter.circle(tip, HANDLE_DOT_PT, p.panel_solid, Stroke::new(1.4, p.acc));
+        paint_shape_nodes(painter, camera, viewport, id, None, shape, selected_node, p);
+        for (index, contour) in contours.iter().enumerate() {
+            if let Some(points) = outline_points(&contour.shape, camera, viewport) {
+                let (dash, gap) = match contour.role {
+                    ContourRole::Add => (6.0, 3.0),
+                    ContourRole::Cut => (2.0, 2.5),
+                };
+                paint_dashed(
+                    painter,
+                    &points,
+                    Stroke::new(1.2, p.acc.gamma_multiply(0.75)),
+                    dash,
+                    gap,
+                );
             }
-        }
-        for (index, node) in shape.nodes.iter().enumerate() {
-            let pos = to_screen(camera, viewport, node.pos);
-            let rect = egui::Rect::from_center_size(pos, Vec2::splat(HANDLE_SIZE_PT));
-            let on = selected_node == Some(NodeRef { object: id, index });
-            painter.rect(
-                rect,
-                1,
-                if on { p.acc } else { p.panel_solid },
-                Stroke::new(1.4, p.acc),
-                StrokeKind::Middle,
+            paint_shape_nodes(
+                painter,
+                camera,
+                viewport,
+                id,
+                Some(index),
+                &contour.shape,
+                selected_node,
+                p,
             );
         }
     }

@@ -15,6 +15,12 @@ pub const MAX_DOCUMENT_STITCHES: usize = 2_000_000;
 /// Most nodes in one shape.
 pub const MAX_OBJECT_NODES: usize = 5_000;
 
+/// Most more contours of one fill shape (ADR 0017).
+pub const MAX_CONTOURS: usize = 64;
+
+/// Most knockouts of one fill shape (ADR 0017).
+pub const MAX_KNOCKOUTS: usize = 64;
+
 /// Largest next object id.
 pub const MAX_NEXT_ID: u64 = 1 << 53;
 
@@ -68,11 +74,41 @@ pub struct DocSettings {
     /// Between two objects with the same thread, a jump longer than this gets
     /// a trim before it, mm (ADR 0013, point 9; to be checked with S1).
     pub trim_jump_mm: f64,
+    /// How far a fill goes under the edge of a knockout above it, mm
+    /// (ADR 0017, point 2; our value, to be checked with S1).
+    pub overlap_mm: f64,
+    /// A new shape over fills makes knockouts in them (ADR 0017, point 3).
+    pub auto_holes: bool,
+    /// A new fill touching a fill with the same thread and parameters joins
+    /// it (ADR 0017, point 3).
+    pub auto_merge: bool,
+}
+
+impl DocSettings {
+    /// Largest overlap under a knockout, mm.
+    pub const MAX_OVERLAP_MM: f64 = 5.0;
+
+    /// The settings of a design read from a machine file: automatic holes and
+    /// merges off.
+    #[must_use]
+    pub fn imported() -> Self {
+        Self {
+            auto_holes: false,
+            auto_merge: false,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for DocSettings {
+    /// The settings of a new design: automatic holes and merges on.
     fn default() -> Self {
-        Self { trim_jump_mm: 2.0 }
+        Self {
+            trim_jump_mm: 2.0,
+            overlap_mm: 0.4,
+            auto_holes: true,
+            auto_merge: true,
+        }
     }
 }
 
@@ -122,16 +158,10 @@ impl Document {
             .collect()
     }
 
-    /// Nodes of every shape.
+    /// Nodes of every shape, more contours included.
     #[must_use]
     pub fn node_count(&self) -> usize {
-        self.objects
-            .iter()
-            .map(|o| match &o.body {
-                ObjectBody::Shape { shape, .. } => shape.nodes.len(),
-                ObjectBody::StitchBlock { .. } => 0,
-            })
-            .sum()
+        self.objects.iter().map(Object::node_count).sum()
     }
 
     /// Records of every stitch block.

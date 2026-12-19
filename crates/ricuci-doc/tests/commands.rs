@@ -10,9 +10,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ricuci_doc::{
-    BlockKind, BlockPoint, Command, CommandKind, Document, FillParams, History, HoopSize,
-    MirrorAxis, Node, NodeKind, Object, ObjectBody, ObjectId, RunningParams, Shape, StitchKind,
-    StitchSpec, Thread, TransformOp, Vec2,
+    BlockKind, BlockPoint, Command, CommandError, CommandKind, Contour, ContourRole, DocSettings,
+    Document, FillParams, History, HoopSize, MirrorAxis, Node, NodeKind, Object, ObjectBody,
+    ObjectId, RunningParams, Shape, StitchKind, StitchSpec, Thread, TransformOp, Vec2,
 };
 
 fn corner(x: f64, y: f64) -> Node {
@@ -29,6 +29,8 @@ fn sample() -> Document {
         body: ObjectBody::Shape {
             shape: Shape { nodes, closed },
             stitch,
+            contours: Vec::new(),
+            knockouts: Vec::new(),
         },
     };
     let k = 0.552_284_749_830_793_4 * 10.0;
@@ -114,6 +116,8 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
                 closed: false,
             },
             stitch: StitchSpec::default_for(StitchKind::Satin),
+            contours: Vec::new(),
+            knockouts: Vec::new(),
         },
     };
     let mut replaced = doc.objects[2].clone();
@@ -182,6 +186,37 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
             objects: vec![replaced],
         },
         Command::SetNextId(99),
+        Command::SetContours {
+            id: ObjectId(0),
+            contours: vec![Contour {
+                shape: Shape::rect(Vec2::new(-20.0, -15.0), Vec2::new(-10.0, -5.0)),
+                role: ContourRole::Cut,
+            }],
+        },
+        Command::SetKnockouts {
+            id: ObjectId(0),
+            knockouts: vec![ObjectId(1)],
+        },
+        Command::SetSettings {
+            settings: DocSettings {
+                overlap_mm: 0.6,
+                auto_holes: false,
+                ..DocSettings::default()
+            },
+        },
+        Command::SetBlockPoints {
+            id: ObjectId(3),
+            points: vec![
+                BlockPoint {
+                    pos: Vec2::new(5.0, 5.0),
+                    kind: BlockKind::Trim,
+                },
+                BlockPoint {
+                    pos: Vec2::new(6.0, 7.5),
+                    kind: BlockKind::Stitch,
+                },
+            ],
+        },
         Command::Batch(vec![
             Command::Rename {
                 id: ObjectId(1),
@@ -206,6 +241,10 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
             | Command::SetHoop { .. }
             | Command::ReplaceObjects { .. }
             | Command::SetNextId(_)
+            | Command::SetContours { .. }
+            | Command::SetKnockouts { .. }
+            | Command::SetSettings { .. }
+            | Command::SetBlockPoints { .. }
             | Command::Batch(_) => {}
         }
     }
@@ -346,8 +385,12 @@ fn transforms_and_pick_follow_geometry() {
             deg: 90.0,
         })
         .unwrap();
-    if let (ObjectBody::Shape { shape: a, .. }, ObjectBody::Shape { shape: b, stitch }) =
-        (&before.body, &rotated.body)
+    if let (
+        ObjectBody::Shape { shape: a, .. },
+        ObjectBody::Shape {
+            shape: b, stitch, ..
+        },
+    ) = (&before.body, &rotated.body)
     {
         assert_eq!(
             b.nodes[0].pos,
@@ -377,6 +420,7 @@ fn transforms_and_pick_follow_geometry() {
     if let ObjectBody::Shape {
         shape,
         stitch: StitchSpec::Fill(p),
+        ..
     } = mirrored.body
     {
         assert_eq!(shape.nodes[0].pos, Vec2::new(0.0, 10.0));
@@ -573,6 +617,8 @@ fn running_and_satin_selection_uses_width() {
         body: ObjectBody::Shape {
             shape: shape.clone(),
             stitch: StitchSpec::Running(RunningParams::default()),
+            contours: Vec::new(),
+            knockouts: Vec::new(),
         },
     }];
     assert_eq!(doc.pick(Vec2::new(5.0, 0.2), 0.3), Some(ObjectId(0)));
@@ -583,6 +629,8 @@ fn running_and_satin_selection_uses_width() {
             width: 4.0,
             ..Default::default()
         }),
+        contours: Vec::new(),
+        knockouts: Vec::new(),
     };
     assert_eq!(doc.pick(Vec2::new(5.0, 1.9), 0.0), Some(ObjectId(0)));
     assert_eq!(doc.pick(Vec2::new(5.0, 2.1), 0.0), None);
@@ -634,4 +682,88 @@ fn edits_do_not_scan_or_copy_an_unrelated_million_point_block() {
         elapsed < Duration::from_secs(2),
         "unrelated block slowed edits to {elapsed:?}"
     );
+}
+
+/// The P6 commands refuse what ADR 0017 forbids, and leave the document as it
+/// was.
+#[test]
+fn contours_knockouts_settings_and_blocks_are_checked() {
+    let before = sample();
+    let cut = |id: u64| Command::SetContours {
+        id: ObjectId(id),
+        contours: vec![Contour {
+            shape: Shape::rect(Vec2::new(-20.0, -15.0), Vec2::new(-10.0, -5.0)),
+            role: ContourRole::Cut,
+        }],
+    };
+    let cases = [
+        // Contours only on a fill.
+        (cut(2), CommandError::StitchNotAllowed(ObjectId(2))),
+        (cut(3), CommandError::NotAShape(ObjectId(3))),
+        (
+            Command::SetContours {
+                id: ObjectId(0),
+                contours: vec![Contour {
+                    shape: Shape {
+                        nodes: vec![corner(0.0, 0.0), corner(1.0, 1.0)],
+                        closed: false,
+                    },
+                    role: ContourRole::Add,
+                }],
+            },
+            CommandError::InvalidParameter("contours"),
+        ),
+        // No knockout of itself, none twice.
+        (
+            Command::SetKnockouts {
+                id: ObjectId(0),
+                knockouts: vec![ObjectId(0)],
+            },
+            CommandError::InvalidParameter("knockouts"),
+        ),
+        (
+            Command::SetKnockouts {
+                id: ObjectId(0),
+                knockouts: vec![ObjectId(1), ObjectId(1)],
+            },
+            CommandError::InvalidParameter("knockouts"),
+        ),
+        (
+            Command::SetSettings {
+                settings: DocSettings {
+                    overlap_mm: 10.0,
+                    ..DocSettings::default()
+                },
+            },
+            CommandError::InvalidParameter("overlap_mm"),
+        ),
+        (
+            Command::SetBlockPoints {
+                id: ObjectId(0),
+                points: vec![],
+            },
+            CommandError::NotAStitchBlock(ObjectId(0)),
+        ),
+    ];
+    for (command, error) in cases {
+        let mut doc = before.clone();
+        assert_eq!(command.apply(&mut doc), Err(error), "{command:?}");
+        assert_eq!(doc, before, "{command:?}");
+    }
+
+    // An object with contours cannot become a satin.
+    let mut doc = before.clone();
+    cut(0).apply(&mut doc).unwrap();
+    let with_contours = doc.clone();
+    let satin = Command::SetStitch {
+        ids: vec![ObjectId(0)],
+        stitch: StitchSpec::default_for(StitchKind::Satin),
+    };
+    assert_eq!(
+        satin.apply(&mut doc),
+        Err(CommandError::StitchNotAllowed(ObjectId(0)))
+    );
+    assert_eq!(doc, with_contours);
+    // The nodes of the contours count against the document limit.
+    assert_eq!(doc.node_count(), before.node_count() + 4);
 }

@@ -14,6 +14,7 @@ pub mod bench;
 pub mod bench_design;
 pub mod camera;
 pub mod canvas;
+pub mod density;
 pub mod document;
 pub mod editor;
 pub mod files;

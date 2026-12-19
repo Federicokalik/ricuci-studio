@@ -12,7 +12,7 @@ use eframe::egui::{self, CornerRadius, Painter, Rect, Stroke, StrokeKind, Ui, Ve
 use crate::editor::{Editor, Mode, ShapeKind, Tool};
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
-use crate::panels::{glass, properties, sequence};
+use crate::panels::{check, glass, properties, sequence};
 use crate::theme::{self, Palette};
 
 /// Height of the header, in points.
@@ -83,7 +83,7 @@ pub const fn tool_height(mode: Mode) -> f32 {
 
 /// Height of the tools in the floating card.
 #[must_use]
-pub fn tool_bar_height(mode: Mode, tool: Tool, _shape_kind: ShapeKind) -> f32 {
+pub fn tool_bar_height(mode: Mode, tool: Tool, shape_kind: ShapeKind) -> f32 {
     let count = Tool::ALL.iter().filter(|t| t.available_in(mode)).count() as f32;
     let button_h = tool_height(mode);
     let mut height = 2.0 * TOOLS_PADDING + count * button_h + (count - 1.0).max(0.0) * TOOL_GAP;
@@ -93,7 +93,12 @@ pub fn tool_bar_height(mode: Mode, tool: Tool, _shape_kind: ShapeKind) -> f32 {
     };
     match tool {
         Tool::Shapes => {
-            height += OPTION_GAP + 3.0 * option_h + 2.0 * 2.0 + OPTION_GAP + SIDES_HEIGHT;
+            // The shapes sit in a grid of two columns.
+            let rows = ShapeKind::ALL.len().div_ceil(2) as f32;
+            height += OPTION_GAP + rows * option_h + (rows - 1.0) * TOOL_GAP;
+            if shape_kind == ShapeKind::Polygon {
+                height += OPTION_GAP + SIDES_HEIGHT;
+            }
         }
         Tool::Line | Tool::Column | Tool::Fill => {
             height += OPTION_GAP + option_h;
@@ -174,6 +179,8 @@ pub enum RightTab {
     Properties,
     /// Sewing order, Expert only.
     Sequence,
+    /// Sewing check, Expert only (ADR 0017, point 7).
+    Check,
 }
 
 /// Visible and accessible label of a tab.
@@ -182,21 +189,31 @@ pub fn tab_label(tab: RightTab) -> &'static str {
     match tab {
         RightTab::Properties => tr("panel.properties"),
         RightTab::Sequence => tr("panel.sequence"),
+        RightTab::Check => tr("panel.check"),
     }
 }
 
-/// Draws the right panel: the tabs (Sequenza only in Expert) and the active
-/// tab; in Simple the Sequenza tab falls back to Proprietà.
-pub fn right_panel(ui: &mut Ui, _palette: &Palette, tab: &mut RightTab, editor: &mut Editor) {
+/// Draws the right panel: the tabs (Sequenza and Controllo only in Expert) and
+/// the active tab; in Simple the other tabs fall back to Proprietà and the
+/// «Prima di ricamare» card follows it. `reveal_check` scrolls the Simple card
+/// into view once, after a click on the status bar semaphore.
+pub fn right_panel(
+    ui: &mut Ui,
+    _palette: &Palette,
+    tab: &mut RightTab,
+    editor: &mut Editor,
+    density_map: &mut bool,
+    reveal_check: &mut bool,
+) {
     let expert = editor.mode == Mode::Expert;
-    if !expert && *tab == RightTab::Sequence {
+    if !expert && *tab != RightTab::Properties {
         *tab = RightTab::Properties;
     }
     if expert {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for value in [RightTab::Properties, RightTab::Sequence] {
+            for value in [RightTab::Properties, RightTab::Sequence, RightTab::Check] {
                 let label = tab_label(value);
                 let response = ui
                     .add(theme::small_button(label).selected(*tab == value))
@@ -215,7 +232,16 @@ pub fn right_panel(ui: &mut Ui, _palette: &Palette, tab: &mut RightTab, editor: 
         .auto_shrink([false, false])
         .show(ui, |ui| match *tab {
             RightTab::Sequence if expert => sequence::show(ui, editor),
-            _ => properties::show(ui, editor),
+            RightTab::Check if expert => check::show(ui, editor, density_map),
+            _ => {
+                properties::show(ui, editor);
+                if !expert {
+                    let rect = check::simple_card(ui, editor);
+                    if std::mem::take(reveal_check) {
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                    }
+                }
+            }
         });
 }
 
@@ -290,6 +316,9 @@ pub fn shape_name(kind: ShapeKind) -> &'static str {
         ShapeKind::Rectangle => tr("tool.shape_rectangle"),
         ShapeKind::Ellipse => tr("tool.shape_ellipse"),
         ShapeKind::Polygon => tr("tool.shape_polygon"),
+        ShapeKind::Heart => tr("tool.shape_heart"),
+        ShapeKind::Star => tr("tool.shape_star"),
+        ShapeKind::Ring => tr("tool.shape_ring"),
     }
 }
 
@@ -300,6 +329,9 @@ pub fn shape_icon(kind: ShapeKind) -> &'static data::Icon {
         ShapeKind::Rectangle => &extra::SHAPE_RECTANGLE,
         ShapeKind::Ellipse => &extra::SHAPE_ELLIPSE,
         ShapeKind::Polygon => &extra::SHAPE_POLYGON,
+        ShapeKind::Heart => &extra::SHAPE_HEART,
+        ShapeKind::Star => &extra::SHAPE_STAR,
+        ShapeKind::Ring => &extra::SHAPE_RING,
     }
 }
 
@@ -337,32 +369,41 @@ pub fn tool_bar(ui: &mut Ui, palette: &Palette, editor: &mut Editor) {
         }
         if editor.tool == Tool::Shapes {
             ui.add_space(OPTION_GAP - TOOL_GAP);
-            for kind in [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Polygon] {
-                let label = shape_name(kind);
-                let caption = with_caption.then_some(label);
-                let response = icons::icon_button(
-                    ui,
-                    palette,
-                    shape_icon(kind),
-                    label,
-                    label,
-                    Vec2::new(width, option_height),
-                    editor.shape_kind == kind,
-                    caption,
-                );
-                if response.clicked() {
-                    editor.shape_kind = kind;
-                }
+            let gap = TOOL_GAP;
+            let cell_w = ((ui.available_width() - gap) / 2.0).max(16.0);
+            for row in ShapeKind::ALL.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &kind in row {
+                        let label = shape_name(kind);
+                        let caption = (with_caption && cell_w >= 56.0).then_some(label);
+                        let response = icons::icon_button(
+                            ui,
+                            palette,
+                            shape_icon(kind),
+                            label,
+                            label,
+                            Vec2::new(cell_w, option_height),
+                            editor.shape_kind == kind,
+                            caption,
+                        );
+                        if response.clicked() {
+                            editor.shape_kind = kind;
+                        }
+                    }
+                });
             }
-            ui.add_space(OPTION_GAP - TOOL_GAP);
-            let label = tr("tool.polygon_sides");
-            let response = ui
-                .add_sized(
-                    [width, SIDES_HEIGHT],
-                    egui::DragValue::new(&mut editor.polygon_sides).range(3..=12),
-                )
-                .on_hover_text(label);
-            response.accessible_name(label);
+            if editor.shape_kind == ShapeKind::Polygon {
+                ui.add_space(OPTION_GAP - TOOL_GAP);
+                let label = tr("tool.polygon_sides");
+                let response = ui
+                    .add_sized(
+                        [width, SIDES_HEIGHT],
+                        egui::DragValue::new(&mut editor.polygon_sides).range(3..=12),
+                    )
+                    .on_hover_text(label);
+                response.accessible_name(label);
+            }
         }
         if matches!(editor.tool, Tool::Line | Tool::Column | Tool::Fill) {
             ui.add_space(OPTION_GAP - TOOL_GAP);

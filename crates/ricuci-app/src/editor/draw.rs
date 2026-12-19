@@ -8,8 +8,9 @@
 //! same way; a click without drag places the default measure.
 
 use eframe::egui::{Modifiers, Rect};
+use ricuci_doc::auto::AutoEffect;
 use ricuci_doc::{
-    Command, CommandKind, Node, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchKind,
+    Command, Contour, ContourRole, Node, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchKind,
     StitchSpec, Thread, Vec2 as ModelVec2,
 };
 
@@ -18,7 +19,8 @@ use crate::editor::{Editor, ShapeKind as ToolShapeKind, Tool};
 use crate::i18n::tr_args;
 
 use super::tools::{
-    PointerInput, PreviewState, ToolState, ctrl_down, set_preview, snap_point, tolerance_mm,
+    AddNotice, PointerInput, PreviewState, ToolState, ctrl_down, set_preview, snap_point,
+    tolerance_mm,
 };
 
 /// A Line, Column or Fill being drawn.
@@ -118,6 +120,9 @@ fn shape_name(kind: ToolShapeKind, id: ObjectId) -> String {
         ToolShapeKind::Rectangle => tr_args("object.rectangle", &[("n", &n)]),
         ToolShapeKind::Ellipse => tr_args("object.ellipse", &[("n", &n)]),
         ToolShapeKind::Polygon => tr_args("object.polygon", &[("n", &n)]),
+        ToolShapeKind::Heart => tr_args("object.heart", &[("n", &n)]),
+        ToolShapeKind::Star => tr_args("object.star", &[("n", &n)]),
+        ToolShapeKind::Ring => tr_args("object.ring", &[("n", &n)]),
     }
 }
 
@@ -131,13 +136,9 @@ fn stroke_stitch(tool: Tool) -> Option<StitchSpec> {
     }
 }
 
-/// The command that adds the object of `drawing`, optionally with the pointer
-/// as the next node (not when it coincides with the last placed node).
-fn drawing_command(
-    drawing: &Drawing,
-    editor: &Editor,
-    extra: Option<ModelVec2>,
-) -> Option<Command> {
+/// The object of `drawing`, optionally with the pointer as the next node
+/// (not when it coincides with the last placed node).
+fn drawing_object(drawing: &Drawing, editor: &Editor, extra: Option<ModelVec2>) -> Option<Object> {
     let mut nodes = drawing.nodes.clone();
     if let Some(point) = extra
         && nodes.last().is_none_or(|last| last.pos != point)
@@ -152,21 +153,54 @@ fn drawing_command(
     if nodes.len() < min {
         return None;
     }
-    Some(Command::AddObjects {
-        index: drawing.index,
-        objects: vec![Object {
-            id: drawing.id,
-            name: drawing.name.clone(),
-            thread: Some(drawing.thread.clone()),
-            body: ObjectBody::Shape {
-                shape: Shape {
-                    nodes,
-                    closed: drawing.closed,
-                },
-                stitch: drawing.stitch,
+    Some(Object {
+        id: drawing.id,
+        name: drawing.name.clone(),
+        thread: Some(drawing.thread.clone()),
+        body: ObjectBody::Shape {
+            shape: Shape {
+                nodes,
+                closed: drawing.closed,
             },
-        }],
+            stitch: drawing.stitch,
+            contours: Vec::new(),
+            knockouts: Vec::new(),
+        },
     })
+}
+
+/// The preview command of the object of `drawing`.
+fn drawing_command(
+    drawing: &Drawing,
+    editor: &Editor,
+    extra: Option<ModelVec2>,
+) -> Option<Command> {
+    drawing_object(drawing, editor, extra).map(|object| Command::AddObjects {
+        index: drawing.index,
+        objects: vec![object],
+    })
+}
+
+/// Adds a drawn object through the automatic holes and merges, in one step of
+/// the history. Selects the object added, or the one that received a merge,
+/// and remembers the notice for the application.
+fn add_drawn_object(editor: &mut Editor, state: &mut ToolState, object: Object) -> bool {
+    let added = object.id;
+    match editor.add_object(object) {
+        Ok(effect) => {
+            let selected = match &effect {
+                AutoEffect::Merged { into } => *into,
+                AutoEffect::None | AutoEffect::Holes { .. } => added,
+            };
+            editor.set_selection(vec![selected]);
+            state.notice = Some(AddNotice { effect, added });
+            true
+        }
+        Err(err) => {
+            log::warn!("adding a drawn object failed: {err}");
+            false
+        }
+    }
 }
 
 /// Updates the preview of the drawing with the pointer `extra`.
@@ -215,10 +249,13 @@ pub(crate) fn finish_drawing(editor: &mut Editor, state: &mut ToolState) -> bool
     if drawing.nodes.len() < min {
         return false;
     }
-    let Some(command) = drawing_command(drawing, editor, None) else {
+    let Some(object) = drawing_object(drawing, editor, None) else {
         return false;
     };
-    let id = drawing.id;
+    let command = Command::AddObjects {
+        index: drawing.index,
+        objects: vec![object.clone()],
+    };
     let valid = {
         let Some(drawing) = state.drawing.as_mut() else {
             return false;
@@ -226,12 +263,9 @@ pub(crate) fn finish_drawing(editor: &mut Editor, state: &mut ToolState) -> bool
         set_preview(editor, &mut drawing.preview, Some(command)).valid
     };
     if valid && editor.in_preview() {
-        let committed = editor.commit(Some(CommandKind::Add));
-        if committed {
-            editor.set_selection(vec![id]);
-        }
+        editor.cancel();
         state.drawing = None;
-        return committed;
+        return add_drawn_object(editor, state, object);
     }
     false
 }
@@ -370,8 +404,10 @@ pub(crate) fn shape_from_drag(
             let max = ModelVec2::new(center.x + rx, center.y + ry);
             Shape::rect(min, max)
         }
-        ToolShapeKind::Ellipse => Shape::ellipse(center, rx, ry),
+        ToolShapeKind::Ellipse | ToolShapeKind::Ring => Shape::ellipse(center, rx, ry),
         ToolShapeKind::Polygon => Shape::polygon(center, rx, ry, sides),
+        ToolShapeKind::Heart => Shape::heart(center, rx, ry),
+        ToolShapeKind::Star => Shape::star(center, rx, ry, STAR_POINTS, STAR_INNER),
     }
 }
 
@@ -382,9 +418,54 @@ fn shape_default(kind: ToolShapeKind, sides: u8, center: ModelVec2) -> Shape {
             let half = ModelVec2::new(15.0, 10.0);
             Shape::rect(center - half, center + half)
         }
-        ToolShapeKind::Ellipse => Shape::ellipse(center, 15.0, 15.0),
+        ToolShapeKind::Ellipse | ToolShapeKind::Ring => Shape::ellipse(center, 15.0, 15.0),
         ToolShapeKind::Polygon => Shape::polygon(center, 15.0, 15.0, sides),
+        ToolShapeKind::Heart => Shape::heart(center, 15.0, 13.5),
+        ToolShapeKind::Star => Shape::star(center, 15.0, 15.0, STAR_POINTS, STAR_INNER),
     }
+}
+
+/// Points of the star of the Shapes tool.
+const STAR_POINTS: u8 = 5;
+
+/// Inner radius of the star of the Shapes tool, relative to the outer one.
+const STAR_INNER: f64 = 0.4;
+
+/// Hole of the ring of the Shapes tool, relative to its radii.
+const RING_HOLE: f64 = 0.5;
+
+/// The body of a new shape of the Shapes tool: a fill, and for a ring the
+/// hole as a `Cut` contour of half the radii (ADR 0017, point 1).
+fn shape_body(kind: ToolShapeKind, shape: Shape) -> ObjectBody {
+    let contours = if kind == ToolShapeKind::Ring {
+        ring_hole(&shape).into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    ObjectBody::Shape {
+        shape,
+        stitch: StitchSpec::default_for(StitchKind::Fill),
+        contours,
+        knockouts: Vec::new(),
+    }
+}
+
+/// The hole of a ring whose outer shape is the ellipse `outer` (nodes left,
+/// top, right, bottom, as `Shape::ellipse` makes them).
+fn ring_hole(outer: &Shape) -> Option<Contour> {
+    let [left, top, right, bottom] = outer.nodes.as_slice() else {
+        return None;
+    };
+    let center = ModelVec2::new(
+        (left.pos.x + right.pos.x) / 2.0,
+        (top.pos.y + bottom.pos.y) / 2.0,
+    );
+    let rx = (right.pos.x - left.pos.x) / 2.0 * RING_HOLE;
+    let ry = (top.pos.y - bottom.pos.y) / 2.0 * RING_HOLE;
+    (rx > 0.0 && ry > 0.0).then(|| Contour {
+        shape: Shape::ellipse(center, rx, ry),
+        role: ContourRole::Cut,
+    })
 }
 
 /// The command that adds the dragged shape.
@@ -395,10 +476,7 @@ fn shape_command(drag: &ShapeDrag) -> Command {
             id: drag.id,
             name: drag.name.clone(),
             thread: Some(drag.thread.clone()),
-            body: ObjectBody::Shape {
-                shape: drag.shape.clone(),
-                stitch: StitchSpec::default_for(StitchKind::Fill),
-            },
+            body: shape_body(drag.kind, drag.shape.clone()),
         }],
     }
 }
@@ -431,22 +509,9 @@ fn place_default_shape(editor: &mut Editor, state: &mut ToolState, center: Model
         id,
         name: shape_name(kind, id),
         thread: Some(editor.new_thread.clone()),
-        body: ObjectBody::Shape {
-            shape: shape_default(kind, sides, center),
-            stitch: StitchSpec::default_for(StitchKind::Fill),
-        },
+        body: shape_body(kind, shape_default(kind, sides, center)),
     };
-    let command = Command::AddObjects {
-        index: editor.document().objects.len(),
-        objects: vec![object],
-    };
-    if editor.execute(command).is_ok() {
-        editor.set_selection(vec![id]);
-        let _ = state;
-        true
-    } else {
-        false
-    }
+    add_drawn_object(editor, state, object)
 }
 
 /// Input of the Shapes tool.
@@ -467,18 +532,24 @@ pub(crate) fn interact_shapes(
         }
         changed |= refresh_shape_preview(editor, state, input.modifiers);
         if input.drag_stopped {
-            let id = state.shape_drag.as_ref().map(|d| d.id);
-            if editor.in_preview() {
-                let committed = editor.commit(Some(CommandKind::Add));
-                let _ = committed;
-                if let Some(id) = id {
-                    editor.set_selection(vec![id]);
-                }
+            let drag = state.shape_drag.take();
+            let had_preview = editor.in_preview();
+            if had_preview {
+                editor.cancel();
             }
-            state.shape_drag = None;
-            changed = true;
+            if let Some(drag) = drag
+                && had_preview
+            {
+                let object = Object {
+                    id: drag.id,
+                    name: drag.name,
+                    thread: Some(drag.thread),
+                    body: shape_body(drag.kind, drag.shape),
+                };
+                let _ = add_drawn_object(editor, state, object);
+            }
+            return true;
         }
-        return changed;
     }
 
     if input.drag_started {

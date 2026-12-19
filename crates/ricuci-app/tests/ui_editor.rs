@@ -12,10 +12,14 @@ use ricuci_app::camera::ZOOM_100;
 use ricuci_app::canvas::{self, DEFAULT_HOOP_MM};
 use ricuci_app::editor::{Editor, NodeRef, ShapeKind, Tool};
 use ricuci_app::i18n::{tr, tr_args};
+use ricuci_app::threads;
 use ricuci_app::view::ViewMode;
 use ricuci_app::{RicuciApp, StartOptions};
 use ricuci_doc::machine::Command as Machine;
-use ricuci_doc::{Bounds, CommandKind, NodeKind, ObjectBody, Shape, StitchKind, StitchSpec, Vec2};
+use ricuci_doc::{
+    Bounds, Command, CommandKind, ContourRole, NodeKind, Object, ObjectBody, ObjectId, Shape,
+    StitchKind, StitchSpec, Thread, Vec2,
+};
 
 fn harness() -> Harness<'static, RicuciApp> {
     let bootstrap = egui::Context::default();
@@ -153,7 +157,7 @@ fn draw_line_clicks(
 
 fn shape_of(editor: &Editor, index: usize) -> (Shape, StitchSpec) {
     match &editor.document().objects[index].body {
-        ObjectBody::Shape { shape, stitch } => (shape.clone(), *stitch),
+        ObjectBody::Shape { shape, stitch, .. } => (shape.clone(), *stitch),
         _ => panic!("object {index} is not a shape"),
     }
 }
@@ -563,7 +567,7 @@ fn fill_closes_on_first_node_backspace_removes_and_esc_cancels() {
 }
 
 #[test]
-fn concave_fill_stays_with_its_stitch_error() {
+fn concave_fill_is_stitched() {
     let mut harness = harness();
     let viewport = canvas_rect(&harness);
     set_tool(&mut harness, Tool::Fill);
@@ -583,7 +587,8 @@ fn concave_fill_stays_with_its_stitch_error() {
     let editor = harness.state().editor();
     assert_eq!(editor.document().objects.len(), 1);
     let id = editor.document().objects[0].id;
-    assert!(editor.stitch_error(id).is_some());
+    assert!(editor.stitch_error(id).is_none());
+    assert!(editor.stitch_count(id) > 0);
 }
 
 #[test]
@@ -605,6 +610,7 @@ fn nodes_tool_moves_a_node_and_drags_a_handle_into_a_curve() {
         harness.state().editor().selected_node(),
         Some(NodeRef {
             object: id,
+            contour: None,
             index: 1
         })
     );
@@ -672,6 +678,7 @@ fn nodes_tool_moves_a_node_and_drags_a_handle_into_a_curve() {
         harness.state().editor().selected_node(),
         Some(NodeRef {
             object: id,
+            contour: None,
             index: 1
         })
     );
@@ -813,4 +820,317 @@ fn a_quick_double_click_ends_the_line_without_a_duplicate_node() {
     assert_eq!(editor.undo_kind(), Some(CommandKind::Add));
     let (shape, _) = shape_of(editor, 0);
     assert_eq!(shape.nodes.len(), 3, "no duplicate end node");
+}
+
+fn fill_object(id: ObjectId, name: &str, min: (f64, f64), max: (f64, f64), rgb: u32) -> Object {
+    Object {
+        id,
+        name: name.to_owned(),
+        thread: Some(Thread::rgb(rgb)),
+        body: ObjectBody::shape(
+            Shape::rect(Vec2::new(min.0, min.1), Vec2::new(max.0, max.1)),
+            StitchSpec::default_for(StitchKind::Fill),
+        ),
+    }
+}
+
+#[test]
+fn rectangle_over_ellipse_shows_hole_notice_and_annulla_removes_both() {
+    let mut harness = harness();
+    let viewport = canvas_rect(&harness);
+    draw_ellipse(&mut harness, viewport, (-20.0, -20.0), (20.0, 20.0));
+    harness.state_mut().editor_mut().new_thread = threads::thread(1);
+    draw_rectangle(&mut harness, viewport, (-10.0, -10.0), (10.0, 10.0));
+
+    let editor = harness.state().editor();
+    assert_eq!(editor.document().objects.len(), 2);
+    let ellipse = editor.document().objects[0].id;
+    let rectangle = editor.document().objects[1].id;
+    match &editor.document().object(ellipse).unwrap().body {
+        ObjectBody::Shape { knockouts, .. } => assert_eq!(knockouts.as_slice(), &[rectangle]),
+        other => panic!("expected a shape, got {other:?}"),
+    }
+    assert_eq!(editor.selection(), &[rectangle]);
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Add));
+
+    let text = tr_args(
+        "message.auto_holes",
+        &[("names", "«Ellisse 1»"), ("overlap", "0,4")],
+    );
+    harness.get_by_label(&text);
+    harness.get_by_label(tr("header.undo")).click();
+    harness.run();
+
+    let editor = harness.state().editor();
+    assert_eq!(editor.document().objects.len(), 1);
+    assert!(editor.document().object(ellipse).is_some());
+    match &editor.document().object(ellipse).unwrap().body {
+        ObjectBody::Shape { knockouts, .. } => assert!(knockouts.is_empty()),
+        other => panic!("expected a shape, got {other:?}"),
+    }
+    assert!(harness.query_by_label(&text).is_none());
+}
+
+#[test]
+fn two_equal_touching_fills_merge_with_a_notice() {
+    let mut harness = harness();
+    let viewport = canvas_rect(&harness);
+    draw_rectangle(&mut harness, viewport, (-20.0, -10.0), (0.0, 10.0));
+    draw_rectangle(&mut harness, viewport, (0.0, -10.0), (20.0, 10.0));
+
+    let editor = harness.state().editor();
+    assert_eq!(editor.document().objects.len(), 1);
+    let id = editor.document().objects[0].id;
+    match &editor.document().objects[0].body {
+        ObjectBody::Shape { contours, .. } => {
+            assert_eq!(contours.len(), 1);
+            assert_eq!(contours[0].role, ContourRole::Add);
+        }
+        other => panic!("expected a shape, got {other:?}"),
+    }
+    assert_eq!(editor.selection(), &[id]);
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Merge));
+
+    let text = tr_args("message.auto_merge", &[("name", "Rettangolo 1")]);
+    harness.get_by_label(&text);
+    harness.get_by_label(tr("header.undo")).click();
+    harness.run();
+
+    let editor = harness.state().editor();
+    assert_eq!(editor.document().objects.len(), 1);
+    match &editor.document().objects[0].body {
+        ObjectBody::Shape { contours, .. } => assert!(contours.is_empty()),
+        other => panic!("expected a shape, got {other:?}"),
+    }
+    assert!(harness.query_by_label(&text).is_none());
+}
+
+#[test]
+fn ring_heart_and_star_from_shapes_stitch_without_error() {
+    for kind in [ShapeKind::Ring, ShapeKind::Heart, ShapeKind::Star] {
+        let mut harness = harness();
+        let viewport = canvas_rect(&harness);
+        set_tool(&mut harness, Tool::Shapes);
+        harness.state_mut().editor_mut().shape_kind = kind;
+        let a = at(&harness, viewport, -20.0, -20.0);
+        let b = at(&harness, viewport, 20.0, 20.0);
+        drag(&mut harness, a, b);
+
+        let editor = harness.state().editor();
+        assert_eq!(editor.document().objects.len(), 1, "{kind:?}");
+        let id = editor.document().objects[0].id;
+        assert!(
+            editor.stitch_error(id).is_none(),
+            "{kind:?}: {:?}",
+            editor.stitch_error(id)
+        );
+        assert!(editor.stitch_count(id) > 0, "{kind:?}: no stitches");
+        if kind == ShapeKind::Ring {
+            match &editor.document().objects[0].body {
+                ObjectBody::Shape { contours, .. } => {
+                    assert_eq!(contours.len(), 1, "{kind:?}");
+                    assert_eq!(contours[0].role, ContourRole::Cut, "{kind:?}");
+                }
+                other => panic!("expected a shape, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn nodes_tool_edits_a_ring_contour_hole_in_one_undo_step() {
+    let mut harness = harness();
+    let viewport = canvas_rect(&harness);
+    set_tool(&mut harness, Tool::Shapes);
+    harness.state_mut().editor_mut().shape_kind = ShapeKind::Ring;
+    let a = at(&harness, viewport, -20.0, -20.0);
+    let b = at(&harness, viewport, 20.0, 20.0);
+    drag(&mut harness, a, b);
+    harness.run();
+    set_tool(&mut harness, Tool::Nodes);
+    harness.run();
+
+    let from = at(&harness, viewport, 10.0, 0.0);
+    let to = at(&harness, viewport, 15.0, 0.0);
+    drag(&mut harness, from, to);
+
+    let editor = harness.state().editor();
+    let ObjectBody::Shape { contours, .. } = &editor.document().objects[0].body else {
+        panic!("expected a shape");
+    };
+    assert_eq!(contours.len(), 1);
+    assert!(
+        approx_vec(contours[0].shape.nodes[2].pos, Vec2::new(15.0, 0.0), 0.1),
+        "{:?}",
+        contours[0].shape.nodes[2].pos
+    );
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Contours));
+
+    let editor = harness.state_mut().editor_mut();
+    assert_eq!(editor.undo(), Some(CommandKind::Contours));
+    let ObjectBody::Shape { contours, .. } = &editor.document().objects[0].body else {
+        panic!("expected a shape");
+    };
+    assert!(
+        approx_vec(contours[0].shape.nodes[2].pos, Vec2::new(10.0, 0.0), 0.1),
+        "{:?}",
+        contours[0].shape.nodes[2].pos
+    );
+}
+
+#[test]
+fn double_click_on_a_stroke_adds_a_node() {
+    let bootstrap = egui::Context::default();
+    let app = RicuciApp::new(&bootstrap, StartOptions::default(), None);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .with_max_steps(32)
+        .with_step_dt(1.0 / 60.0)
+        .with_context_setup(RicuciApp::install)
+        .build_ui_state(|ui, app: &mut RicuciApp| app.show(ui), app);
+    harness.run();
+    let viewport = canvas_rect(&harness);
+    draw_rectangle(&mut harness, viewport, (-20.0, -10.0), (20.0, 10.0));
+    set_tool(&mut harness, Tool::Nodes);
+    harness.run();
+
+    let pos = at(&harness, viewport, 0.0, 10.0);
+    harness.hover_at(pos);
+    harness.step();
+    for _ in 0..2 {
+        harness.event(button(pos, true, Modifiers::NONE));
+        harness.step();
+        harness.event(button(pos, false, Modifiers::NONE));
+        harness.step();
+    }
+    harness.run();
+
+    let editor = harness.state().editor();
+    let (shape, _) = shape_of(editor, 0);
+    assert_eq!(shape.nodes.len(), 5, "a node was added");
+    assert!(
+        shape
+            .nodes
+            .iter()
+            .any(|node| approx_vec(node.pos, Vec2::new(0.0, 10.0), 0.2)),
+        "{:?}",
+        shape.nodes.iter().map(|n| n.pos).collect::<Vec<_>>()
+    );
+    assert_eq!(editor.undo_kind(), Some(CommandKind::EditNodes));
+    assert_eq!(
+        harness.state_mut().editor_mut().undo(),
+        Some(CommandKind::EditNodes)
+    );
+    assert_eq!(shape_of(harness.state().editor(), 0).0.nodes.len(), 4);
+}
+
+fn open_palette(harness: &mut Harness<'static, RicuciApp>, query: &str) {
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.get_by_label(tr("command.search")).type_text(query);
+    harness.run();
+}
+
+#[test]
+fn merge_and_subtract_run_from_the_palette_and_are_off_with_a_reason() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut harness = harness();
+    harness.get_by_label(tr("header.mode_expert")).click();
+    harness.run();
+
+    // Unisci: two overlapping fills of different threads become one.
+    let ids = harness.state().editor().document().new_ids(2);
+    let objects = vec![
+        fill_object(ids[0], "A", (-20.0, -10.0), (0.0, 10.0), 0x00C0_392B),
+        fill_object(ids[1], "B", (-10.0, -10.0), (10.0, 10.0), 0x001F_4E79),
+    ];
+    harness
+        .state_mut()
+        .editor_mut()
+        .execute(Command::AddObjects { index: 0, objects })
+        .unwrap();
+    harness
+        .state_mut()
+        .editor_mut()
+        .set_selection(vec![ids[0], ids[1]]);
+    harness.run();
+    open_palette(&mut harness, "unisci");
+    harness.key_press(Key::Enter);
+    harness.run();
+    let editor = harness.state().editor();
+    assert_eq!(editor.document().objects.len(), 1);
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Merge));
+    assert_eq!(
+        harness.state_mut().editor_mut().undo(),
+        Some(CommandKind::Merge)
+    );
+    harness.run();
+    assert_eq!(harness.state().editor().document().objects.len(), 2);
+
+    // Sottrai: the upper selected fill becomes the hole of the lower one,
+    // whichever order they were selected in.
+    let ids = harness.state().editor().document().new_ids(2);
+    let bottom = ids[0];
+    let top = ids[1];
+    let objects = vec![
+        fill_object(bottom, "Sotto", (-20.0, -20.0), (20.0, 20.0), 0x00C0_392B),
+        fill_object(top, "Sopra", (-10.0, -10.0), (10.0, 5.0), 0x001F_4E79),
+    ];
+    harness
+        .state_mut()
+        .editor_mut()
+        .execute(Command::AddObjects { index: 0, objects })
+        .unwrap();
+    harness
+        .state_mut()
+        .editor_mut()
+        .set_selection(vec![top, bottom]);
+    harness.run();
+    open_palette(&mut harness, "sottrai");
+    harness.key_press(Key::Enter);
+    harness.run();
+    let editor = harness.state().editor();
+    assert_eq!(editor.document().objects.len(), 3);
+    assert!(editor.document().object(top).is_none());
+    let ObjectBody::Shape { contours, .. } = &editor.document().object(bottom).unwrap().body else {
+        panic!("expected a shape");
+    };
+    assert_eq!(contours.len(), 1);
+    assert_eq!(contours[0].role, ContourRole::Cut);
+    assert!(
+        approx_vec(
+            contours[0].shape.nodes[0].pos,
+            Vec2::new(-10.0, -10.0),
+            0.05
+        ),
+        "{:?}",
+        contours[0].shape.nodes[0].pos
+    );
+    assert!(
+        approx_vec(contours[0].shape.nodes[2].pos, Vec2::new(10.0, 5.0), 0.05),
+        "{:?}",
+        contours[0].shape.nodes[2].pos
+    );
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Subtract));
+    assert_eq!(
+        harness.state_mut().editor_mut().undo(),
+        Some(CommandKind::Subtract)
+    );
+    harness.run();
+
+    // A wrong selection turns both off and the palette says why.
+    let selection = vec![bottom];
+    harness.state_mut().editor_mut().set_selection(selection);
+    harness.run();
+    open_palette(&mut harness, "unisci");
+    let merge = harness.get_by_label(tr("command.merge"));
+    assert!(merge.accesskit_node().is_disabled());
+    harness.get_by_label(tr("command.reason_refusal_count"));
+    harness.key_press(Key::Escape);
+    harness.run();
+    open_palette(&mut harness, "sottrai");
+    let subtract = harness.get_by_label(tr("command.subtract"));
+    assert!(subtract.accesskit_node().is_disabled());
+    harness.get_by_label(tr("command.reason_refusal_exactly_two"));
 }

@@ -15,6 +15,9 @@ use ricuci_app::i18n::tr;
 use ricuci_app::theme;
 use ricuci_app::view::ViewMode;
 use ricuci_app::{RicuciApp, StartOptions};
+use ricuci_doc::{
+    Command, CommandKind, Object, ObjectBody, ObjectId, Shape, StitchKind, StitchSpec, Thread, Vec2,
+};
 
 fn harness() -> Harness<'static, RicuciApp> {
     let bootstrap = egui::Context::default();
@@ -306,4 +309,59 @@ fn opening_a_file_keeps_the_mode_and_the_panels() {
         .unwrap();
     harness.run();
     assert_eq!(harness.state().editor().mode, Mode::Expert);
+}
+
+#[test]
+fn optimize_order_does_not_bring_an_overlapping_object_on_top() {
+    let mut harness = harness();
+    harness.get_by_label(tr("header.mode_expert")).click();
+    harness.run();
+    let ids = harness.state().editor().document().new_ids(4);
+    let fill = |id: ObjectId, name: &str, min: (f64, f64), max: (f64, f64), rgb: u32| Object {
+        id,
+        name: name.to_owned(),
+        thread: Some(Thread::rgb(rgb)),
+        body: ObjectBody::shape(
+            Shape::rect(Vec2::new(min.0, min.1), Vec2::new(max.0, max.1)),
+            StitchSpec::default_for(StitchKind::Fill),
+        ),
+    };
+    let red = 0x00C0_392B;
+    let blue = 0x001F_4E79;
+    let objects = vec![
+        fill(ids[0], "A", (-40.0, -5.0), (-30.0, 5.0), red),
+        fill(ids[1], "B", (-10.0, -5.0), (0.0, 5.0), blue),
+        fill(ids[2], "C", (-5.0, -5.0), (5.0, 5.0), red),
+        fill(ids[3], "D", (20.0, -5.0), (30.0, 5.0), blue),
+    ];
+    harness
+        .state_mut()
+        .editor_mut()
+        .execute(Command::AddObjects { index: 0, objects })
+        .unwrap();
+    let expected = ricuci_doc::order::optimal_order(harness.state().editor().document());
+    harness.run();
+    harness.get_by_label(tr("panel.sequence")).click();
+    harness.run();
+    harness.get_by_label(tr("sequence.optimize")).click();
+    harness.run();
+
+    let after: Vec<ObjectId> = harness
+        .state()
+        .editor()
+        .document()
+        .objects
+        .iter()
+        .map(|object| object.id)
+        .collect();
+    assert_eq!(after, expected);
+    let position = |id: ObjectId| after.iter().position(|other| *other == id).unwrap();
+    assert!(
+        position(ids[1]) < position(ids[2]),
+        "B stays below the overlapping C: {after:?}"
+    );
+    assert_eq!(
+        harness.state().editor().undo_kind(),
+        Some(CommandKind::Reorder)
+    );
 }

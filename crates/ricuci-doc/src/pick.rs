@@ -7,7 +7,9 @@
 use ricuci_geom::Vec2;
 
 use crate::document::Document;
-use crate::object::{BlockKind, Bounds, NodeKind, ObjectBody, ObjectId, StitchSpec};
+use crate::object::{
+    BlockKind, Bounds, ContourRole, NodeKind, ObjectBody, ObjectId, Shape, StitchSpec,
+};
 use ricuci_geom::flatten;
 
 /// Which part of a node is under the pointer.
@@ -24,6 +26,8 @@ pub enum NodePart {
 /// A node of a shape found by [`Document::pick_node`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeHit {
+    /// Extra contour index, or the main shape.
+    pub contour: Option<usize>,
     /// Index of the node in the shape.
     pub index: usize,
     /// Node or handle.
@@ -37,6 +41,9 @@ impl Document {
     /// - a running stitch: within `tolerance` of the curve;
     /// - a satin column: within half the width plus `tolerance` of the curve;
     /// - a stitch block: within `tolerance` of a stitch or jump segment.
+    ///
+    /// Only the curves whose box (handles included, grown by `tolerance`)
+    /// holds `point` are flattened: a pointer move costs little.
     #[must_use]
     pub fn pick(&self, point: Vec2, tolerance: f64) -> Option<ObjectId> {
         if !point.is_finite() || !tolerance.is_finite() || tolerance < 0.0 {
@@ -59,38 +66,42 @@ impl Document {
                     return false;
                 }
                 match &object.body {
-                    ObjectBody::Shape { shape, stitch } => {
-                        let Some(path) = shape.to_path() else {
-                            return false;
-                        };
-                        let Some(vertices) = flatten(&path, 0.05) else {
-                            return false;
-                        };
-                        let radius = tolerance
-                            + match stitch {
-                                StitchSpec::Satin(p) => p.width / 2.0,
-                                _ => 0.0,
+                    ObjectBody::Shape {
+                        shape,
+                        stitch,
+                        contours,
+                        ..
+                    } => {
+                        if matches!(stitch, StitchSpec::Fill(_)) && !contours.is_empty() {
+                            let near = |shape: &Shape, margin: f64| {
+                                shape_bounds(shape).is_some_and(|b| {
+                                    let d = Vec2::new(margin, margin);
+                                    Bounds {
+                                        min: b.min - d,
+                                        max: b.max + d,
+                                    }
+                                    .contains(point)
+                                })
                             };
-                        let near = vertices.windows(2).any(|w| {
-                            segment_distance_squared(point, w[0].point, w[1].point)
-                                <= radius * radius
-                        });
-                        if near {
-                            return true;
+                            let hit = |shape: &Shape, margin: f64| {
+                                near(shape, margin) && shape_hit(shape, point, margin, true)
+                            };
+                            let inside_add = hit(shape, tolerance)
+                                || contours.iter().any(|c| {
+                                    c.role == ContourRole::Add && hit(&c.shape, tolerance)
+                                });
+                            inside_add
+                                && !contours
+                                    .iter()
+                                    .any(|c| c.role == ContourRole::Cut && hit(&c.shape, 0.0))
+                        } else {
+                            let radius = tolerance
+                                + match stitch {
+                                    StitchSpec::Satin(p) => p.width / 2.0,
+                                    _ => 0.0,
+                                };
+                            shape_hit(shape, point, radius, matches!(stitch, StitchSpec::Fill(_)))
                         }
-                        if !matches!(stitch, StitchSpec::Fill(_)) {
-                            return false;
-                        }
-                        let mut inside = false;
-                        for w in vertices.windows(2) {
-                            let (a, b) = (w[0].point, w[1].point);
-                            if (a.y > point.y) != (b.y > point.y)
-                                && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
-                            {
-                                inside = !inside;
-                            }
-                        }
-                        inside
                     }
                     ObjectBody::StitchBlock { points, .. } => points.windows(2).any(|w| {
                         matches!(w[1].kind, BlockKind::Stitch | BlockKind::Jump)
@@ -127,42 +138,83 @@ impl Document {
         if !point.is_finite() || !tolerance.is_finite() || tolerance < 0.0 {
             return None;
         }
-        let ObjectBody::Shape { shape, .. } = &self.object(id)?.body else {
+        let ObjectBody::Shape {
+            shape, contours, ..
+        } = &self.object(id)?.body
+        else {
             return None;
         };
         let mut best: Option<(f64, NodeHit)> = None;
-        for (index, node) in shape.nodes.iter().enumerate() {
-            let distance = (point - node.pos).length_squared();
-            if distance <= tolerance * tolerance && best.as_ref().is_none_or(|(d, _)| distance < *d)
-            {
-                best = Some((
-                    distance,
-                    NodeHit {
-                        index,
-                        part: NodePart::Node,
-                    },
-                ));
-            }
-        }
-        if handles {
+        for (contour, shape) in std::iter::once((None, shape)).chain(
+            contours
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (Some(i), &c.shape)),
+        ) {
             for (index, node) in shape.nodes.iter().enumerate() {
-                if matches!(node.kind, NodeKind::Corner) {
-                    continue;
+                let mut candidates = vec![(node.pos, NodePart::Node)];
+                if handles
+                    && !matches!(node.kind, NodeKind::Corner)
+                    && let Some((inn, out)) = shape.handles(index)
+                {
+                    candidates.extend([
+                        (node.pos + inn, NodePart::HandleIn),
+                        (node.pos + out, NodePart::HandleOut),
+                    ]);
                 }
-                if let Some((inn, out)) = shape.handles(index) {
-                    for (offset, part) in [(inn, NodePart::HandleIn), (out, NodePart::HandleOut)] {
-                        let distance = (point - (node.pos + offset)).length_squared();
-                        if distance <= tolerance * tolerance
-                            && best.as_ref().is_none_or(|(d, _)| distance < *d)
-                        {
-                            best = Some((distance, NodeHit { index, part }));
-                        }
+                for (pos, part) in candidates {
+                    let distance = (point - pos).length_squared();
+                    if distance <= tolerance * tolerance
+                        && best.as_ref().is_none_or(|(d, hit)| {
+                            distance < *d
+                                || (distance == *d
+                                    && contour == hit.contour
+                                    && matches!(part, NodePart::Node)
+                                    && !matches!(hit.part, NodePart::Node))
+                        })
+                    {
+                        best = Some((
+                            distance,
+                            NodeHit {
+                                contour,
+                                index,
+                                part,
+                            },
+                        ));
                     }
                 }
             }
         }
         best.map(|(_, hit)| hit)
     }
+}
+
+fn shape_hit(shape: &Shape, point: Vec2, tolerance: f64, fill: bool) -> bool {
+    let Some(path) = shape.to_path() else {
+        return false;
+    };
+    let Some(vertices) = flatten(&path, 0.05) else {
+        return false;
+    };
+    if vertices
+        .windows(2)
+        .any(|w| segment_distance_squared(point, w[0].point, w[1].point) <= tolerance * tolerance)
+    {
+        return true;
+    }
+    if !fill {
+        return false;
+    }
+    let mut inside = false;
+    for w in vertices.windows(2) {
+        let (a, b) = (w[0].point, w[1].point);
+        if (a.y > point.y) != (b.y > point.y)
+            && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
+        {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 fn segment_distance_squared(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -176,15 +228,30 @@ fn segment_distance_squared(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     (p - (a + v * t)).length_squared()
 }
 
+/// Box of the nodes and handles of `shape`: the curve stays inside it.
+fn shape_bounds(shape: &Shape) -> Option<Bounds> {
+    let mut bounds = Bounds::point(shape.nodes.first()?.pos);
+    for (i, node) in shape.nodes.iter().enumerate() {
+        bounds = bounds.including(node.pos);
+        if let Some((a, b)) = shape.handles(i) {
+            bounds = bounds.including(node.pos + a).including(node.pos + b);
+        }
+    }
+    Some(bounds)
+}
+
 fn coarse_bounds(object: &crate::object::Object) -> Option<Bounds> {
     match &object.body {
-        ObjectBody::Shape { shape, stitch } => {
-            let first = shape.nodes.first()?;
-            let mut bounds = Bounds::point(first.pos);
-            for (i, node) in shape.nodes.iter().enumerate() {
-                bounds = bounds.including(node.pos);
-                if let Some((a, b)) = shape.handles(i) {
-                    bounds = bounds.including(node.pos + a).including(node.pos + b);
+        ObjectBody::Shape {
+            shape,
+            stitch,
+            contours,
+            ..
+        } => {
+            let mut bounds = shape_bounds(shape)?;
+            for contour in contours.iter().filter(|c| c.role == ContourRole::Add) {
+                if let Some(b) = shape_bounds(&contour.shape) {
+                    bounds = bounds.union(b);
                 }
             }
             let width = match stitch {
