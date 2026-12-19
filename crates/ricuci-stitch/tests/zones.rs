@@ -12,7 +12,7 @@ mod common;
 
 use common::metrics::fnv1a;
 use ricuci_geom::{Path, Region, Seg, Vec2, flatten, sin_cos_deg};
-use ricuci_stitch::{FillParams, Kind, StitchPoint, fill};
+use ricuci_stitch::{FillParams, Kind, StitchError, StitchPoint, fill};
 
 fn v(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -409,5 +409,134 @@ fn comb_is_fast() {
             1000,
         );
         assert_no_jump("comb", &points);
+    }
+}
+
+/// A strip 10 mm wide and 2000 mm high with a notch 3 × 2 mm in its right
+/// side, half way up.
+fn tall_strip_with_notch() -> Region {
+    Region::new(Path::polygon(&[
+        v(0.0, -1000.0),
+        v(10.0, -1000.0),
+        v(10.0, -1.0),
+        v(7.0, -1.0),
+        v(7.0, 1.0),
+        v(10.0, 1.0),
+        v(10.0, 1000.0),
+        v(0.0, 1000.0),
+    ]))
+}
+
+/// The same strip, without the notch, with a round hole of radius 2 mm.
+fn tall_strip_with_hole() -> Region {
+    Region {
+        outer: Path::rect(v(0.0, -1000.0), v(10.0, 1000.0)),
+        holes: vec![Path::ellipse(v(5.0, 0.0), 2.0, 2.0)],
+    }
+}
+
+/// Parameters for the tall strips. With the defaults the estimate of `fill`
+/// refuses a strip 2000 mm high before any work (4.5 M stitches). Rows
+/// across the strip at the default density, with long stitches, pass it and
+/// give the longest zone sides: 9000 rows, on both sides of the notch or the
+/// hole.
+fn tall_params(angle_deg: f64) -> FillParams {
+    FillParams {
+        angle_deg,
+        pitch: 25.0,
+        underlay_spacing: 10.0,
+        ..FillParams::default()
+    }
+}
+
+/// Review N7 / R2 (third round): the contour of the underlay of a zone is
+/// fitted in a time linear in the rows. A strip of 2000 mm with a notch or a
+/// hole cost about 1 s with the underlay, 0.03 s without.
+#[test]
+fn tall_strips_are_fast() {
+    for (name, region) in [
+        ("strip with a notch", tall_strip_with_notch()),
+        ("strip with a hole", tall_strip_with_hole()),
+    ] {
+        for angle in [0.0, 45.0, 90.0] {
+            let params = tall_params(angle);
+            let name = format!("{name} at {angle}°");
+            let start = std::time::Instant::now();
+            let points = fill(&region, &params).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let elapsed = start.elapsed().as_millis();
+            eprintln!("{name}: {} points in {elapsed} ms", points.len());
+            if !cfg!(debug_assertions) {
+                assert!(elapsed < 50, "{name}: {elapsed} ms, limit 50 ms");
+            }
+            assert_inside(&name, &region, &points, &params);
+            assert_no_jump(&name, &points);
+        }
+    }
+}
+
+/// Forty such fills, as in a small file that the review built: less than
+/// 2 s in all, where they cost 50 s.
+#[test]
+fn forty_tall_strips_are_fast() {
+    let regions = [tall_strip_with_notch(), tall_strip_with_hole()];
+    let start = std::time::Instant::now();
+    for i in 0..40 {
+        fill(&regions[i % 2], &tall_params(0.0)).unwrap();
+    }
+    let elapsed = start.elapsed().as_millis();
+    eprintln!("forty tall strips: {elapsed} ms");
+    if !cfg!(debug_assertions) {
+        assert!(elapsed < 2000, "forty tall strips: {elapsed} ms");
+    }
+}
+
+/// A convex polygon of 6000 vertices on a circle of 100 mm.
+fn polygon_6000() -> Region {
+    let points: Vec<Vec2> = (0..6000)
+        .map(|k| {
+            let (s, c) = sin_cos_deg(f64::from(k) * 0.06);
+            v(100.0 * c, 100.0 * s)
+        })
+        .collect();
+    Region::new(Path::polygon(&points))
+}
+
+/// A square of 96 mm with 24 × 24 square holes of 1.6 mm.
+fn square_with_576_holes() -> Region {
+    let holes = (0..576)
+        .map(|i| {
+            let c = v(2.0 + 4.0 * f64::from(i % 24), 2.0 + 4.0 * f64::from(i / 24));
+            Path::rect(c - v(0.8, 0.8), c + v(0.8, 0.8))
+        })
+        .collect();
+    Region {
+        outer: Path::rect(v(0.0, 0.0), v(96.0, 96.0)),
+        holes,
+    }
+}
+
+/// Review R2 (third round): every fill has a limit of work, counted in units
+/// that depend only on the shape and the parameters. Past it the fill has no
+/// points, within a few hundred milliseconds. A simple fill of a convex
+/// polygon of 6000 vertices cost 0.24 s, and its cost grew with the square
+/// of the vertices: the inset of the underlay and every travel check every
+/// vertex against every edge.
+#[test]
+fn heavy_fills_stop_early() {
+    for (name, region) in [
+        ("convex polygon of 6000 vertices", polygon_6000()),
+        ("square with 24 × 24 holes", square_with_576_holes()),
+    ] {
+        let start = std::time::Instant::now();
+        let result = fill(&region, &FillParams::default());
+        let elapsed = start.elapsed().as_millis();
+        eprintln!(
+            "{name}: {:?} in {elapsed} ms",
+            result.as_ref().map(Vec::len)
+        );
+        assert_eq!(result, Err(StitchError::TooLarge), "{name}");
+        if !cfg!(debug_assertions) {
+            assert!(elapsed < 300, "{name}: {elapsed} ms, limit 300 ms");
+        }
     }
 }
