@@ -114,7 +114,7 @@ fn zone_inset(
 
 fn sew_zone_underlay(
     out: &mut Vec<ModelPoint>,
-    rings: &[Vec<Vec2>],
+    travel_index: &zones::TravelIndex<'_>,
     zone: &[zones::Row],
     p: &FillParams,
     origin: Vec2,
@@ -131,7 +131,9 @@ fn sew_zone_underlay(
             continue;
         }
         contour.push(contour[0]);
-        for point in zones::travel(rings, *current, contour[0]).ok_or(StitchError::EmptyGeometry)? {
+        for point in
+            zones::travel(travel_index, *current, contour[0]).ok_or(StitchError::EmptyGeometry)?
+        {
             push(out, point, false);
         }
         for edge in contour.windows(2) {
@@ -160,8 +162,8 @@ fn sew_zone_underlay(
                 let forward = i % 2 == 0;
                 let start =
                     Vec2::new(if forward { row.left } else { row.right }, row.y).rotated(s, c);
-                for point in
-                    zones::travel(rings, *current, start).ok_or(StitchError::EmptyGeometry)?
+                for point in zones::travel(travel_index, *current, start)
+                    .ok_or(StitchError::EmptyGeometry)?
                 {
                     push(out, point, false);
                 }
@@ -201,6 +203,7 @@ fn generate_zones(
         let vertices = flatten(&local, 0.01).ok_or(StitchError::EmptyGeometry)?;
         rings.push(vertices.into_iter().map(|v| v.point).collect());
     }
+    let travel_index = zones::TravelIndex::new(&rings);
     let (sin, cos) = sin_cos_deg(p.angle_deg);
     let rotated: Vec<Vec<Vec2>> = rings
         .iter()
@@ -237,13 +240,14 @@ fn generate_zones(
             .ok_or(StitchError::EmptyGeometry)?;
         let zone = remaining.remove(selected);
         if p.underlay {
-            sew_zone_underlay(&mut out, &rings, &zone, p, origin, &mut current)?;
+            sew_zone_underlay(&mut out, &travel_index, &zone, p, origin, &mut current)?;
         }
         for (i, row) in zone.iter().enumerate() {
             let forward = i % 2 == 0;
             let start =
                 Vec2::new(if forward { row.left } else { row.right }, row.y).rotated(sin, cos);
-            let path = zones::travel(&rings, current, start).ok_or(StitchError::EmptyGeometry)?;
+            let path =
+                zones::travel(&travel_index, current, start).ok_or(StitchError::EmptyGeometry)?;
             for point in path {
                 push(&mut out, point, false);
             }
@@ -278,7 +282,7 @@ fn generate_zones(
             }
         }
     }
-    let path = zones::travel(&rings, current, entry).ok_or(StitchError::EmptyGeometry)?;
+    let path = zones::travel(&travel_index, current, entry).ok_or(StitchError::EmptyGeometry)?;
     for point in path {
         push(&mut out, point, false);
     }

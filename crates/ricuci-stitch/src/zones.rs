@@ -61,15 +61,66 @@ fn travel_edge(a: Vec2, b: Vec2, rings: &[Vec<Vec2>]) -> bool {
     visible(a, b, rings)
 }
 
-fn contour_route(ring: &[Vec2], from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
-    let edge_of = |p: Vec2| {
-        ring.windows(2).position(|w| {
-            let d = w[1] - w[0];
-            let len = d.length_squared();
-            len > 0.0 && p.distance(w[0] + d * ((p - w[0]).dot(d) / len).clamp(0.0, 1.0)) < 1e-8
-        })
-    };
-    let (a, b) = (edge_of(from)?, edge_of(to)?);
+struct RingIndex<'a> {
+    ring: &'a [Vec2],
+    cumulative: Vec<f64>,
+    min_y: f64,
+    scale: f64,
+    buckets: Vec<Vec<usize>>,
+}
+
+impl<'a> RingIndex<'a> {
+    fn new(ring: &'a [Vec2]) -> Self {
+        const BUCKETS: usize = 256;
+        let (min_y, max_y) = ring
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.y), hi.max(p.y))
+            });
+        let scale = if max_y > min_y {
+            (BUCKETS - 1) as f64 / (max_y - min_y)
+        } else {
+            0.0
+        };
+        let bucket = |y: f64| (((y - min_y) * scale) as usize).min(BUCKETS - 1);
+        let mut buckets = vec![Vec::new(); BUCKETS];
+        let mut cumulative = vec![0.0];
+        for (i, edge) in ring.windows(2).enumerate() {
+            let first = bucket(edge[0].y.min(edge[1].y));
+            let last = bucket(edge[0].y.max(edge[1].y));
+            for entries in &mut buckets[first..=last] {
+                entries.push(i);
+            }
+            cumulative.push(cumulative[i] + edge[0].distance(edge[1]));
+        }
+        Self {
+            ring,
+            cumulative,
+            min_y,
+            scale,
+            buckets,
+        }
+    }
+
+    fn edge_of(&self, p: Vec2) -> Option<usize> {
+        let bucket = (((p.y - self.min_y) * self.scale) as usize).min(self.buckets.len() - 1);
+        self.buckets[bucket.saturating_sub(1)..=(bucket + 1).min(self.buckets.len() - 1)]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&i| {
+                let w = &self.ring[i..=i + 1];
+                let d = w[1] - w[0];
+                let len = d.length_squared();
+                len > 0.0 && p.distance(w[0] + d * ((p - w[0]).dot(d) / len).clamp(0.0, 1.0)) < 1e-8
+            })
+            .min()
+    }
+}
+
+fn contour_route(index: &RingIndex<'_>, from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
+    let ring = index.ring;
+    let (a, b) = (index.edge_of(from)?, index.edge_of(to)?);
     let route = |start: usize, first: Vec2, end: usize, last: Vec2| {
         let mut path = vec![first];
         let mut edge = start;
@@ -85,13 +136,19 @@ fn contour_route(ring: &[Vec2], from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
         path.push(last);
         path
     };
-    let forward = route(a, from, b, to);
-    let mut backward = route(b, to, a, from);
-    backward.reverse();
-    let path = if ricuci_geom::polyline_length(&forward) <= ricuci_geom::polyline_length(&backward)
-    {
-        forward
+    let pos_a = index.cumulative[a] + ring[a].distance(from);
+    let pos_b = index.cumulative[b] + ring[b].distance(to);
+    let total = *index.cumulative.last()?;
+    let forward_length = if pos_b >= pos_a {
+        pos_b - pos_a
     } else {
+        total - pos_a + pos_b
+    };
+    let path = if forward_length <= total - forward_length {
+        route(a, from, b, to)
+    } else {
+        let mut backward = route(b, to, a, from);
+        backward.reverse();
         backward
     };
     Some(
@@ -102,11 +159,26 @@ fn contour_route(ring: &[Vec2], from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
 }
 
 /// Shortest route through visible contour vertices, sampled every 2.5 mm.
-pub(crate) fn travel(rings: &[Vec<Vec2>], from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
+pub(crate) struct TravelIndex<'a> {
+    rings: &'a [Vec<Vec2>],
+    indices: Vec<RingIndex<'a>>,
+}
+
+impl<'a> TravelIndex<'a> {
+    pub(crate) fn new(rings: &'a [Vec<Vec2>]) -> Self {
+        Self {
+            rings,
+            indices: rings.iter().map(|ring| RingIndex::new(ring)).collect(),
+        }
+    }
+}
+
+pub(crate) fn travel(index: &TravelIndex<'_>, from: Vec2, to: Vec2) -> Option<Vec<Vec2>> {
+    let rings = index.rings;
     if rings.is_empty() {
         return None;
     }
-    for ring in rings {
+    for ring in &index.indices {
         if let Some(path) = contour_route(ring, from, to) {
             return Some(path);
         }
@@ -163,6 +235,52 @@ pub(crate) struct Row {
     pub(crate) left: f64,
     pub(crate) right: f64,
     pub(crate) index: usize,
+}
+
+/// Adjacency at split and merge boundaries, ordered by zone index.
+#[allow(dead_code)] // Used by the zone traversal in the next step.
+pub(crate) fn adjacency(zones: &[Vec<Row>]) -> Vec<Vec<usize>> {
+    use std::collections::BTreeMap;
+
+    let mut starts: BTreeMap<usize, Vec<(Row, usize)>> = BTreeMap::new();
+    let mut ends: BTreeMap<usize, Vec<(Row, usize)>> = BTreeMap::new();
+    for (id, zone) in zones.iter().enumerate() {
+        if let (Some(first), Some(last)) = (zone.first(), zone.last()) {
+            starts.entry(first.index).or_default().push((*first, id));
+            ends.entry(last.index).or_default().push((*last, id));
+        }
+    }
+    let mut graph = vec![Vec::new(); zones.len()];
+    for (index, earlier) in &mut ends {
+        let Some(next_index) = index.checked_add(1) else {
+            continue;
+        };
+        let Some(later) = starts.get_mut(&next_index) else {
+            continue;
+        };
+        earlier.sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
+        later.sort_by(|a, b| a.0.left.total_cmp(&b.0.left));
+        let mut first = 0;
+        for &(row, a) in earlier.iter() {
+            while first < later.len() && later[first].0.right < row.left {
+                first += 1;
+            }
+            let mut j = first;
+            while j < later.len() && later[j].0.left <= row.right {
+                let b = later[j].1;
+                if a != b {
+                    graph[a].push(b);
+                    graph[b].push(a);
+                }
+                j += 1;
+            }
+        }
+    }
+    for neighbors in &mut graph {
+        neighbors.sort_unstable();
+        neighbors.dedup();
+    }
+    graph
 }
 
 /// A split or merge terminates every involved zone; one-to-one links extend it.
@@ -264,7 +382,12 @@ mod tests {
         assert_eq!(decompose(&u, &[], 0.5, 0.0).unwrap().len(), 3);
         let outer = ring(&[(0., 0.), (6., 0.), (6., 6.), (0., 6.)]);
         let hole = ring(&[(2., 2.), (4., 2.), (4., 4.), (2., 4.)]);
-        assert_eq!(decompose(&outer, &[hole], 0.5, 0.0).unwrap().len(), 4);
+        let zones = decompose(&outer, &[hole], 0.5, 0.0).unwrap();
+        assert_eq!(zones.len(), 4);
+        assert_eq!(
+            adjacency(&zones),
+            vec![vec![1, 2], vec![0, 3], vec![0, 3], vec![1, 2]]
+        );
         let e = ring(&[
             (0., 0.),
             (6., 0.),
@@ -291,7 +414,7 @@ mod tests {
         let rings = vec![outer, hole];
         let from = Vec2::new(2., 5.);
         let to = Vec2::new(8., 5.);
-        let path = travel(&rings, from, to).unwrap();
+        let path = travel(&TravelIndex::new(&rings), from, to).unwrap();
         let mut previous = from;
         for point in path {
             assert!(previous.distance(point) <= 2.5 + 1e-9);
@@ -315,7 +438,7 @@ mod tests {
         ])];
         let from = Vec2::new(7., 1.);
         let to = Vec2::new(7., 7.);
-        let path = travel(&rings, from, to).unwrap();
+        let path = travel(&TravelIndex::new(&rings), from, to).unwrap();
         let mut previous = from;
         for point in path {
             assert!(previous.distance(point) <= 2.5 + 1e-9);
