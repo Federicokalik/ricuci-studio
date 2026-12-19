@@ -15,6 +15,13 @@
 //! - **Selection** is a list of object ids in the order the user picked them.
 //!   Commands that remove objects drop them from the selection.
 
+pub mod draw;
+pub mod measure;
+pub mod nodes;
+pub mod overlay;
+pub mod select;
+pub mod tools;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
