@@ -550,19 +550,13 @@ fn mixed_threads_show_a_dash_and_one_click_changes_all() {
 }
 
 #[test]
-fn concave_fill_shows_the_error_box() {
+fn refused_fill_shows_the_error_box() {
     let mut harness = harness();
     let shape = Shape {
-        nodes: [
-            (-20.0, -20.0),
-            (20.0, -20.0),
-            (20.0, 20.0),
-            (0.0, 0.0),
-            (-20.0, 20.0),
-        ]
-        .into_iter()
-        .map(|(x, y)| ricuci_doc::Node::new(Vec2::new(x, y), ricuci_doc::NodeKind::Corner))
-        .collect(),
+        nodes: [(-20.0, -20.0), (0.0, 0.0), (20.0, 20.0)]
+            .into_iter()
+            .map(|(x, y)| ricuci_doc::Node::new(Vec2::new(x, y), ricuci_doc::NodeKind::Corner))
+            .collect(),
         closed: true,
     };
     let id = add_object(
@@ -579,7 +573,7 @@ fn concave_fill_shows_the_error_box() {
     );
     select(&mut harness, vec![id]);
     assert!(harness.state().editor().stitch_error(id).is_some());
-    harness.get_by_label(tr("props.error_concave"));
+    harness.get_by_label(tr("props.error_empty"));
 }
 
 #[test]
