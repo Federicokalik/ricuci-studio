@@ -101,3 +101,19 @@ other = "errore sconosciuto."
 [object]
 # Name of the n-th stitch block of an opened machine file.
 block_name = "Blocco {n}"
+
+[trama]
+# Visible title and accessible name of the Trama section (ADR 0015, point 7).
+title = "Trama · ordine di cucitura"
+name = "Trama, ordine di cucitura"
+# Stitches, distinct threads, colour changes and estimated minutes at 700
+# stitches per minute.
+stats = "{stitches} punti · {colors} colori · {changes} cambi · ≈ {minutes} min"
+play = "Riproduci la cucitura"
+pause = "Pausa"
+prev_color = "Colore precedente"
+next_color = "Colore successivo"
+# Accessible name of the seek lane of the playhead.
+seek = "Sposta la riproduzione"
+# Time tick below the lane; minutes is a whole number.
+tick = "{minutes}'"

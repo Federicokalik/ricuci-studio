@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `cargo xtask bench [--runs N] [file]`: runs the native app with `--bench`
-//! N times (default 5), then prints a table with one row per run and view and
-//! a summary per view. Each run must print one `RICUCI_BENCH` line per view.
+//! `cargo xtask bench [--runs N] [--glass] [file]`: runs the native app with
+//! `--bench` N times (default 5), then prints a table with one row per run and
+//! view and a summary per view. Each run must print one `RICUCI_BENCH` line
+//! per view. `--glass` measures with the floating glass panels.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -26,6 +27,7 @@ struct Sample {
     mean_fps: f64,
     p95_ms: f64,
     cpu_ms: Option<f64>,
+    glass: String,
     backend: String,
 }
 
@@ -33,6 +35,7 @@ struct Sample {
 #[derive(Debug, PartialEq)]
 struct Options {
     runs: usize,
+    glass: bool,
     file: Option<String>,
 }
 
@@ -56,7 +59,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let mut runs: Vec<(usize, Sample)> = Vec::new();
     for run in 1..=options.runs {
         eprintln!("bench: run {run} of {}", options.runs);
-        let samples = run_once(&exe, root, options.file.as_deref())?;
+        let samples = run_once(&exe, root, options.glass, options.file.as_deref())?;
         runs.extend(samples.into_iter().map(|sample| (run, sample)));
     }
 
@@ -73,6 +76,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 /// A message for an unknown option, a bad `--runs` value or a second file.
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut runs = DEFAULT_RUNS;
+    let mut glass = false;
     let mut file = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -83,9 +87,11 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 .ok()
                 .filter(|n| *n >= 1)
                 .ok_or_else(|| format!("`--runs` needs a number of at least 1, got `{value}`"))?;
+        } else if arg == "--glass" {
+            glass = true;
         } else if arg.starts_with("--") {
             return Err(format!(
-                "unknown option `{arg}`\nusage: cargo xtask bench [--runs N] [file]"
+                "unknown option `{arg}`\nusage: cargo xtask bench [--runs N] [--glass] [file]"
             ));
         } else if file.is_some() {
             return Err(format!("only one file is allowed, got `{arg}` too"));
@@ -93,7 +99,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             file = Some(arg.clone());
         }
     }
-    Ok(Options { runs, file })
+    Ok(Options { runs, glass, file })
 }
 
 /// Runs the app once with `--bench` and parses its output.
@@ -102,9 +108,17 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 ///
 /// A message if the app cannot start, exits with an error, times out or its
 /// output does not contain exactly one line per view.
-fn run_once(exe: &Path, root: &Path, file: Option<&str>) -> Result<Vec<Sample>, String> {
+fn run_once(
+    exe: &Path,
+    root: &Path,
+    glass: bool,
+    file: Option<&str>,
+) -> Result<Vec<Sample>, String> {
     let mut command = Command::new(exe);
     command.arg("--bench");
+    if glass {
+        command.arg("--glass");
+    }
     if let Some(file) = file {
         command.arg(file);
     }
@@ -211,6 +225,13 @@ fn parse_line(line: &str) -> Result<Option<Sample>, String> {
             "na" => None,
             value => Some(parse_float("cpu_ms", value)?),
         },
+        glass: {
+            let value = get("glass")?;
+            match value {
+                "on" | "off" => value.to_owned(),
+                _ => return Err(format!("`glass` is not on or off: `{value}`")),
+            }
+        },
         backend: get("backend")?.to_owned(),
     }))
 }
@@ -283,17 +304,18 @@ fn cpu_cell(value: Option<f64>) -> String {
 }
 
 fn print_table(runs: &[(usize, Sample)]) {
-    println!("| run | view | stitches | frames | mean fps | p95 ms | cpu ms | backend |");
-    println!("|---|---|---|---|---|---|---|---|");
+    println!("| run | view | stitches | frames | mean fps | p95 ms | cpu ms | glass | backend |");
+    println!("|---|---|---|---|---|---|---|---|---|");
     for (run, s) in runs {
         println!(
-            "| {run} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {run} | {} | {} | {} | {} | {} | {} | {} | {} |",
             s.view,
             s.stitches,
             s.frames,
             s.mean_fps,
             s.p95_ms,
             cpu_cell(s.cpu_ms),
+            s.glass,
             s.backend
         );
     }
@@ -318,7 +340,7 @@ fn print_summary(runs: &[(usize, Sample)]) {
 mod tests {
     use super::*;
 
-    const REALISTIC: &str = "RICUCI_BENCH view=realistic stitches=50000 frames=6863 mean_fps=1372.8 p95_ms=1.26 cpu_ms=0.44 backend=vulkan";
+    const REALISTIC: &str = "RICUCI_BENCH view=realistic stitches=50000 frames=6863 mean_fps=1372.8 p95_ms=1.26 cpu_ms=0.44 backend=vulkan glass=off";
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| (*v).to_owned()).collect()
@@ -338,6 +360,7 @@ mod tests {
                 mean_fps: 1372.8,
                 p95_ms: 1.26,
                 cpu_ms: Some(0.44),
+                glass: "off".to_owned(),
                 backend: "vulkan".to_owned(),
             }
         );
@@ -345,17 +368,20 @@ mod tests {
 
     #[test]
     fn cpu_ms_na_is_none() {
-        let line = "RICUCI_BENCH view=stitches stitches=50000 frames=7305 mean_fps=1461.2 p95_ms=1.13 cpu_ms=na backend=vulkan";
+        let line = "RICUCI_BENCH view=stitches stitches=50000 frames=7305 mean_fps=1461.2 p95_ms=1.13 cpu_ms=na backend=vulkan glass=on";
         let sample = parse_line(line).expect("valid line").expect("bench line");
         assert_eq!(sample.cpu_ms, None);
+        assert_eq!(sample.glass, "on");
         assert_eq!(sample.view, "stitches");
     }
 
     #[test]
     fn missing_field_is_an_error() {
-        let line = "RICUCI_BENCH view=realistic stitches=50000 frames=6863 mean_fps=1372.8 p95_ms=1.26 cpu_ms=0.44";
+        let line = "RICUCI_BENCH view=realistic stitches=50000 frames=6863 mean_fps=1372.8 p95_ms=1.26 cpu_ms=0.44 glass=off";
         let err = parse_line(line).expect_err("missing backend");
         assert!(err.contains("backend"), "{err}");
+        let bad_glass = "RICUCI_BENCH view=realistic stitches=50000 frames=6863 mean_fps=1372.8 p95_ms=1.26 cpu_ms=0.44 backend=vulkan glass=maybe";
+        assert!(parse_line(bad_glass).is_err());
     }
 
     #[test]
@@ -369,8 +395,8 @@ mod tests {
     fn output_needs_one_line_per_view() {
         let stdout = format!(
             "wgpu: adapter ready\n{REALISTIC}\n\
-             RICUCI_BENCH view=stitches stitches=50000 frames=7305 mean_fps=1461.2 p95_ms=1.13 cpu_ms=0.42 backend=vulkan\n\
-             RICUCI_BENCH view=outlines stitches=50000 frames=7170 mean_fps=1434.3 p95_ms=1.14 cpu_ms=na backend=vulkan\n\
+             RICUCI_BENCH view=stitches stitches=50000 frames=7305 mean_fps=1461.2 p95_ms=1.13 cpu_ms=0.42 backend=vulkan glass=off\n\
+             RICUCI_BENCH view=outlines stitches=50000 frames=7170 mean_fps=1434.3 p95_ms=1.14 cpu_ms=na backend=vulkan glass=off\n\
              closing\n"
         );
         let samples = parse_output(&stdout).expect("three views");
@@ -387,6 +413,7 @@ mod tests {
             parse_args(&[]),
             Ok(Options {
                 runs: 5,
+                glass: false,
                 file: None
             })
         );
@@ -394,7 +421,16 @@ mod tests {
             parse_args(&strings(&["--runs", "2", "scene.ric"])),
             Ok(Options {
                 runs: 2,
+                glass: false,
                 file: Some("scene.ric".to_owned())
+            })
+        );
+        assert_eq!(
+            parse_args(&strings(&["--glass", "--runs", "1"])),
+            Ok(Options {
+                runs: 1,
+                glass: true,
+                file: None
             })
         );
         assert!(parse_args(&strings(&["--runs", "0"])).is_err());

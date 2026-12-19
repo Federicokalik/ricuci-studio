@@ -171,7 +171,7 @@ impl BenchRun {
             };
         }
 
-        let line = format_line(current, stitches, &self.stats, backend);
+        let line = format_line(current, stitches, &self.stats, backend, self.options.glass);
         emit_line(&line);
 
         if self.view_index + 1 >= ViewMode::ALL.len() {
@@ -209,7 +209,13 @@ impl BenchRun {
 
 /// The `RICUCI_BENCH` line of `view`: English machine format, not user text.
 #[must_use]
-pub fn format_line(view: ViewMode, stitches: usize, stats: &FrameStats, backend: &str) -> String {
+pub fn format_line(
+    view: ViewMode,
+    stitches: usize,
+    stats: &FrameStats,
+    backend: &str,
+    glass: bool,
+) -> String {
     let view_name = match view {
         ViewMode::Realistic => "realistic",
         ViewMode::Stitches => "stitches",
@@ -224,8 +230,9 @@ pub fn format_line(view: ViewMode, stitches: usize, stats: &FrameStats, backend:
     let cpu_ms = stats
         .cpu_ms()
         .map_or_else(|| "na".to_owned(), |v| format!("{v:.2}"));
+    let glass = if glass { "on" } else { "off" };
     format!(
-        "RICUCI_BENCH view={view_name} stitches={stitches} frames={} mean_fps={mean_fps} p95_ms={p95_ms} cpu_ms={cpu_ms} backend={backend}",
+        "RICUCI_BENCH view={view_name} stitches={stitches} frames={} mean_fps={mean_fps} p95_ms={p95_ms} cpu_ms={cpu_ms} backend={backend} glass={glass}",
         stats.len()
     )
 }
@@ -320,14 +327,20 @@ mod tests {
             stats.push(f64::from(i) * 0.020, Some(0.002));
         }
         assert_eq!(
-            format_line(ViewMode::Stitches, 50_000, &stats, "vulkan"),
-            "RICUCI_BENCH view=stitches stitches=50000 frames=10 mean_fps=50.0 p95_ms=20.00 cpu_ms=2.00 backend=vulkan"
+            format_line(ViewMode::Stitches, 50_000, &stats, "vulkan", false),
+            "RICUCI_BENCH view=stitches stitches=50000 frames=10 mean_fps=50.0 p95_ms=20.00 cpu_ms=2.00 backend=vulkan glass=off"
+        );
+        assert!(
+            format_line(ViewMode::Stitches, 50_000, &stats, "vulkan", true)
+                .ends_with(" backend=vulkan glass=on")
         );
 
         let mut no_cpu = FrameStats::with_window(usize::MAX);
         for i in 0..=10 {
             no_cpu.push(f64::from(i) * 0.020, None);
         }
-        assert!(format_line(ViewMode::Outlines, 7, &no_cpu, "webgpu").contains(" cpu_ms=na "));
+        assert!(
+            format_line(ViewMode::Outlines, 7, &no_cpu, "webgpu", false).contains(" cpu_ms=na ")
+        );
     }
 }
