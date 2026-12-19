@@ -122,9 +122,19 @@ pub fn detail_text(issue: &Issue) -> String {
             "check.detail_wide_satin",
             &[("width", &format::number(*width_mm, 1))],
         ),
-        Detail::JumpWithoutTrim { length_mm } => tr_args(
+        Detail::JumpWithoutTrim {
+            length_mm,
+            count: 0 | 1,
+        } => tr_args(
             "check.detail_jump",
             &[("length", &format::number(*length_mm, 1))],
+        ),
+        Detail::JumpWithoutTrim { length_mm, count } => tr_args(
+            "check.detail_jumps",
+            &[
+                ("count", &format::count(*count)),
+                ("length", &format::number(*length_mm, 1)),
+            ],
         ),
         Detail::ColorChanges { now, best } => tr_args(
             "check.detail_color_changes",
@@ -587,6 +597,28 @@ mod tests {
         assert_eq!(
             detail_text(&not_stitched),
             format::stitch_error_text(&StitchError::EmptyGeometry)
+        );
+    }
+
+    #[test]
+    fn the_jump_detail_counts_the_jumps() {
+        let jumps = |count| {
+            issue(
+                Detail::JumpWithoutTrim {
+                    length_mm: 20.0,
+                    count,
+                },
+                Severity::Warning,
+                Vec::new(),
+            )
+        };
+        assert_eq!(
+            detail_text(&jumps(1)),
+            "Salto di 20,0 mm senza taglio: resta filo libero sul davanti."
+        );
+        assert_eq!(
+            detail_text(&jumps(20_000)),
+            "20.000 salti senza taglio, il primo di 20,0 mm: resta filo libero sul davanti."
         );
     }
 

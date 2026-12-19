@@ -33,8 +33,9 @@ fn doc_of(objects: Vec<Object>) -> Document {
 }
 
 fn issues(doc: &Document) -> Vec<Issue> {
-    let output = doc.to_machine(&mut StitchCache::new());
-    check::check(doc, &output)
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    check::check(doc, &output, &mut cache)
 }
 
 fn of_rule(doc: &Document, rule: Rule) -> Vec<Issue> {
@@ -309,9 +310,10 @@ fn check_performance() {
         })
         .collect();
     let doc = doc_of(objects);
-    let output = doc.to_machine(&mut StitchCache::new());
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
     let start = Instant::now();
-    let _ = check::check(&doc, &output);
+    let _ = check::check(&doc, &output, &mut cache);
     let shapes = start.elapsed();
     let points = vec![
         BlockPoint {
@@ -329,9 +331,10 @@ fn check_performance() {
             color_change_at: None,
         },
     }]);
-    let output = doc.to_machine(&mut StitchCache::new());
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
     let start = Instant::now();
-    let _ = check::check(&doc, &output);
+    let _ = check::check(&doc, &output, &mut cache);
     let imported = start.elapsed();
     eprintln!("check: shapes={shapes:?}, imported={imported:?}");
     assert!(shapes < Duration::from_secs(10) && imported < Duration::from_secs(10));

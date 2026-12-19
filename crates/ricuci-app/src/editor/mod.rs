@@ -450,7 +450,7 @@ impl Editor {
                 (span.id, count)
             })
             .collect();
-        self.issues = check::check(&self.doc, &output);
+        self.issues = check::check(&self.doc, &output, &mut self.cache);
         self.output = Arc::new(output);
         self.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         true

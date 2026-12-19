@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The stitches of each shape, generated once and kept (ADR 0013, point 8).
+//! The stitches of each shape, generated once and kept (ADR 0013, point 8),
+//! and the covers of the objects for the check (ADR 0017, point 7).
 //!
 //! # Contract
 //!
@@ -11,14 +12,58 @@
 //!   `Shape::to_path()` (a fill on `Region::new(path)`).
 //! - A shape that cannot be stitched keeps its error: the app shows it and the
 //!   export skips the object.
+//! - The cover ([`Object::coverage`]) and the bounding box
+//!   ([`Object::bounds`]) of a shape are kept too, with the key of what they
+//!   read: shape, contours, stitch type and satin width. An error of the
+//!   geometry is kept like a result.
 //! - Deterministic: the same shape and parameters give the same stitches.
 
+use std::borrow::Cow;
 use std::{collections::HashMap, sync::Arc};
 
+use ricuci_geom::{Area, BooleanError, Vec2};
 use ricuci_stitch::{FillParams, RunningParams, SatinParams, StitchError, StitchPoint};
 
 use crate::document::Document;
-use crate::object::{NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec};
+use crate::object::{Bounds, Contour, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec};
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// FNV-1a step over `bytes`.
+fn mix(h: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(h, |h, byte| (h ^ u64::from(*byte)).wrapping_mul(FNV_PRIME))
+}
+
+fn mix_u64(h: u64, value: u64) -> u64 {
+    mix(h, &value.to_le_bytes())
+}
+
+/// The shape in the hash: closed flag, node count, then every node.
+fn mix_shape(mut h: u64, shape: &Shape) -> u64 {
+    h = mix(h, &[u8::from(shape.closed)]);
+    h = mix_u64(h, shape.nodes.len() as u64);
+    for node in &shape.nodes {
+        h = mix_u64(h, node.pos.x.to_bits());
+        h = mix_u64(h, node.pos.y.to_bits());
+        match node.kind {
+            NodeKind::Auto => h = mix(h, &[0]),
+            NodeKind::Curve {
+                handle_in,
+                handle_out,
+            } => {
+                h = mix(h, &[1]);
+                for v in [handle_in.x, handle_in.y, handle_out.x, handle_out.y] {
+                    h = mix_u64(h, v.to_bits());
+                }
+            }
+            NodeKind::Corner => h = mix(h, &[2]),
+        }
+    }
+    h
+}
 
 /// FNV-1a 64-bit fingerprint of a shape and its stitch parameters: every
 /// `f64` by its bits, every enum by its index, in field order.
@@ -29,31 +74,7 @@ impl Fingerprint {
     /// The fingerprint of `shape` sewn with `stitch`.
     #[must_use]
     pub fn of(shape: &Shape, stitch: &StitchSpec) -> Self {
-        let mut h = 0xcbf29ce484222325_u64;
-        let mut add = |bytes: &[u8]| {
-            for byte in bytes {
-                h = (h ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
-            }
-        };
-        add(&[u8::from(shape.closed)]);
-        add(&(shape.nodes.len() as u64).to_le_bytes());
-        for node in &shape.nodes {
-            add(&node.pos.x.to_bits().to_le_bytes());
-            add(&node.pos.y.to_bits().to_le_bytes());
-            match node.kind {
-                NodeKind::Auto => add(&[0]),
-                NodeKind::Curve {
-                    handle_in,
-                    handle_out,
-                } => {
-                    add(&[1]);
-                    for v in [handle_in.x, handle_in.y, handle_out.x, handle_out.y] {
-                        add(&v.to_bits().to_le_bytes());
-                    }
-                }
-                NodeKind::Corner => add(&[2]),
-            }
-        }
+        let mut h = mix_shape(FNV_OFFSET, shape);
         match *stitch {
             StitchSpec::Running(RunningParams {
                 pitch,
@@ -61,11 +82,11 @@ impl Fingerprint {
                 curve_tolerance,
                 long_tie,
             }) => {
-                add(&[0]);
-                add(&pitch.to_bits().to_le_bytes());
-                add(&[passes]);
-                add(&curve_tolerance.to_bits().to_le_bytes());
-                add(&[u8::from(long_tie)]);
+                h = mix(h, &[0]);
+                h = mix_u64(h, pitch.to_bits());
+                h = mix(h, &[passes]);
+                h = mix_u64(h, curve_tolerance.to_bits());
+                h = mix(h, &[u8::from(long_tie)]);
             }
             StitchSpec::Satin(SatinParams {
                 width,
@@ -74,14 +95,14 @@ impl Fingerprint {
                 half_stitch,
                 split_mm,
             }) => {
-                add(&[1]);
-                add(&width.to_bits().to_le_bytes());
-                add(&density.to_bits().to_le_bytes());
-                add(&[u8::from(underlay), u8::from(half_stitch)]);
+                h = mix(h, &[1]);
+                h = mix_u64(h, width.to_bits());
+                h = mix_u64(h, density.to_bits());
+                h = mix(h, &[u8::from(underlay), u8::from(half_stitch)]);
                 // Nothing for `None`: the fingerprints of the P5 stay.
                 if let Some(split) = split_mm {
-                    add(&[1]);
-                    add(&split.to_bits().to_le_bytes());
+                    h = mix(h, &[1]);
+                    h = mix_u64(h, split.to_bits());
                 }
             }
             StitchSpec::Fill(FillParams {
@@ -94,15 +115,36 @@ impl Fingerprint {
                 underlay_spacing,
                 underlay_inset,
             }) => {
-                add(&[2]);
+                h = mix(h, &[2]);
                 for v in [density, angle_deg, pitch, frequency, pull_comp] {
-                    add(&v.to_bits().to_le_bytes());
+                    h = mix_u64(h, v.to_bits());
                 }
-                add(&[u8::from(underlay)]);
+                h = mix(h, &[u8::from(underlay)]);
                 for v in [underlay_spacing, underlay_inset] {
-                    add(&v.to_bits().to_le_bytes());
+                    h = mix_u64(h, v.to_bits());
                 }
             }
+        }
+        Self(h)
+    }
+
+    /// The key of what the cover ([`Object::coverage`]) and the bounding box
+    /// ([`Object::bounds`]) of a shape read: shape, contours, stitch type and
+    /// satin width.
+    fn of_geometry(shape: &Shape, stitch: &StitchSpec, contours: &[Contour]) -> Self {
+        let mut h = mix_shape(FNV_OFFSET, shape);
+        match stitch {
+            StitchSpec::Running(_) => h = mix(h, &[0]),
+            StitchSpec::Satin(p) => {
+                h = mix(h, &[1]);
+                h = mix_u64(h, p.width.to_bits());
+            }
+            StitchSpec::Fill(_) => h = mix(h, &[2]),
+        }
+        h = mix_u64(h, contours.len() as u64);
+        for contour in contours {
+            h = mix_u64(h, contour.role as u64);
+            h = mix_shape(h, &contour.shape);
         }
         Self(h)
     }
@@ -111,10 +153,36 @@ impl Fingerprint {
 /// The stitches of one shape, or why it has none.
 pub type Stitched = Result<Arc<[StitchPoint]>, StitchError>;
 
-/// Cache of the stitches of the shapes of one document.
+/// The cover of an object as the check uses it: the area, its bounding box
+/// (`None` when empty) and its number of vertices, the measure of the work
+/// on it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Cover {
+    pub(crate) area: Area,
+    pub(crate) bounds: Option<(Vec2, Vec2)>,
+    pub(crate) vertices: usize,
+}
+
+impl Cover {
+    pub(crate) fn new(area: Area) -> Self {
+        Self {
+            bounds: area.bounds(),
+            vertices: area.vertex_count(),
+            area,
+        }
+    }
+}
+
+/// The cover of an object, `None` for an object that covers nothing, or the
+/// error of the geometry.
+pub(crate) type Covered = Result<Option<Arc<Cover>>, BooleanError>;
+
+/// Cache of the stitches and of the covers of the shapes of one document.
 #[derive(Clone, Debug, Default)]
 pub struct StitchCache {
     entries: HashMap<ObjectId, (Fingerprint, Stitched)>,
+    covers: HashMap<ObjectId, (Fingerprint, Covered)>,
+    bounds: HashMap<ObjectId, (Fingerprint, Option<Bounds>)>,
 }
 
 impl StitchCache {
@@ -134,6 +202,17 @@ impl StitchCache {
     ///
     /// [`Document::sewn_area`]: crate::Document::sewn_area
     pub fn stitches(&mut self, doc: &Document, object: &Object) -> Stitched {
+        self.stitches_at(doc, object, |id| doc.index_of(id))
+    }
+
+    /// As [`Self::stitches`]; `position` gives the place of an object in the
+    /// sewing order, from one map built for the whole export.
+    pub(crate) fn stitches_at(
+        &mut self,
+        doc: &Document,
+        object: &Object,
+        position: impl Fn(ObjectId) -> Option<usize>,
+    ) -> Stitched {
         match &object.body {
             ObjectBody::Shape {
                 shape,
@@ -150,22 +229,23 @@ impl StitchCache {
                 knockouts,
             } => {
                 let mut hash = Fingerprint::of(shape, &StitchSpec::Fill(*params)).0;
-                let mut add = |value: u64| {
-                    for byte in value.to_le_bytes() {
-                        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-                    }
-                };
-                add(0x706965636573);
-                add(doc.settings.overlap_mm.to_bits());
-                add(doc.settings.trim_jump_mm.to_bits());
-                add(contours.len() as u64);
+                hash = mix_u64(hash, 0x7069_6563_6573);
+                hash = mix_u64(hash, doc.settings.overlap_mm.to_bits());
+                hash = mix_u64(hash, doc.settings.trim_jump_mm.to_bits());
+                hash = mix_u64(hash, contours.len() as u64);
                 for contour in contours {
-                    add(contour.role as u64);
-                    add(Fingerprint::of(&contour.shape, &StitchSpec::Fill(*params)).0);
+                    hash = mix_u64(hash, contour.role as u64);
+                    hash = mix_u64(
+                        hash,
+                        Fingerprint::of(&contour.shape, &StitchSpec::Fill(*params)).0,
+                    );
                 }
-                if let Some(index) = doc.index_of(object.id) {
+                let index = position(object.id);
+                // Knockouts that exist and are sewn after the object.
+                let mut live = false;
+                if let Some(index) = index {
                     for id in knockouts {
-                        if let Some(above) = doc.index_of(*id).filter(|&i| i > index)
+                        if let Some(above) = position(*id).filter(|&i| i > index)
                             && let ObjectBody::Shape {
                                 shape,
                                 stitch,
@@ -173,12 +253,13 @@ impl StitchCache {
                                 ..
                             } = &doc.objects[above].body
                         {
-                            add(id.0);
-                            add(Fingerprint::of(shape, stitch).0);
-                            add(contours.len() as u64);
+                            live = true;
+                            hash = mix_u64(hash, id.0);
+                            hash = mix_u64(hash, Fingerprint::of(shape, stitch).0);
+                            hash = mix_u64(hash, contours.len() as u64);
                             for contour in contours {
-                                add(contour.role as u64);
-                                add(Fingerprint::of(&contour.shape, stitch).0);
+                                hash = mix_u64(hash, contour.role as u64);
+                                hash = mix_u64(hash, Fingerprint::of(&contour.shape, stitch).0);
                             }
                         }
                     }
@@ -189,64 +270,29 @@ impl StitchCache {
                 {
                     return result.clone();
                 }
-                let result = doc
-                    .sewn_area(object.id)
+                // Without a live knockout the sewn area is the cover
+                // (`Document::sewn_area`), already in the cache.
+                let cover;
+                let sewn = if index.is_some() && !live {
+                    cover = self.coverage(object);
+                    match &cover {
+                        Ok(Some(c)) => Ok(Some(Cow::Borrowed(&c.area))),
+                        Ok(None) => Ok(None),
+                        Err(error) => Err(error.clone()),
+                    }
+                } else {
+                    doc.sewn_area(object.id).map(|area| area.map(Cow::Owned))
+                };
+                let result = sewn
                     .map_err(|error| match error {
-                        ricuci_geom::BooleanError::TooManyVertices
-                        | ricuci_geom::BooleanError::TooComplex => StitchError::TooLarge,
+                        BooleanError::TooManyVertices | BooleanError::TooComplex => {
+                            StitchError::TooLarge
+                        }
                         _ => StitchError::NonFinite,
                     })
                     .and_then(|area| {
                         let area = area.ok_or(StitchError::EmptyGeometry)?;
-                        let mut pieces = Vec::new();
-                        let mut count = 0usize;
-                        for piece in &area.pieces {
-                            let stitches = ricuci_stitch::fill(&piece.to_region(), params)?;
-                            count = count.saturating_add(stitches.len());
-                            if count > ricuci_stitch::MAX_STITCHES as usize {
-                                return Err(StitchError::TooLarge);
-                            }
-                            pieces.push(stitches);
-                        }
-                        let mut points: Vec<StitchPoint> = Vec::new();
-                        while !pieces.is_empty() {
-                            let chosen = if let Some(last) = points.last() {
-                                pieces
-                                    .iter()
-                                    .enumerate()
-                                    .min_by_key(|(_, piece)| {
-                                        piece.first().map_or(i128::MAX, |p| {
-                                            let dx = i128::from(p.x) - i128::from(last.x);
-                                            let dy = i128::from(p.y) - i128::from(last.y);
-                                            dx * dx + dy * dy
-                                        })
-                                    })
-                                    .map_or(0, |(i, _)| i)
-                            } else {
-                                0
-                            };
-                            let piece = pieces.remove(chosen);
-                            if let (Some(last), Some(first)) =
-                                (points.last().copied(), piece.first())
-                            {
-                                let dx = f64::from(first.x) - f64::from(last.x);
-                                let dy = f64::from(first.y) - f64::from(last.y);
-                                let limit = doc.settings.trim_jump_mm * 10.0;
-                                if dx * dx + dy * dy > limit * limit {
-                                    points.push(StitchPoint {
-                                        kind: ricuci_stitch::Kind::Trim,
-                                        ..last
-                                    });
-                                }
-                            }
-                            if points.len().saturating_add(piece.len())
-                                > ricuci_stitch::MAX_STITCHES as usize
-                            {
-                                return Err(StitchError::TooLarge);
-                            }
-                            points.extend(piece);
-                        }
-                        Ok(Arc::from(points))
+                        fill_pieces(doc, &area, params)
                     });
                 self.entries
                     .insert(object.id, (fingerprint, result.clone()));
@@ -257,6 +303,57 @@ impl StitchCache {
             }
             ObjectBody::StitchBlock { .. } => Err(StitchError::EmptyGeometry),
         }
+    }
+
+    /// The cover of `object` ([`Object::coverage`]), computed when its key
+    /// changed.
+    pub(crate) fn coverage(&mut self, object: &Object) -> Covered {
+        let ObjectBody::Shape {
+            shape,
+            stitch,
+            contours,
+            ..
+        } = &object.body
+        else {
+            return Ok(None);
+        };
+        if matches!(stitch, StitchSpec::Running(_)) {
+            return Ok(None);
+        }
+        let key = Fingerprint::of_geometry(shape, stitch, contours);
+        if let Some((old, cover)) = self.covers.get(&object.id)
+            && *old == key
+        {
+            return cover.clone();
+        }
+        let cover = object
+            .coverage()
+            .map(|area| area.map(|area| Arc::new(Cover::new(area))));
+        self.covers.insert(object.id, (key, cover.clone()));
+        cover
+    }
+
+    /// The bounding box of `object` ([`Object::bounds`]), computed when its
+    /// key changed; a stitch block's is not kept.
+    pub(crate) fn bounds(&mut self, object: &Object) -> Option<Bounds> {
+        let ObjectBody::Shape {
+            shape,
+            stitch,
+            contours,
+            ..
+        } = &object.body
+        else {
+            return object.bounds();
+        };
+        let key = Fingerprint::of_geometry(shape, stitch, contours);
+        if let Some((old, bounds)) = self.bounds.get(&object.id)
+            && *old == key
+        {
+            return *bounds;
+        }
+        let bounds = object.bounds();
+        self.bounds.insert(object.id, (key, bounds));
+        bounds
     }
 
     /// The stitches of the plain shape object `id` (its main contour only),
@@ -285,6 +382,8 @@ impl StitchCache {
     pub fn retain(&mut self, doc: &Document) {
         let ids: std::collections::HashSet<_> = doc.objects.iter().map(|o| o.id).collect();
         self.entries.retain(|id, _| ids.contains(id));
+        self.covers.retain(|id, _| ids.contains(id));
+        self.bounds.retain(|id, _| ids.contains(id));
     }
 
     /// Number of entries.
@@ -298,6 +397,61 @@ impl StitchCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// The stitches of the sewn `area` of a fill: piece by piece in a fixed
+/// order, the nearest piece next, a trim before a jump longer than
+/// `trim_jump_mm` (ADR 0017, point 4).
+fn fill_pieces(
+    doc: &Document,
+    area: &Area,
+    params: &FillParams,
+) -> Result<Arc<[StitchPoint]>, StitchError> {
+    let mut pieces = Vec::new();
+    let mut count = 0usize;
+    for piece in &area.pieces {
+        let stitches = ricuci_stitch::fill(&piece.to_region(), params)?;
+        count = count.saturating_add(stitches.len());
+        if count > ricuci_stitch::MAX_STITCHES as usize {
+            return Err(StitchError::TooLarge);
+        }
+        pieces.push(stitches);
+    }
+    let mut points: Vec<StitchPoint> = Vec::new();
+    while !pieces.is_empty() {
+        let chosen = if let Some(last) = points.last() {
+            pieces
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, piece)| {
+                    piece.first().map_or(i128::MAX, |p| {
+                        let dx = i128::from(p.x) - i128::from(last.x);
+                        let dy = i128::from(p.y) - i128::from(last.y);
+                        dx * dx + dy * dy
+                    })
+                })
+                .map_or(0, |(i, _)| i)
+        } else {
+            0
+        };
+        let piece = pieces.remove(chosen);
+        if let (Some(last), Some(first)) = (points.last().copied(), piece.first()) {
+            let dx = f64::from(first.x) - f64::from(last.x);
+            let dy = f64::from(first.y) - f64::from(last.y);
+            let limit = doc.settings.trim_jump_mm * 10.0;
+            if dx * dx + dy * dy > limit * limit {
+                points.push(StitchPoint {
+                    kind: ricuci_stitch::Kind::Trim,
+                    ..last
+                });
+            }
+        }
+        if points.len().saturating_add(piece.len()) > ricuci_stitch::MAX_STITCHES as usize {
+            return Err(StitchError::TooLarge);
+        }
+        points.extend(piece);
+    }
+    Ok(Arc::from(points))
 }
 
 #[cfg(test)]

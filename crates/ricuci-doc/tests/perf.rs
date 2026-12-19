@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Cost of the check, of the order and of the stitch cache on large or
+//! crafted documents (security review of the P6). Every edit runs
+//! `to_machine` and `check::check`: both stay cheap and bounded.
+//!
+//! The limits are the release targets; the debug build allows ten times as
+//! much. `cargo test -p ricuci-doc --release --test perf -- --nocapture`
+//! prints the times.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use ricuci_doc::check::{self, Detail, Rule};
+use ricuci_doc::validate::{self, MAX_FLATTENED_VERTICES};
+use ricuci_doc::{
+    BlockKind, BlockPoint, Command, CommandError, Document, FillParams, Node, NodeKind, Object,
+    ObjectBody, ObjectId, RunningParams, Shape, StitchCache, StitchSpec, Thread, Vec2, native,
+};
+
+/// One case at a time: the times do not include the other tests.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn limit(release_ms: u64) -> Duration {
+    let factor = if cfg!(debug_assertions) { 10 } else { 1 };
+    Duration::from_millis(release_ms * factor)
+}
+
+fn timed<T>(label: &str, release_ms: u64, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = f();
+    let elapsed = start.elapsed();
+    eprintln!("{label}: {elapsed:?} (limit {:?})", limit(release_ms));
+    assert!(
+        elapsed < limit(release_ms),
+        "{label}: {elapsed:?} over {:?}",
+        limit(release_ms)
+    );
+    result
+}
+
+fn doc_of(objects: Vec<Object>) -> Document {
+    let mut doc = Document::new();
+    doc.next_id = objects.iter().map(|o| o.id.0 + 1).max().unwrap_or(0);
+    doc.objects = objects;
+    doc
+}
+
+fn shape_object(id: u64, shape: Shape, stitch: StitchSpec, rgb: u32) -> Object {
+    Object {
+        id: ObjectId(id),
+        name: String::new(),
+        thread: Some(Thread::rgb(rgb)),
+        body: ObjectBody::shape(shape, stitch),
+    }
+}
+
+fn square(id: u64, min: Vec2, side: f64, rgb: u32) -> Object {
+    shape_object(
+        id,
+        Shape::rect(min, min + Vec2::new(side, side)),
+        StitchSpec::Fill(FillParams::default()),
+        rgb,
+    )
+}
+
+/// 10 000 small fills on a grid, none touching.
+fn grid_of_fills() -> Vec<Object> {
+    (0..10_000u64)
+        .map(|id| {
+            let min = Vec2::new(
+                (id % 100) as f64 * 4.0 - 200.0,
+                (id / 100) as f64 * 4.0 - 200.0,
+            );
+            square(id, min, 3.0, 0x0011_2233)
+        })
+        .collect()
+}
+
+#[test]
+fn jumps_of_an_imported_block_make_one_issue() {
+    let _serial = serial();
+    // 40 000 records: a stitch, then a jump of 20 mm, and again.
+    let points: Vec<BlockPoint> = (0..40_000usize)
+        .map(|i| BlockPoint {
+            pos: Vec2::new(
+                if i.div_ceil(2).is_multiple_of(2) {
+                    0.0
+                } else {
+                    20.0
+                },
+                0.0,
+            ),
+            kind: if i.is_multiple_of(2) {
+                BlockKind::Stitch
+            } else {
+                BlockKind::Jump
+            },
+        })
+        .collect();
+    let doc = doc_of(vec![Object {
+        id: ObjectId(0),
+        name: String::new(),
+        thread: Some(Thread::rgb(1)),
+        body: ObjectBody::StitchBlock {
+            points: points.clone(),
+            color_change_at: None,
+        },
+    }]);
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    let issues = timed("40 000 jump records: check", 100, || {
+        check::check(&doc, &output, &mut cache)
+    });
+    let jumps: Vec<_> = issues
+        .iter()
+        .filter(|i| i.rule() == Rule::JumpWithoutTrim)
+        .collect();
+    assert_eq!(jumps.len(), 1, "one issue per block");
+    let issue = jumps[0];
+    let Detail::JumpWithoutTrim { length_mm, count } = issue.detail else {
+        panic!("{:?}", issue.detail);
+    };
+    assert_eq!(count, 20_000);
+    assert!((length_mm - 20.0).abs() < 1e-9);
+    // Memory: the corrections hold the block once, not once per jump.
+    let held: usize = issues
+        .iter()
+        .filter_map(|i| match &i.fix {
+            Some(Command::SetBlockPoints { points, .. }) => Some(points.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(held, points.len() + count);
+    assert!(held * std::mem::size_of::<BlockPoint>() < 50 << 20);
+    // The correction puts a trim before every jump, in one step.
+    let mut fixed = doc.clone();
+    issue.fix.as_ref().unwrap().apply(&mut fixed).unwrap();
+    let mut cache = StitchCache::new();
+    let output = fixed.to_machine(&mut cache);
+    assert!(
+        check::check(&fixed, &output, &mut cache)
+            .iter()
+            .all(|i| i.rule() != Rule::JumpWithoutTrim)
+    );
+}
+
+#[test]
+fn every_rule_stops_at_its_maximum() {
+    let _serial = serial();
+    // 300 blocks with a long jump each: at most `MAX_ISSUES_PER_RULE` issues.
+    let objects = (0..300u64)
+        .map(|id| Object {
+            id: ObjectId(id),
+            name: String::new(),
+            thread: Some(Thread::rgb(1)),
+            body: ObjectBody::StitchBlock {
+                points: vec![
+                    BlockPoint {
+                        pos: Vec2::ZERO,
+                        kind: BlockKind::Stitch,
+                    },
+                    BlockPoint {
+                        pos: Vec2::new(20.0, 0.0),
+                        kind: BlockKind::Jump,
+                    },
+                    BlockPoint {
+                        pos: Vec2::new(20.0, 0.0),
+                        kind: BlockKind::Stitch,
+                    },
+                ],
+                color_change_at: None,
+            },
+        })
+        .collect();
+    let doc = doc_of(objects);
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    let issues = check::check(&doc, &output, &mut cache);
+    let count = issues
+        .iter()
+        .filter(|i| i.rule() == Rule::JumpWithoutTrim)
+        .count();
+    assert_eq!(count, check::MAX_ISSUES_PER_RULE);
+}
+
+#[test]
+fn overlapping_squares_are_checked_quickly() {
+    let _serial = serial();
+    // 250 squares of 10 × 10 mm on the same spot, in two alternating colours.
+    let objects = (0..250u64)
+        .map(|id| {
+            let shift = id as f64 * 0.01;
+            square(
+                id,
+                Vec2::new(shift, shift),
+                10.0,
+                if id.is_multiple_of(2) {
+                    0x00AA_0000
+                } else {
+                    0x0000_00AA
+                },
+            )
+        })
+        .collect();
+    let doc = doc_of(objects);
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    let issues = timed("250 overlapping squares: check", 200, || {
+        check::check(&doc, &output, &mut cache)
+    });
+    let layers = issues.iter().filter(|i| i.rule() == Rule::Layers).count();
+    assert_eq!(layers, check::MAX_ISSUES_PER_RULE);
+    // Every square covers the ones before it: no order with fewer changes.
+    assert!(issues.iter().all(|i| i.rule() != Rule::ColorChanges));
+    timed("250 overlapping squares: optimal_order", 200, || {
+        assert_eq!(
+            ricuci_doc::order::optimal_order(&doc),
+            doc.objects.iter().map(|o| o.id).collect::<Vec<_>>()
+        );
+    });
+}
+
+fn line(id: u64, from: Vec2, to: Vec2, rgb: u32) -> Object {
+    shape_object(
+        id,
+        Shape {
+            nodes: vec![
+                Node::new(from, NodeKind::Corner),
+                Node::new(to, NodeKind::Corner),
+            ],
+            closed: false,
+        },
+        StitchSpec::Running(RunningParams::default()),
+        rgb,
+    )
+}
+
+#[test]
+fn overlapping_lines_are_ordered_quickly() {
+    let _serial = serial();
+    let colour = |id: u64| {
+        if id.is_multiple_of(2) {
+            0x00AA_0000
+        } else {
+            0x0000_00AA
+        }
+    };
+    // 10 000 lines on the same spot: too many pairs, the order stays.
+    let doc = doc_of(
+        (0..10_000u64)
+            .map(|id| {
+                let y = id as f64 * 0.001;
+                line(id, Vec2::new(0.0, y), Vec2::new(10.0, y), colour(id))
+            })
+            .collect(),
+    );
+    let now: Vec<_> = doc.objects.iter().map(|o| o.id).collect();
+    timed("10 000 lines on one spot: optimal_order", 300, || {
+        assert_eq!(ricuci_doc::order::optimal_order(&doc), now);
+    });
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    let issues = timed("10 000 lines on one spot: check", 300, || {
+        check::check(&doc, &output, &mut cache)
+    });
+    assert!(issues.iter().all(|i| i.rule() != Rule::ColorChanges));
+
+    // 10 000 lines in a chain, each over the one before: the order stays.
+    let doc = doc_of(
+        (0..10_000u64)
+            .map(|id| {
+                let x = id as f64 * 0.5;
+                line(
+                    id,
+                    Vec2::new(x - 200.0, 0.0),
+                    Vec2::new(x - 199.0, 0.0),
+                    colour(id),
+                )
+            })
+            .collect(),
+    );
+    let now: Vec<_> = doc.objects.iter().map(|o| o.id).collect();
+    timed("10 000 lines in a chain: optimal_order", 300, || {
+        assert_eq!(ricuci_doc::order::optimal_order(&doc), now);
+    });
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    timed("10 000 lines in a chain: check", 300, || {
+        check::check(&doc, &output, &mut cache)
+    });
+
+    // 10 000 separate lines in alternating colours: grouped by colour.
+    let doc = doc_of(
+        (0..10_000u64)
+            .map(|id| {
+                let (x, y) = ((id % 100) as f64 * 3.0, (id / 100) as f64 * 3.0);
+                line(
+                    id,
+                    Vec2::new(x - 150.0, y - 150.0),
+                    Vec2::new(x - 149.0, y - 150.0),
+                    colour(id),
+                )
+            })
+            .collect(),
+    );
+    let order = timed("10 000 separate lines: optimal_order", 300, || {
+        ricuci_doc::order::optimal_order(&doc)
+    });
+    assert_eq!(ricuci_doc::order::color_changes(&doc, &order), 1);
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    let issues = timed("10 000 separate lines: check", 300, || {
+        check::check(&doc, &output, &mut cache)
+    });
+    assert!(issues.iter().any(|i| i.rule() == Rule::ColorChanges));
+}
+
+#[test]
+fn missing_knockouts_cost_nothing_with_a_warm_cache() {
+    let _serial = serial();
+    let mut objects = grid_of_fills();
+    for object in &mut objects {
+        let id = object.id.0;
+        if let ObjectBody::Shape { knockouts, .. } = &mut object.body {
+            *knockouts = (0..64).map(|k| ObjectId(1_000_000 + id * 64 + k)).collect();
+        }
+    }
+    let doc = doc_of(objects);
+    assert_eq!(validate::document(&doc), Ok(()));
+    let mut cache = StitchCache::new();
+    let cold = timed(
+        "10 000 fills with 64 missing knockouts: cold",
+        2_000,
+        || doc.to_machine(&mut cache),
+    );
+    let warm = timed(
+        "10 000 fills with 64 missing knockouts: warm to_machine",
+        100,
+        || doc.to_machine(&mut cache),
+    );
+    assert_eq!(cold, warm);
+    assert!(warm.skipped.is_empty());
+}
+
+#[test]
+fn second_check_uses_the_cached_covers() {
+    let _serial = serial();
+    let doc = doc_of(grid_of_fills());
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    let first = timed("10 000 fills: first check", 2_000, || {
+        check::check(&doc, &output, &mut cache)
+    });
+    let second = timed("10 000 fills: second check", 200, || {
+        check::check(&doc, &output, &mut cache)
+    });
+    assert_eq!(first, second);
+}
+
+/// A closed fill of 5000 curve nodes on a circle, with tangent handles of
+/// `handle` mm.
+fn curly_fill(handle: f64) -> Object {
+    let count = 5000;
+    let nodes = (0..count)
+        .map(|i| {
+            let (sin, cos) = ricuci_geom::sin_cos_deg(360.0 * f64::from(i) / f64::from(count));
+            let tangent = Vec2::new(-sin, cos) * handle;
+            Node::new(
+                Vec2::new(cos * 500.0, sin * 500.0),
+                NodeKind::Curve {
+                    handle_in: -tangent,
+                    handle_out: tangent,
+                },
+            )
+        })
+        .collect();
+    shape_object(
+        0,
+        Shape {
+            nodes,
+            closed: true,
+        },
+        StitchSpec::Fill(FillParams::default()),
+        1,
+    )
+}
+
+#[test]
+fn flattened_vertices_are_limited() {
+    let _serial = serial();
+    assert_eq!(validate::object(&curly_fill(0.1)), Ok(()));
+    let curly = curly_fill(1000.0);
+    assert_eq!(
+        validate::object(&curly),
+        Err(CommandError::TooManyNodes),
+        "more than {MAX_FLATTENED_VERTICES} vertices"
+    );
+    // The same object in a `.ric` file: refused when opened.
+    let meta = native::SaveMeta {
+        saved_at: String::new(),
+        app: String::new(),
+    };
+    let bytes = native::save(&doc_of(vec![curly_fill(0.1)]), &meta).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    fn scale_handles(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, inner) in map.iter_mut() {
+                    if key == "handle_in" || key == "handle_out" {
+                        for axis in ["x", "y"] {
+                            if let Some(v) = inner.get_mut(axis) {
+                                *v = serde_json::json!(v.as_f64().unwrap() * 10_000.0);
+                            }
+                        }
+                    } else {
+                        scale_handles(inner);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(scale_handles),
+            _ => {}
+        }
+    }
+    scale_handles(&mut json);
+    let crafted = serde_json::to_vec(&json).unwrap();
+    assert!(matches!(
+        native::load(&crafted),
+        Err(native::NativeError::Invalid(_))
+    ));
+    // A command that brings it in is refused too.
+    let mut doc = Document::new();
+    let result = Command::AddObjects {
+        index: 0,
+        objects: vec![curly],
+    }
+    .apply(&mut doc);
+    assert!(result.is_err());
+}

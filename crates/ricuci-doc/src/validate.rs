@@ -10,6 +10,9 @@
 //!   included (node + handle).
 //! - A shape has at least [`Shape::MIN_OPEN_NODES`] nodes, or
 //!   [`Shape::MIN_CLOSED_NODES`] if closed; its stitch type suits it.
+//! - A shape object, with its contours and its curves flattened at
+//!   [`AREA_TOLERANCE_MM`], has at most [`MAX_FLATTENED_VERTICES`] vertices
+//!   ([`CommandError::TooManyNodes`]).
 //! - More contours and knockouts only on a fill (ADR 0017): at most
 //!   [`MAX_CONTOURS`] closed contours and [`MAX_KNOCKOUTS`] knockouts, each
 //!   once, never the object itself.
@@ -23,8 +26,10 @@
 
 use std::collections::HashSet;
 
-use ricuci_geom::Vec2;
+use ricuci_geom::{Seg, Vec2};
 use ricuci_stitch::{MAX_COORDINATE_MM, MIN_STEP_MM, MIN_TOLERANCE_MM};
+
+use crate::area::AREA_TOLERANCE_MM;
 
 use crate::command::CommandError;
 use crate::document::{
@@ -33,6 +38,11 @@ use crate::document::{
 };
 use crate::machine::{DesignInfo, Thread};
 use crate::object::{NodeKind, Object, ObjectBody, Shape, StitchSpec};
+
+/// Most vertices of a shape object, its contours included, with the curves
+/// flattened at [`AREA_TOLERANCE_MM`] (P6 security review): the covers and
+/// the boolean operations of the check stay bounded.
+pub const MAX_FLATTENED_VERTICES: usize = 50_000;
 
 /// Longest text of a name or a thread field, bytes.
 pub const MAX_TEXT_BYTES: usize = 1024;
@@ -189,6 +199,71 @@ pub fn shape(s: &Shape) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Adds to `total` the vertices of `shape` flattened at
+/// [`AREA_TOLERANCE_MM`]: the subdivision of `ricuci_geom::flatten`, counted
+/// without allocating.
+///
+/// # Errors
+///
+/// [`CommandError::TooManyNodes`] past [`MAX_FLATTENED_VERTICES`].
+fn count_flattened(shape: &Shape, total: &mut usize) -> Result<(), CommandError> {
+    fn add(total: &mut usize) -> Result<(), CommandError> {
+        *total += 1;
+        if *total > MAX_FLATTENED_VERTICES {
+            Err(CommandError::TooManyNodes)
+        } else {
+            Ok(())
+        }
+    }
+    /// `p` is within the tolerance of the segment `a`–`b`, as in `flatten`.
+    fn near(p: Vec2, a: Vec2, b: Vec2) -> bool {
+        let d = b - a;
+        let length = d.length_squared();
+        let distance = if length == 0.0 {
+            p.distance(a)
+        } else {
+            p.distance(a + d * ((p - a).dot(d) / length).clamp(0.0, 1.0))
+        };
+        distance <= AREA_TOLERANCE_MM
+    }
+    fn cubic(
+        a: Vec2,
+        b: Vec2,
+        c: Vec2,
+        d: Vec2,
+        depth: u8,
+        total: &mut usize,
+    ) -> Result<(), CommandError> {
+        if depth >= 32 || (near(b, a, d) && near(c, a, d)) {
+            return add(total);
+        }
+        let ab = a.lerp(b, 0.5);
+        let bc = b.lerp(c, 0.5);
+        let cd = c.lerp(d, 0.5);
+        let abc = ab.lerp(bc, 0.5);
+        let bcd = bc.lerp(cd, 0.5);
+        let mid = abc.lerp(bcd, 0.5);
+        cubic(a, ab, abc, mid, depth + 1, total)?;
+        cubic(mid, bcd, cd, d, depth + 1, total)
+    }
+    let Some(path) = shape.to_path() else {
+        return Ok(());
+    };
+    add(total)?;
+    let mut start = path.start;
+    for seg in &path.segs {
+        match *seg {
+            Seg::Line(_) => add(total)?,
+            Seg::Cubic(b, c, d) => cubic(start, b, c, d, 0, total)?,
+        }
+        start = seg.end();
+    }
+    if path.closed && start != path.start {
+        add(total)?;
+    }
+    Ok(())
+}
+
 /// One object on its own (no limits that need the whole document).
 ///
 /// # Errors
@@ -222,6 +297,10 @@ pub fn object(o: &Object) -> Result<(), CommandError> {
                     return Err(CommandError::InvalidParameter("contours"));
                 }
                 shape(&contour.shape)?;
+            }
+            let mut flattened = 0;
+            for each in std::iter::once(s).chain(contours.iter().map(|c| &c.shape)) {
+                count_flattened(each, &mut flattened)?;
             }
             if knockouts.len() > MAX_KNOCKOUTS {
                 return Err(CommandError::InvalidParameter("knockouts"));

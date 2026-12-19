@@ -427,6 +427,7 @@ detail_wide_satin = "Arriva a {width} mm: punti così lunghi si impigliano e si 
 title_jump = "Salto lungo senza taglio"
 fix_jump = "Aggiungi taglio"
 detail_jump = "Salto di {length} mm senza taglio: resta filo libero sul davanti."
+detail_jumps = "{count} salti senza taglio, il primo di {length} mm: resta filo libero sul davanti."
 title_color_changes = "Cambi filo evitabili"
 fix_color_changes = "Riordina"
 detail_color_changes = "{now} cambi di filo, ne bastano {best}."

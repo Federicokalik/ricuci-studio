@@ -41,6 +41,9 @@ impl Document {
     /// - a running stitch: within `tolerance` of the curve;
     /// - a satin column: within half the width plus `tolerance` of the curve;
     /// - a stitch block: within `tolerance` of a stitch or jump segment.
+    ///
+    /// Only the curves whose box (handles included, grown by `tolerance`)
+    /// holds `point` are flattened: a pointer move costs little.
     #[must_use]
     pub fn pick(&self, point: Vec2, tolerance: f64) -> Option<ObjectId> {
         if !point.is_finite() || !tolerance.is_finite() || tolerance < 0.0 {
@@ -70,15 +73,27 @@ impl Document {
                         ..
                     } => {
                         if matches!(stitch, StitchSpec::Fill(_)) && !contours.is_empty() {
-                            let inside_add = shape_hit(shape, point, tolerance, true)
+                            let near = |shape: &Shape, margin: f64| {
+                                shape_bounds(shape).is_some_and(|b| {
+                                    let d = Vec2::new(margin, margin);
+                                    Bounds {
+                                        min: b.min - d,
+                                        max: b.max + d,
+                                    }
+                                    .contains(point)
+                                })
+                            };
+                            let hit = |shape: &Shape, margin: f64| {
+                                near(shape, margin) && shape_hit(shape, point, margin, true)
+                            };
+                            let inside_add = hit(shape, tolerance)
                                 || contours.iter().any(|c| {
-                                    c.role == ContourRole::Add
-                                        && shape_hit(&c.shape, point, tolerance, true)
+                                    c.role == ContourRole::Add && hit(&c.shape, tolerance)
                                 });
-                            let inside_cut = contours.iter().any(|c| {
-                                c.role == ContourRole::Cut && shape_hit(&c.shape, point, 0.0, true)
-                            });
-                            inside_add && !inside_cut
+                            inside_add
+                                && !contours
+                                    .iter()
+                                    .any(|c| c.role == ContourRole::Cut && hit(&c.shape, 0.0))
                         } else {
                             let radius = tolerance
                                 + match stitch {
@@ -213,6 +228,18 @@ fn segment_distance_squared(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     (p - (a + v * t)).length_squared()
 }
 
+/// Box of the nodes and handles of `shape`: the curve stays inside it.
+fn shape_bounds(shape: &Shape) -> Option<Bounds> {
+    let mut bounds = Bounds::point(shape.nodes.first()?.pos);
+    for (i, node) in shape.nodes.iter().enumerate() {
+        bounds = bounds.including(node.pos);
+        if let Some((a, b)) = shape.handles(i) {
+            bounds = bounds.including(node.pos + a).including(node.pos + b);
+        }
+    }
+    Some(bounds)
+}
+
 fn coarse_bounds(object: &crate::object::Object) -> Option<Bounds> {
     match &object.body {
         ObjectBody::Shape {
@@ -221,20 +248,10 @@ fn coarse_bounds(object: &crate::object::Object) -> Option<Bounds> {
             contours,
             ..
         } => {
-            let first = shape.nodes.first()?;
-            let mut bounds = Bounds::point(first.pos);
-            for (i, node) in shape.nodes.iter().enumerate() {
-                bounds = bounds.including(node.pos);
-                if let Some((a, b)) = shape.handles(i) {
-                    bounds = bounds.including(node.pos + a).including(node.pos + b);
-                }
-            }
+            let mut bounds = shape_bounds(shape)?;
             for contour in contours.iter().filter(|c| c.role == ContourRole::Add) {
-                for (i, node) in contour.shape.nodes.iter().enumerate() {
-                    bounds = bounds.including(node.pos);
-                    if let Some((a, b)) = contour.shape.handles(i) {
-                        bounds = bounds.including(node.pos + a).including(node.pos + b);
-                    }
+                if let Some(b) = shape_bounds(&contour.shape) {
+                    bounds = bounds.union(b);
                 }
             }
             let width = match stitch {
