@@ -32,7 +32,7 @@ Lo stesso codice gira in due modi (ADR 0003):
 | `ricuci-stitch` | `crates/ricuci-stitch/` | Filza, colonna satin, riempimento, fermature, travel, quantizzazione (`spec/DIRETTIVE-MOTORE.md`) | `ricuci-geom`, solo `std` |
 | `ricuci-formats` | `crates/ricuci-formats/` | Lettura e scrittura dei formati macchina, PES v11 compreso | `ricuci-doc` (tipi del disegno) |
 | `ricuci-doc` | `crates/ricuci-doc/` | Modello del documento: oggetti, parametri, fili, telaio; comandi con Annulla; generazione dei punti | `ricuci-geom`, `ricuci-stitch` |
-| `ricuci-app` | `crates/ricuci-app/` | Interfaccia: telaio, strumenti, pannelli, viste, i18n, impostazioni | tutti i crate core, egui, eframe, egui_dock |
+| `ricuci-app` | `crates/ricuci-app/` | Interfaccia: telaio, strumenti, pannelli, viste, i18n, impostazioni | tutti i crate core, egui, eframe, rfd |
 | `xtask` | `xtask/` | Gate, build wasm, smoke, rigenerazione dei golden, controllo della stanza pulita | solo strumenti di sviluppo |
 
 ## Versioni (ADR 0009)
@@ -46,7 +46,7 @@ Fissate in P1 nel `Cargo.toml` di radice e in `Cargo.lock`.
 | wgpu (da egui-wgpu) | 30.0.2 |
 | accesskit | 0.25.2 |
 | wasm-bindgen (scaricato da trunk) | 0.2.130 |
-| egui_dock | 0.23.0, da aggiungere in P5 |
+| serde, serde_json | 1.0.230, 1.0.157 (`float_roundtrip`), dalla P5 per il file `.ric` (ADR 0014) |
 | trunk, cargo-deny, gitleaks (strumenti) | 0.22.2, 0.20.2, 8.30.1 |
 
 ## Confini
@@ -164,6 +164,37 @@ ADR 0004).
   sviluppo (`--dev`, `?dev`, build debug) e misura automatica (`--bench
   [file]`, `?bench`, `cargo xtask bench`).
 
+## Editor (P5)
+
+- **Documento** (`crates/ricuci-doc`, ADR 0013): `Document` con gli oggetti in
+  ordine di cucitura. Un oggetto è una forma (nodi Auto, Curva, Angolo e
+  parametri del punto) oppure un blocco di punti importato da un file macchina.
+- **Comandi e Annulla**: un `enum Command`; ogni comando restituisce il suo
+  inverso e tocca solo gli oggetti che cambia. `History` tiene 500 passi.
+  Durante un gesto `preview` mostra il risultato senza registrarlo, `commit`
+  lo registra come un solo passo.
+- **Punti**: `StitchCache` rigenera solo gli oggetti la cui impronta (forma e
+  parametri) è cambiata. `to_machine` concatena gli oggetti, con cambi
+  colore, tagli e un budget di punti per l'intero documento. Ogni oggetto
+  rifiutato porta il suo errore.
+- **Import**: `from_machine` crea un blocco di punti per ogni blocco colore.
+  È l'unico punto in cui le unità macchina diventano millimetri.
+- **File nativo** `.ric` (ADR 0014): JSON con involucro (`format`, `version`,
+  `saved_at`, `app`). Stesso documento, stessi byte. In lettura è un input
+  non fidato: limiti, numeri finiti e una validazione completa.
+- **App** (`crates/ricuci-app`, ADR 0015):
+  - `Editor` (`src/editor/`) unisce documento, storia, cache, selezione e
+    strumento attivo; sostituisce il `LoadedDesign` della P4;
+  - strumenti sul telaio: Seleziona, Sposta, Linea, Colonna, Riempi, Forme,
+    Nodi e Misura (`src/editor/{tools,draw,select,nodes,measure,overlay}.rs`);
+  - pannelli agganciati e flottanti senza `egui_dock` (`src/panels/`). Il
+    vetro sfocato è una texture a metà risoluzione con due passate
+    (`src/render/glass.rs`);
+  - pannello Proprietà e scheda Sequenza, Trama con player (`src/trama.rs`),
+    palette comandi con un registro delle azioni (`src/actions.rs`,
+    `src/palette.rs`);
+  - icone: i tracciati del mockup disegnati con `epaint` (`src/icons/`).
+
 ## Flusso di un oggetto
 
 1. L'utente disegna o modifica un oggetto. `ricuci-app` crea un comando.
@@ -177,7 +208,7 @@ ADR 0004).
 ## Dati
 
 - Nessun database. I dati sono file.
-- **Disegno nativo**: formato deciso in P5 con un ADR. Contiene oggetti e
+- **Disegno nativo**: file `.ric`, JSON (ADR 0014). Contiene oggetti e
   parametri, non solo punti.
 - **Formati macchina**: PES, DST, JEF, EXP, VP3, HUS, VIP, ZHS e gli altri del
   convertitore (elenco esatto in P3).

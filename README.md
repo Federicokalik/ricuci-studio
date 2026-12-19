@@ -63,6 +63,24 @@ gitleaks.
 | `cargo xtask oracle` | Clona il convertitore TS fissato in `target/oracle/` (ADR 0011) |
 | `cargo xtask golden` | Rigenera corpus e golden dei formati (servono Node e pnpm) |
 
+## Scorciatoie dell'editor
+
+| Tasti | Azione |
+|---|---|
+| V, H, R, S, F, U | Seleziona, Sposta, Linea, Colonna, Riempi, Forme |
+| A, M | Nodi, Misura (solo in Esperto) |
+| Invio, doppio clic | Chiude la linea in corso; Backspace toglie l'ultimo nodo, Esc annulla |
+| Maiusc, Alt (Forme) | Quadrato o cerchio; dal centro |
+| Ctrl (mentre disegni o sposti) | Aggancio alla griglia di 2,5 mm |
+| Frecce, Maiusc+frecce | Sposta la selezione di 0,1 mm o di 1 mm |
+| Ctrl+Z, Ctrl+Maiusc+Z | Annulla, Ripeti |
+| Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Maiusc+S | Nuovo, Apri, Salva (`.ric`), Salva come |
+| Ctrl+D, Ctrl+C, Ctrl+V, Ctrl+A, Canc | Duplica, Copia, Incolla, Seleziona tutto, Elimina |
+| 1, 2, 3 | Viste Realistica, Punti, Contorni |
+| Ctrl+K | Palette dei comandi |
+| Maiusc+E, Maiusc+P, Maiusc+T | Semplice/Esperto, pannelli agganciati/flottanti, tema |
+| Ctrl+0, Ctrl++, Ctrl+− | Adatta, ingrandisci, riduci |
+
 ## Documentazione
 
 | Documento | Argomento |
