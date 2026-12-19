@@ -103,6 +103,76 @@ impl fmt::Display for BooleanError {
 
 impl std::error::Error for BooleanError {}
 
+/// A point on the fixed integer grid. Ordering is by x, then y, for the sweep.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct GridPoint {
+    x: i64,
+    y: i64,
+}
+
+/// A segment ordered for the sweep, with the original traversal direction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GridSegment {
+    start: GridPoint,
+    end: GridPoint,
+    forward: bool,
+}
+
+fn grid_point(point: Vec2) -> Result<GridPoint, BooleanError> {
+    if !point.x.is_finite()
+        || !point.y.is_finite()
+        || point.x.abs() > MAX_BOOLEAN_COORDINATE_MM
+        || point.y.abs() > MAX_BOOLEAN_COORDINATE_MM
+    {
+        return Err(BooleanError::OutOfRange);
+    }
+    Ok(GridPoint {
+        x: (point.x / GRID_MM).round() as i64,
+        y: (point.y / GRID_MM).round() as i64,
+    })
+}
+
+/// Validate before allocating in proportion to the input, then snap edges.
+fn grid_segments(rings: &[Ring]) -> Result<Vec<GridSegment>, BooleanError> {
+    let mut count = 0_usize;
+    for ring in rings {
+        count = count
+            .checked_add(ring.len())
+            .ok_or(BooleanError::TooManyVertices)?;
+        if count > MAX_BOOLEAN_VERTICES {
+            return Err(BooleanError::TooManyVertices);
+        }
+    }
+    for ring in rings {
+        for &point in ring {
+            grid_point(point)?;
+        }
+    }
+
+    let mut segments = Vec::with_capacity(count);
+    for ring in rings {
+        if ring.len() < 3 {
+            continue;
+        }
+        for index in 0..ring.len() {
+            let a = grid_point(ring[index])?;
+            let b = grid_point(ring[(index + 1) % ring.len()])?;
+            if a == b {
+                continue;
+            }
+            let forward = a < b;
+            let (start, end) = if forward { (a, b) } else { (b, a) };
+            segments.push(GridSegment {
+                start,
+                end,
+                forward,
+            });
+        }
+    }
+    segments.sort_unstable_by_key(|s| (s.start, s.end, s.forward));
+    Ok(segments)
+}
+
 /// Twice the signed area of a ring (shoelace), positive when
 /// counter-clockwise.
 fn twice_signed_area(ring: &[Vec2]) -> f64 {
@@ -218,7 +288,7 @@ impl Area {
     ///
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
     pub fn from_rings(rings: &[Ring], rule: FillRule) -> Result<Self, BooleanError> {
-        let _ = (rings, rule);
+        let _ = (grid_segments(rings)?, rule);
         Err(BooleanError::NotImplemented)
     }
 
@@ -306,6 +376,31 @@ mod tests {
             Vec2::new(x + side, y + side),
             Vec2::new(x, y + side),
         ]
+    }
+
+    #[test]
+    fn grid_segments_snap_and_preserve_direction() {
+        let ring = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(GRID_MM / 4.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+        ];
+        let edges = grid_segments(&[ring]).unwrap();
+        assert_eq!(edges.len(), 3);
+        assert!(edges.iter().all(|edge| edge.start < edge.end));
+        assert_eq!(edges.iter().filter(|edge| !edge.forward).count(), 1);
+    }
+
+    #[test]
+    fn grid_validation_checks_counts_and_coordinates() {
+        let invalid = vec![Vec2::new(f64::NAN, 0.0)];
+        assert_eq!(grid_segments(&[invalid]), Err(BooleanError::OutOfRange));
+        let too_many = vec![Vec2::ZERO; MAX_BOOLEAN_VERTICES + 1];
+        assert_eq!(
+            grid_segments(&[too_many]),
+            Err(BooleanError::TooManyVertices)
+        );
     }
 
     #[test]
