@@ -30,17 +30,28 @@
 //!   [`MAX_BOOLEAN_VERTICES`] vertices in one operation and every coordinate
 //!   finite within [`MAX_BOOLEAN_COORDINATE_MM`]; otherwise a
 //!   [`BooleanError`].
-//! - **Time**: the split phase sweeps the segments by x with an active list
-//!   and a box filter: O(n log n + n·a + k), with `a` segments crossing the
-//!   sweep line at once and k intersections. Shapes from the editor keep `a`
-//!   small; the worst case (many long overlapping segments) is quadratic and
-//!   bounded by [`MAX_BOOLEAN_VERTICES`]. ADR 0016 asked for O((n + k) log n):
-//!   a balanced active structure is left for later (P6, «Resta aperto»).
+//! - **Time** (P6 security review):
+//!   - snap rounding with hot pixels in two passes, never a loop until a
+//!     fixpoint (module `snap`); crossings and hot pixels are found through a
+//!     bounding volume hierarchy;
+//!   - windings by faces: the distinct fragments form a plane graph, the
+//!     order of the edges around each vertex gives the faces, and the
+//!     winding changes by the count of an edge across it; one ray in the
+//!     hierarchy per connected component (`edge_windings`);
+//!   - O((n + k) log n) on the usual shapes, with k crossings; every phase
+//!     charges a work budget, so that dense input (crossings by the
+//!     million, thousands of segments through one vertex) returns
+//!     [`BooleanError::TooComplex`] within about half a second instead of
+//!     running for minutes. Shapes from the editor use about 1 % of it.
 //! - Only IEEE-exact arithmetic (ADR 0010): no `sin`, `cos`, `atan2`, …
 
 use std::{cmp::Ordering, collections::BTreeMap, fmt};
 
 use crate::{Path, Region, Vec2, flatten};
+
+mod snap;
+
+use snap::{Bounds, Budget, Bvh, ray_left, snap_round};
 
 /// Size of the grid cell of boolean operations, mm: 1/1024 mm.
 pub const GRID_MM: f64 = 1.0 / 1024.0;
@@ -202,153 +213,17 @@ fn on_segment(p: GridPoint, segment: GridSegment) -> bool {
         && p.y <= segment.start.y.max(segment.end.y)
 }
 
-fn rounded_ratio(mut numerator: i128, mut denominator: i128) -> i64 {
-    if denominator < 0 {
-        numerator = -numerator;
-        denominator = -denominator;
-    }
-    let quotient = numerator / denominator;
-    let remainder = numerator % denominator;
-    let rounded = if remainder.abs() * 2 >= denominator {
-        quotient + numerator.signum()
-    } else {
-        quotient
-    };
-    // Coordinates and their convex combinations are within the input limit.
-    rounded as i64
-}
-
-/// Intersections of two segments, including the ends of collinear overlaps.
-fn intersections(a: GridSegment, b: GridSegment) -> Vec<GridPoint> {
-    let (p, q) = (a.start, b.start);
-    let (rx, ry) = (a.end.x - p.x, a.end.y - p.y);
-    let (sx, sy) = (b.end.x - q.x, b.end.y - q.y);
-    let denominator = cross(rx, ry, sx, sy);
-    let (qx, qy) = (q.x - p.x, q.y - p.y);
-    if denominator == 0 {
-        if cross(qx, qy, rx, ry) != 0 {
-            return Vec::new();
-        }
-        let mut points = Vec::new();
-        for point in [a.start, a.end, b.start, b.end] {
-            if on_segment(point, a) && on_segment(point, b) {
-                points.push(point);
-            }
-        }
-        points.sort_unstable();
-        points.dedup();
-        return points;
-    }
-    let t = cross(qx, qy, sx, sy);
-    let u = cross(qx, qy, rx, ry);
-    let in_range = |n: i128| {
-        if denominator > 0 {
-            n >= 0 && n <= denominator
-        } else {
-            n <= 0 && n >= denominator
-        }
-    };
-    if !in_range(t) || !in_range(u) {
-        return Vec::new();
-    }
-    vec![GridPoint {
-        x: rounded_ratio(
-            i128::from(p.x) * denominator + i128::from(rx) * t,
-            denominator,
-        ),
-        y: rounded_ratio(
-            i128::from(p.y) * denominator + i128::from(ry) * t,
-            denominator,
-        ),
-    }]
-}
-
-/// Split at all intersections, using x-ordered bounding boxes as a sweep filter.
-fn split_segments(segments: &[GridSegment]) -> Vec<GridSegment> {
-    let mut points: Vec<Vec<GridPoint>> = segments.iter().map(|s| vec![s.start, s.end]).collect();
-    let mut active: Vec<usize> = Vec::new();
-    for (index, &segment) in segments.iter().enumerate() {
-        active.retain(|&other| segments[other].end.x >= segment.start.x);
-        let low = segment.start.y.min(segment.end.y);
-        let high = segment.start.y.max(segment.end.y);
-        for &other in &active {
-            let candidate = segments[other];
-            if candidate.start.y.min(candidate.end.y) > high
-                || candidate.start.y.max(candidate.end.y) < low
-            {
-                continue;
-            }
-            for point in intersections(segment, candidate) {
-                points[index].push(point);
-                points[other].push(point);
-            }
-        }
-        active.push(index);
-    }
-    let mut result = Vec::new();
-    for (segment, mut cuts) in segments.iter().zip(points) {
-        let dx = i128::from(segment.end.x - segment.start.x);
-        let dy = i128::from(segment.end.y - segment.start.y);
-        cuts.sort_unstable_by_key(|point| {
-            (
-                i128::from(point.x - segment.start.x) * dx
-                    + i128::from(point.y - segment.start.y) * dy,
-                *point,
-            )
-        });
-        cuts.dedup();
-        for pair in cuts.windows(2) {
-            let (start, end, forward) = if pair[0] < pair[1] {
-                (pair[0], pair[1], segment.forward)
-            } else {
-                (pair[1], pair[0], !segment.forward)
-            };
-            result.push(GridSegment {
-                start,
-                end,
-                forward,
-                group: segment.group,
-            });
-        }
-    }
-    result.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
-    result
-}
-
-/// Winding at a point represented as an exact rational with shared scale.
-fn winding(segments: &[GridSegment], x: i128, y: i128, scale: i128, group: u8) -> i32 {
-    let mut result = 0;
-    for segment in segments.iter().filter(|segment| segment.group == group) {
-        let (a, b) = if segment.forward {
-            (segment.start, segment.end)
-        } else {
-            (segment.end, segment.start)
-        };
-        let ay = i128::from(a.y) * scale;
-        let by = i128::from(b.y) * scale;
-        let side = i128::from(b.x - a.x) * (y - ay)
-            - i128::from(b.y - a.y) * (x - i128::from(a.x) * scale);
-        if ay <= y && y < by && side > 0 {
-            result += 1;
-        } else if by <= y && y < ay && side < 0 {
-            result -= 1;
-        }
-    }
-    result
-}
-
-/// Winding on both sides of a directed segment, using an infinitesimal offset.
-fn side_windings(index: &WindingIndex<'_>, edge: GridSegment, group: u8) -> (i32, i32) {
-    const HALF_SCALE: i128 = 1_i128 << 55;
-    let x = i128::from(edge.start.x + edge.end.x) * HALF_SCALE;
-    let y = i128::from(edge.start.y + edge.end.y) * HALF_SCALE;
-    let nx = i128::from(edge.start.y - edge.end.y);
-    let ny = i128::from(edge.end.x - edge.start.x);
-    let scale = 2 * HALF_SCALE;
-    (
-        index.winding(x + nx, y + ny, scale, group),
-        index.winding(x - nx, y - ny, scale, group),
-    )
+/// The closed segments share at least one point.
+fn segments_meet(a: GridSegment, b: GridSegment) -> bool {
+    let o1 = orientation(a.start, a.end, b.start).signum();
+    let o2 = orientation(a.start, a.end, b.end).signum();
+    let o3 = orientation(b.start, b.end, a.start).signum();
+    let o4 = orientation(b.start, b.end, a.end).signum();
+    (o1 * o2 < 0 && o3 * o4 < 0)
+        || on_segment(b.start, a)
+        || on_segment(b.end, a)
+        || on_segment(a.start, b)
+        || on_segment(a.end, b)
 }
 
 struct WindingNode {
@@ -410,8 +285,11 @@ impl<'a> WindingIndex<'a> {
         }))
     }
 
-    fn winding(&self, x: i128, y: i128, scale: i128, group: u8) -> i32 {
-        let mut result = 0;
+    /// Winding of each group at `(x, y) / scale`, a point on no segment:
+    /// signed crossings of a ray to the right. Adds the segments looked at to
+    /// `work`.
+    fn windings(&self, x: i128, y: i128, scale: i128, work: &mut usize) -> [i32; 2] {
+        let mut result = [0; 2];
         let mut node = self.root.as_deref();
         while let Some(current) = node {
             let below = y < i128::from(current.center) * scale;
@@ -421,13 +299,14 @@ impl<'a> WindingIndex<'a> {
                 &current.by_high
             };
             for &index in candidates {
+                *work += 1;
                 let edge = self.segments[index];
                 let low = i128::from(edge.start.y.min(edge.end.y)) * scale;
                 let high = i128::from(edge.start.y.max(edge.end.y)) * scale;
                 if (below && low > y) || (!below && high <= y) {
                     break;
                 }
-                if edge.group != group || low > y || high <= y {
+                if low > y || high <= y {
                     continue;
                 }
                 let (a, b) = if edge.forward {
@@ -437,10 +316,11 @@ impl<'a> WindingIndex<'a> {
                 };
                 let side = i128::from(b.x - a.x) * (y - i128::from(a.y) * scale)
                     - i128::from(b.y - a.y) * (x - i128::from(a.x) * scale);
+                let group = usize::from(edge.group);
                 if a.y < b.y && side > 0 {
-                    result += 1;
+                    result[group] += 1;
                 } else if a.y > b.y && side < 0 {
-                    result -= 1;
+                    result[group] -= 1;
                 }
             }
             node = if below {
@@ -461,34 +341,223 @@ enum Operation {
     Intersection,
 }
 
-fn boundary_edges(segments: &[GridSegment], operation: Operation) -> Vec<(GridPoint, GridPoint)> {
-    let mut result = Vec::new();
-    let index = WindingIndex::new(segments);
-    let mut previous = None;
-    for &edge in segments {
-        if previous == Some((edge.start, edge.end)) {
+/// One distinct fragment with the net number of times each group traverses
+/// it from `start` to `end`.
+struct Edge {
+    start: GridPoint,
+    end: GridPoint,
+    count: [i32; 2],
+}
+
+/// Directions around a vertex, counter-clockwise from the positive x axis.
+fn direction_order(a: (i64, i64), b: (i64, i64)) -> Ordering {
+    let half = |(x, y): (i64, i64)| u8::from(y < 0 || (y == 0 && x < 0));
+    half(a)
+        .cmp(&half(b))
+        .then_with(|| 0_i128.cmp(&cross(a.0, a.1, b.0, b.1)))
+}
+
+/// The distinct edges of the split `segments` (sorted, fully split) with the
+/// windings of each group on their left and right: `(edges, left, right)`.
+///
+/// The edges form a plane graph. Its faces come from the order of the edges
+/// around each vertex; crossing an edge from right to left adds its count.
+/// Components go in the order of their lowest-leftmost vertex `v`. Just left
+/// of `v` the component itself adds nothing (it reaches no further left),
+/// and the other components add there what they add along all of it. A ray
+/// from there toward −x hits nothing (winding 0) or an edge of a component
+/// done before, whose face on that side has its winding already. O(n log n)
+/// plus one ray in the hierarchy per component.
+#[allow(clippy::type_complexity)]
+fn edge_windings(
+    segments: &[GridSegment],
+    budget: &mut Budget,
+) -> Result<(Vec<Edge>, Vec<[i32; 2]>, Vec<[i32; 2]>), BooleanError> {
+    budget.spend(segments.len())?;
+    let mut edges: Vec<Edge> = Vec::new();
+    for segment in segments {
+        let sign = if segment.forward { 1 } else { -1 };
+        let group = usize::from(segment.group);
+        match edges.last_mut() {
+            Some(last) if last.start == segment.start && last.end == segment.end => {
+                last.count[group] += sign;
+            }
+            _ => {
+                let mut count = [0; 2];
+                count[group] = sign;
+                edges.push(Edge {
+                    start: segment.start,
+                    end: segment.end,
+                    count,
+                });
+            }
+        }
+    }
+    // Half-edge 2e goes from start to end of edge e, 2e + 1 back.
+    let half_count = 2 * edges.len();
+    let origin = |h: usize| {
+        let edge = &edges[h / 2];
+        if h.is_multiple_of(2) {
+            edge.start
+        } else {
+            edge.end
+        }
+    };
+    let direction = |h: usize| {
+        let edge = &edges[h / 2];
+        let (dx, dy) = (edge.end.x - edge.start.x, edge.end.y - edge.start.y);
+        if h.is_multiple_of(2) {
+            (dx, dy)
+        } else {
+            (-dx, -dy)
+        }
+    };
+    let mut order: Vec<usize> = (0..half_count).collect();
+    order.sort_unstable_by(|&a, &b| {
+        origin(a)
+            .cmp(&origin(b))
+            .then_with(|| direction_order(direction(a), direction(b)))
+    });
+    budget.spend_sort(half_count)?;
+    // Blocks of equal origin in `order`: the vertices.
+    let mut position = vec![0; half_count];
+    let mut block = vec![0; half_count];
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for (p, &h) in order.iter().enumerate() {
+        position[h] = p;
+        if p == 0 || origin(order[p - 1]) != origin(h) {
+            blocks.push((p, p));
+        }
+        let last = blocks.len() - 1;
+        blocks[last].1 = p + 1;
+        block[h] = last;
+    }
+    // The next half-edge of the face on the left: the one just clockwise of
+    // the twin, around the end vertex.
+    let next = |h: usize| {
+        let twin = h ^ 1;
+        let p = position[twin];
+        let (lo, hi) = blocks[block[twin]];
+        order[if p == lo { hi - 1 } else { p - 1 }]
+    };
+    let mut face = vec![usize::MAX; half_count];
+    let mut face_start: Vec<usize> = Vec::new();
+    for h in 0..half_count {
+        if face[h] != usize::MAX {
             continue;
         }
-        previous = Some((edge.start, edge.end));
-        let a = side_windings(&index, edge, 0);
-        let b = match operation {
-            Operation::Fill(_) => (0, 0),
-            _ => side_windings(&index, edge, 1),
-        };
-        let inside = |a: i32, b: i32| match operation {
+        let id = face_start.len();
+        face_start.push(h);
+        let mut current = h;
+        while face[current] == usize::MAX {
+            face[current] = id;
+            current = next(current);
+        }
+    }
+    budget.spend(half_count)?;
+
+    let as_segments: Vec<GridSegment> = edges
+        .iter()
+        .map(|edge| GridSegment {
+            start: edge.start,
+            end: edge.end,
+            forward: true,
+            group: 0,
+        })
+        .collect();
+    let boxes: Vec<Bounds> = as_segments.iter().map(|&s| Bounds::of_segment(s)).collect();
+    budget.spend_sort(edges.len())?;
+    let tree = Bvh::new(&boxes);
+    let mut winding: Vec<Option<[i32; 2]>> = vec![None; face_start.len()];
+    let mut seen = vec![false; blocks.len()];
+    let mut queue = Vec::new();
+    for (b, &(lo, hi)) in blocks.iter().enumerate() {
+        if seen[b] {
+            continue;
+        }
+        // The lowest-leftmost vertex of a new component: every edge leaves
+        // it to the right or straight up. The face just left of it is on the
+        // left of the last edge below the half-turn.
+        let vertex = origin(order[lo]);
+        let outer = (lo..hi)
+            .rev()
+            .map(|p| order[p])
+            .find(|&h| {
+                let (x, y) = direction(h);
+                y > 0 || (y == 0 && x > 0)
+            })
+            .unwrap_or(order[hi - 1]);
+        let mut work = 1;
+        let hit = ray_left(&as_segments, &boxes, &tree, vertex, &mut work);
+        budget.spend(work)?;
+        // The face on the +x side of the hit edge: right of its upward half.
+        let ray = hit.map_or([0, 0], |e| {
+            let up = if edges[e].start.y < edges[e].end.y {
+                2 * e
+            } else {
+                2 * e + 1
+            };
+            // Done before: its component starts further left.
+            winding[face[up ^ 1]].unwrap_or([0, 0])
+        });
+        winding[face[outer]] = Some(ray);
+        queue.push(face[outer]);
+        while let Some(f) = queue.pop() {
+            let Some(here) = winding[f] else {
+                continue;
+            };
+            let first = face_start[f];
+            let mut h = first;
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                seen[block[h]] = true;
+                let other = face[h ^ 1];
+                if winding[other].is_none() {
+                    let count = edges[h / 2].count;
+                    let sign = if h.is_multiple_of(2) { 1 } else { -1 };
+                    winding[other] = Some([here[0] - sign * count[0], here[1] - sign * count[1]]);
+                    queue.push(other);
+                }
+                h = next(h);
+                if h == first {
+                    break;
+                }
+            }
+            budget.spend(steps)?;
+        }
+    }
+    let side = |h: usize| winding[face[h]].unwrap_or([0, 0]);
+    let left = (0..edges.len()).map(|e| side(2 * e)).collect();
+    let right = (0..edges.len()).map(|e| side(2 * e + 1)).collect();
+    Ok((edges, left, right))
+}
+
+fn boundary_edges(
+    segments: &[GridSegment],
+    operation: Operation,
+    budget: &mut Budget,
+) -> Result<Vec<(GridPoint, GridPoint)>, BooleanError> {
+    let (edges, left, right) = edge_windings(segments, budget)?;
+    let inside = |w: [i32; 2]| {
+        let (a, b) = (w[0], w[1]);
+        match operation {
             Operation::Fill(FillRule::NonZero) => a != 0,
             Operation::Fill(FillRule::EvenOdd) => a % 2 != 0,
             Operation::Union => a != 0 || b != 0,
             Operation::Difference => a != 0 && b == 0,
             Operation::Intersection => a != 0 && b != 0,
-        };
-        match (inside(a.0, b.0), inside(a.1, b.1)) {
+        }
+    };
+    let mut result = Vec::new();
+    for (e, edge) in edges.iter().enumerate() {
+        match (inside(left[e]), inside(right[e])) {
             (true, false) => result.push((edge.start, edge.end)),
             (false, true) => result.push((edge.end, edge.start)),
             _ => {}
         }
     }
-    result
+    Ok(result)
 }
 
 /// Compare outgoing directions clockwise from the reverse of the incoming edge.
@@ -509,7 +578,11 @@ fn turn_order(previous: GridPoint, vertex: GridPoint, a: GridPoint, b: GridPoint
     })
 }
 
-fn trace_rings(edges: &[(GridPoint, GridPoint)]) -> Vec<Vec<GridPoint>> {
+fn trace_rings(
+    edges: &[(GridPoint, GridPoint)],
+    budget: &mut Budget,
+) -> Result<Vec<Vec<GridPoint>>, BooleanError> {
+    budget.spend_sort(edges.len())?;
     let mut outgoing: BTreeMap<GridPoint, Vec<usize>> = BTreeMap::new();
     for (index, &(start, _)) in edges.iter().enumerate() {
         outgoing.entry(start).or_default().push(index);
@@ -535,7 +608,9 @@ fn trace_rings(edges: &[(GridPoint, GridPoint)]) -> Vec<Vec<GridPoint>> {
                 }
                 break;
             }
-            let Some(next) = outgoing.get(&end).and_then(|candidates| {
+            let candidates = outgoing.get(&end);
+            budget.spend(1 + candidates.map_or(0, Vec::len))?;
+            let Some(next) = candidates.and_then(|candidates| {
                 candidates
                     .iter()
                     .copied()
@@ -547,7 +622,7 @@ fn trace_rings(edges: &[(GridPoint, GridPoint)]) -> Vec<Vec<GridPoint>> {
             current = next;
         }
     }
-    rings
+    Ok(rings)
 }
 
 fn grid_area(ring: &[GridPoint]) -> i128 {
@@ -589,36 +664,64 @@ fn clean_ring(mut ring: Vec<GridPoint>) -> Option<(i128, Ring)> {
     ))
 }
 
-fn canonical_area(rings: Vec<Vec<GridPoint>>) -> Area {
+fn canonical_area(rings: Vec<Vec<GridPoint>>, budget: &mut Budget) -> Result<Area, BooleanError> {
+    budget.spend_sort(rings.iter().map(Vec::len).sum())?;
     let mut pieces = Vec::new();
     let mut holes = Vec::new();
     for (area, ring) in rings.into_iter().filter_map(clean_ring) {
         if area > 0 {
-            pieces.push(Piece {
-                outer: ring,
-                holes: Vec::new(),
-            });
+            pieces.push((area, ring));
         } else {
             holes.push(ring);
         }
     }
     let key = |ring: &Ring| ((ring[0].y / GRID_MM) as i64, (ring[0].x / GRID_MM) as i64);
-    pieces.sort_by_key(|piece| key(&piece.outer));
+    pieces.sort_by_key(|(_, outer)| key(outer));
     holes.sort_by_key(&key);
+    // A hole goes to the smallest outer ring around its first vertex, the
+    // first in piece order among equals: try the outer rings by growing
+    // area and stop at the first one around it.
+    let mut by_area: Vec<usize> = (0..pieces.len()).collect();
+    by_area.sort_by_key(|&index| (pieces[index].0, index));
+    let boxes: Vec<_> = by_area
+        .iter()
+        .map(|&index| ring_bounds(&pieces[index].1))
+        .collect();
+    let mut pieces: Vec<Piece> = pieces
+        .into_iter()
+        .map(|(_, outer)| Piece {
+            outer,
+            holes: Vec::new(),
+        })
+        .collect();
     for hole in holes {
-        let parent = pieces
-            .iter()
-            .enumerate()
-            .filter(|(_, piece)| ring_contains(&piece.outer, hole[0]))
-            .min_by(|(_, a), (_, b)| {
-                twice_signed_area(&a.outer).total_cmp(&twice_signed_area(&b.outer))
+        let p = hole[0];
+        let mut work = 0;
+        let parent = by_area.iter().zip(&boxes).find_map(|(&index, &(lo, hi))| {
+            work += 1;
+            let outer = &pieces[index].outer;
+            (lo.x <= p.x && p.x <= hi.x && lo.y <= p.y && p.y <= hi.y && {
+                work += outer.len();
+                ring_contains(outer, p)
             })
-            .map(|(index, _)| index);
+            .then_some(index)
+        });
+        budget.spend(work)?;
         if let Some(index) = parent {
             pieces[index].holes.push(hole);
         }
     }
-    Area { pieces }
+    Ok(Area { pieces })
+}
+
+/// Bounding box of a non-empty ring.
+fn ring_bounds(ring: &[Vec2]) -> (Vec2, Vec2) {
+    ring.iter().fold((ring[0], ring[0]), |(lo, hi), p| {
+        (
+            Vec2::new(lo.x.min(p.x), lo.y.min(p.y)),
+            Vec2::new(hi.x.max(p.x), hi.y.max(p.y)),
+        )
+    })
 }
 
 fn overlay(a: &[Ring], b: &[Ring], operation: Operation) -> Result<Area, BooleanError> {
@@ -637,16 +740,11 @@ fn overlay(a: &[Ring], b: &[Ring], operation: Operation) -> Result<Area, Boolean
     }
     segments.extend(other);
     segments.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
-    loop {
-        let split = split_segments(&segments);
-        if split == segments {
-            break;
-        }
-        segments = split;
-    }
-    Ok(canonical_area(trace_rings(&boundary_edges(
-        &segments, operation,
-    ))))
+    let mut budget = Budget::new();
+    let segments = snap_round(&segments, &mut budget)?;
+    let edges = boundary_edges(&segments, operation, &mut budget)?;
+    let rings = trace_rings(&edges, &mut budget)?;
+    canonical_area(rings, &mut budget)
 }
 
 fn validate_areas(a: &Area, b: &Area) -> Result<(), BooleanError> {
@@ -787,7 +885,8 @@ impl Area {
     ///
     /// # Errors
     ///
-    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
+    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
+    /// [`BooleanError::TooComplex`] when the work budget is exceeded.
     pub fn from_rings(rings: &[Ring], rule: FillRule) -> Result<Self, BooleanError> {
         overlay(rings, &[], Operation::Fill(rule))
     }
@@ -796,7 +895,8 @@ impl Area {
     ///
     /// # Errors
     ///
-    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
+    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
+    /// [`BooleanError::TooComplex`] when the work budget is exceeded.
     pub fn union(&self, other: &Self) -> Result<Self, BooleanError> {
         overlay_areas(self, other, Operation::Union)
     }
@@ -805,7 +905,8 @@ impl Area {
     ///
     /// # Errors
     ///
-    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
+    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
+    /// [`BooleanError::TooComplex`] when the work budget is exceeded.
     pub fn difference(&self, other: &Self) -> Result<Self, BooleanError> {
         overlay_areas(self, other, Operation::Difference)
     }
@@ -814,7 +915,8 @@ impl Area {
     ///
     /// # Errors
     ///
-    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
+    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
+    /// [`BooleanError::TooComplex`] when the work budget is exceeded.
     pub fn intersection(&self, other: &Self) -> Result<Self, BooleanError> {
         overlay_areas(self, other, Operation::Intersection)
     }
@@ -849,29 +951,52 @@ impl Area {
     ///
     /// # Errors
     ///
-    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
+    /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
+    /// [`BooleanError::TooComplex`] when the contact work budget is exceeded.
     pub fn touches_or_overlaps(&self, other: &Self) -> Result<bool, BooleanError> {
         validate_areas(self, other)?;
         let left = grid_segments(&self.rings().cloned().collect::<Vec<_>>())?;
         let right = grid_segments(&other.rings().cloned().collect::<Vec<_>>())?;
-        for &a in &left {
-            for &b in &right {
-                if a.start.x <= b.end.x
-                    && b.start.x <= a.end.x
-                    && a.start.y.min(a.end.y) <= b.start.y.max(b.end.y)
-                    && b.start.y.min(b.end.y) <= a.start.y.max(a.end.y)
-                    && !intersections(a, b).is_empty()
-                {
+        let mut budget = Budget::new();
+        budget.spend_sort(left.len() + right.len())?;
+        // Boundary contact: each segment of `left` searches the hierarchy of
+        // `right` for a segment it meets.
+        let boxes: Vec<Bounds> = right.iter().map(|&s| Bounds::of_segment(s)).collect();
+        let tree = Bvh::new(&boxes);
+        for &segment in &left {
+            let own = Bounds::of_segment(segment);
+            let mut work = 0;
+            let found = tree.search(
+                |bounds| bounds.meets_segment(segment),
+                None,
+                &mut work,
+                |item| boxes[item].overlaps(own) && segments_meet(segment, right[item]),
+            );
+            budget.spend(work)?;
+            if found {
+                return Ok(true);
+            }
+        }
+        // No boundary contact: each ring is wholly inside or outside the other
+        // area, so one vertex per ring decides (non-zero rule).
+        for (area, segments) in [(self, &right), (other, &left)] {
+            budget.spend_sort(segments.len())?;
+            let index = WindingIndex::new(segments);
+            for ring in area.rings() {
+                let Some(&first) = ring.first() else {
+                    continue;
+                };
+                let point = grid_point(first)?;
+                let mut work = 1;
+                let inside =
+                    index.windings(i128::from(point.x), i128::from(point.y), 1, &mut work)[0] != 0;
+                budget.spend(work)?;
+                if inside {
                     return Ok(true);
                 }
             }
         }
-        Ok(left
-            .iter()
-            .any(|s| winding(&right, i128::from(s.start.x), i128::from(s.start.y), 1, 0) != 0)
-            || right
-                .iter()
-                .any(|s| winding(&left, i128::from(s.start.x), i128::from(s.start.y), 1, 0) != 0))
+        Ok(false)
     }
 }
 
@@ -896,6 +1021,12 @@ pub fn ring_from_path(path: &Path, tolerance: f64) -> Option<Ring> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn split_segments(segments: &[GridSegment]) -> Vec<GridSegment> {
+        let mut sorted = segments.to_vec();
+        sorted.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
+        snap_round(&sorted, &mut Budget::new()).unwrap()
+    }
 
     fn square(x: f64, y: f64, side: f64) -> Ring {
         vec![
@@ -942,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn intersections_split_vertical_and_collinear_segments() {
+    fn split_at_vertical_and_collinear_segments() {
         let segment = |a, b| GridSegment {
             start: a,
             end: b,
@@ -952,22 +1083,27 @@ mod tests {
         let point = |x, y| GridPoint { x, y };
         let horizontal = segment(point(0, 0), point(4, 0));
         let vertical = segment(point(2, -2), point(2, 2));
-        assert_eq!(intersections(horizontal, vertical), vec![point(2, 0)]);
+        assert!(segments_meet(horizontal, vertical));
         let overlap = segment(point(2, 0), point(6, 0));
-        assert_eq!(
-            intersections(horizontal, overlap),
-            vec![point(2, 0), point(4, 0)]
-        );
+        assert!(segments_meet(horizontal, overlap));
+        assert!(!segments_meet(
+            horizontal,
+            segment(point(0, 1), point(4, 1))
+        ));
         let pieces = split_segments(&[horizontal, vertical, overlap]);
-        assert!(
-            pieces
-                .iter()
-                .any(|s| s.start == point(0, 0) && s.end == point(2, 0))
-        );
+        let has = |a, b| pieces.iter().any(|s| s.start == a && s.end == b);
+        assert!(has(point(0, 0), point(2, 0)));
+        assert!(has(point(2, -2), point(2, 0)));
+        // The overlap [2, 4] appears once per segment.
+        let overlap_count = pieces
+            .iter()
+            .filter(|s| s.start == point(2, 0) && s.end == point(4, 0))
+            .count();
+        assert_eq!(overlap_count, 2);
     }
 
     #[test]
-    fn intersection_on_vertex_and_snap_to_existing_endpoint() {
+    fn split_at_a_vertex_on_a_segment() {
         let segment = |a, b| GridSegment {
             start: a,
             end: b,
@@ -977,11 +1113,15 @@ mod tests {
         let point = |x, y| GridPoint { x, y };
         let horizontal = segment(point(0, 0), point(4, 0));
         let at_vertex = segment(point(4, 0), point(4, 3));
-        assert_eq!(intersections(horizontal, at_vertex), vec![point(4, 0)]);
-        let diagonal = segment(point(0, -1), point(1, 3));
-        assert_eq!(intersections(horizontal, diagonal), vec![point(0, 0)]);
-        let split = split_segments(&[horizontal, diagonal]);
+        assert!(segments_meet(horizontal, at_vertex));
+        let touching = segment(point(2, 0), point(3, 3));
+        let split = split_segments(&[horizontal, touching]);
         assert!(split.iter().all(|edge| edge.start != edge.end));
+        assert!(
+            split
+                .iter()
+                .any(|s| s.start == point(0, 0) && s.end == point(2, 0))
+        );
     }
 
     #[test]
@@ -994,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn snapped_intersection_is_resplit_at_new_overlap() {
+    fn snapped_crossings_need_one_pass() {
         let segment = |a, b| GridSegment {
             start: a,
             end: b,
@@ -1002,6 +1142,7 @@ mod tests {
             group: 0,
         };
         let point = |x, y| GridPoint { x, y };
+        // Before the snap rounding these segments needed a second pass.
         let segments = vec![
             segment(point(0, 0), point(7, 1)),
             segment(point(2, 9), point(6, 1)),
@@ -1009,34 +1150,36 @@ mod tests {
             segment(point(5, 0), point(9, 9)),
         ];
         let once = split_segments(&segments);
-        let twice = split_segments(&once);
-        assert!(twice.len() > once.len());
-        assert_eq!(split_segments(&twice), twice);
-        assert!(twice.iter().all(|edge| edge.start < edge.end));
+        assert_eq!(split_segments(&once), once);
+        assert!(once.iter().all(|edge| edge.start < edge.end));
     }
 
     #[test]
     fn winding_on_each_side_respects_direction() {
-        let segments = split_segments(&grid_segments(&[square(0.0, 0.0, 1.0)]).unwrap());
-        let edge = segments
-            .iter()
-            .find(|s| s.start.y == 0 && s.end.y == 0)
-            .unwrap();
-        assert_eq!(
-            side_windings(&WindingIndex::new(&segments), *edge, 0),
-            (1, 0)
-        );
+        let windings = |ring: Ring| {
+            let segments = split_segments(&grid_segments(&[ring]).unwrap());
+            let (edges, left, right) = edge_windings(&segments, &mut Budget::new()).unwrap();
+            let e = edges
+                .iter()
+                .position(|e| e.start.y == 0 && e.end.y == 0)
+                .unwrap();
+            (left[e][0], right[e][0])
+        };
+        assert_eq!(windings(square(0.0, 0.0, 1.0)), (1, 0));
         let mut reversed = square(0.0, 0.0, 1.0);
         reversed.reverse();
-        let segments = split_segments(&grid_segments(&[reversed]).unwrap());
-        let edge = segments
-            .iter()
-            .find(|s| s.start.y == 0 && s.end.y == 0)
-            .unwrap();
-        assert_eq!(
-            side_windings(&WindingIndex::new(&segments), *edge, 0),
-            (-1, 0)
+        assert_eq!(windings(reversed), (-1, 0));
+        // A square inside another, both counter-clockwise: the inner edges
+        // see 2 on their left, 1 on their right.
+        let segments = split_segments(
+            &grid_segments(&[square(0.0, 0.0, 4.0), square(1.0, 1.0, 1.0)]).unwrap(),
         );
+        let (edges, left, right) = edge_windings(&segments, &mut Budget::new()).unwrap();
+        let e = edges
+            .iter()
+            .position(|e| e.start.y == 1024 && e.end.y == 1024)
+            .unwrap();
+        assert_eq!((left[e][0], right[e][0]), (2, 1));
     }
 
     #[test]
