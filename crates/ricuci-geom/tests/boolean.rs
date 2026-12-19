@@ -63,8 +63,20 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
 }
 
+fn perimeter(area: &Area) -> f64 {
+    area.rings()
+        .map(|ring| {
+            (0..ring.len())
+                .map(|i| {
+                    let d = ring[(i + 1) % ring.len()] - ring[i];
+                    (d.x * d.x + d.y * d.y).sqrt()
+                })
+                .sum::<f64>()
+        })
+        .sum()
+}
+
 #[test]
-#[ignore = "P6 G"]
 fn shapes_touching_at_one_point_stay_two_pieces() {
     let a = area_of(&[square(0.0, 0.0, 1.0)]);
     let b = area_of(&[square(1.0, 1.0, 1.0)]);
@@ -78,7 +90,6 @@ fn shapes_touching_at_one_point_stay_two_pieces() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn shapes_sharing_an_edge_merge_without_a_seam() {
     let a = area_of(&[square(0.0, 0.0, 1.0)]);
     let b = area_of(&[square(1.0, 0.0, 1.0)]);
@@ -97,7 +108,6 @@ fn shapes_sharing_an_edge_merge_without_a_seam() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn identical_shapes() {
     let a = area_of(&[square(0.0, 0.0, 3.0)]);
     assert_eq!(a.union(&a).unwrap(), a);
@@ -111,7 +121,6 @@ fn identical_shapes() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn nested_shapes_and_islands() {
     let big = area_of(&[square(0.0, 0.0, 10.0)]);
     let small = area_of(&[square(2.0, 2.0, 2.0)]);
@@ -140,7 +149,6 @@ fn nested_shapes_and_islands() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn disjoint_shapes() {
     let a = area_of(&[square(0.0, 0.0, 1.0)]);
     let b = area_of(&[square(3.0, 0.0, 1.0)]);
@@ -155,7 +163,6 @@ fn disjoint_shapes() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn overlapping_collinear_edges() {
     let a = area_of(&[rect(0.0, 0.0, 4.0, 1.0)]);
     let b = area_of(&[rect(2.0, 0.0, 6.0, 1.0)]);
@@ -168,7 +175,6 @@ fn overlapping_collinear_edges() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn self_intersecting_rings() {
     // A bow tie: two triangles meeting at (1, 1).
     let bow = vec![v(0.0, 0.0), v(2.0, 2.0), v(2.0, 0.0), v(0.0, 2.0)];
@@ -192,7 +198,6 @@ fn self_intersecting_rings() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn zero_area_rings_give_nothing() {
     let flat = vec![v(0.0, 0.0), v(1.0, 0.0), v(2.0, 0.0)];
     assert!(area_of(&[flat]).is_empty());
@@ -204,7 +209,6 @@ fn zero_area_rings_give_nothing() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn input_off_the_grid_is_rounded() {
     let a = area_of(&[rect(0.0, 0.0, 1.0 + GRID_MM / 3.0, 1.0)]);
     assert_eq!(a, area_of(&[rect(0.0, 0.0, 1.0, 1.0)]));
@@ -231,7 +235,6 @@ fn random_polygon(rng: &mut Lcg, n: usize) -> Ring {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn areas_add_up_on_random_polygons() {
     let mut rng = Lcg(0x5EED);
     for case in 0..200 {
@@ -240,11 +243,17 @@ fn areas_add_up_on_random_polygons() {
         let union = a.union(&b).unwrap();
         let inter = a.intersection(&b).unwrap();
         let diff = a.difference(&b).unwrap();
+        // Each intersection moves by at most half a grid cell on each axis.
+        // The resulting area error is bounded here by the input perimeters.
+        let tolerance = (perimeter(&a) + perimeter(&b)) * GRID_MM;
         assert!(
-            close(union.area(), a.area() + b.area() - inter.area()),
+            (union.area() - (a.area() + b.area() - inter.area())).abs() <= tolerance,
             "case {case}: union"
         );
-        assert!(close(diff.area(), a.area() - inter.area()), "case {case}");
+        assert!(
+            (diff.area() - (a.area() - inter.area())).abs() <= tolerance,
+            "case {case}"
+        );
         assert_eq!(union, b.union(&a).unwrap(), "case {case}: order");
         assert_eq!(inter, b.intersection(&a).unwrap(), "case {case}: order");
         assert_canonical(&union);
@@ -284,10 +293,9 @@ fn hash(area: &Area) -> u64 {
 
 /// Slice G replaces 0 with the value of its first green run, after checking
 /// the result by hand.
-const EXPECTED_HASH: u64 = 0;
+const EXPECTED_HASH: u64 = 0xa76b_b7b9_1ca7_381c;
 
 #[test]
-#[ignore = "P6 G"]
 fn output_hash_is_fixed() {
     let a = area_of(&[circle(v(0.0, 0.0), 20.0, 360)]);
     let b = area_of(&[rect(-5.0, -30.0, 5.0, 30.0), square(10.0, 10.0, 15.0)]);
@@ -301,7 +309,6 @@ fn output_hash_is_fixed() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn five_thousand_vertices_in_bounded_time() {
     let a = area_of(&[circle(v(0.0, 0.0), 50.0, 5000)]);
     let b = area_of(&[circle(v(10.0, 0.0), 50.0, 5000)]);
@@ -314,7 +321,6 @@ fn five_thousand_vertices_in_bounded_time() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn limits_are_errors() {
     let nan = vec![v(0.0, 0.0), v(f64::NAN, 0.0), v(0.0, 1.0)];
     assert_eq!(
@@ -341,7 +347,6 @@ fn limits_are_errors() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn offset_shrinks_and_grows() {
     let a = area_of(&[square(0.0, 0.0, 10.0)]);
     assert_eq!(
@@ -375,7 +380,6 @@ fn offset_shrinks_and_grows() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn stroke_of_a_satin_path() {
     let line = stroke(&[v(0.0, 0.0), v(10.0, 0.0)], false, 1.0).unwrap();
     assert_eq!(line, area_of(&[rect(0.0, -1.0, 10.0, 1.0)]));
@@ -387,4 +391,73 @@ fn stroke_of_a_satin_path() {
     let closed = stroke(&square(0.0, 0.0, 10.0), true, 1.0).unwrap();
     assert_eq!(closed.pieces[0].holes.len(), 1);
     assert!(close(closed.area(), 144.0 - 64.0));
+}
+
+#[test]
+fn fifty_holes_remain_distinct() {
+    let mut rings = vec![rect(0.0, 0.0, 40.0, 25.0)];
+    for row in 0..5 {
+        for col in 0..10 {
+            let mut hole = square(2.0 + f64::from(col) * 3.0, 2.0 + f64::from(row) * 4.0, 1.0);
+            hole.reverse();
+            rings.push(hole);
+        }
+    }
+    let result = area_of(&rings);
+    assert_eq!(result.pieces.len(), 1);
+    assert_eq!(result.pieces[0].holes.len(), 50);
+    assert_eq!(result.area(), 950.0);
+}
+
+#[test]
+fn opposite_identical_rings_cancel() {
+    let ring = square(0.0, 0.0, 4.0);
+    let mut reversed = ring.clone();
+    reversed.reverse();
+    assert!(area_of(&[ring, reversed]).is_empty());
+}
+
+#[test]
+fn shrinking_a_narrow_c_splits_it() {
+    let ring = vec![
+        v(0.0, 0.0),
+        v(5.0, 0.0),
+        v(5.0, 2.0),
+        v(1.0, 2.0),
+        v(1.0, 8.0),
+        v(5.0, 8.0),
+        v(5.0, 10.0),
+        v(0.0, 10.0),
+    ];
+    let result = offset(&area_of(&[ring]), -0.6, 2.0).unwrap();
+    assert_eq!(result.pieces.len(), 2);
+}
+
+#[test]
+fn stroke_can_retrace_a_path() {
+    let result = stroke(&[v(0.0, 0.0), v(5.0, 0.0), v(0.0, 0.0)], false, 1.0).unwrap();
+    assert_eq!(result, area_of(&[rect(0.0, -1.0, 5.0, 1.0)]));
+}
+
+/// Review of the coordinator: a hole that touches the outer ring at one
+/// vertex stays a hole of that piece, and a hole touching a hole too.
+#[test]
+fn holes_touching_the_boundary_at_one_point() {
+    let base = area_of(&[square(0.0, 0.0, 10.0)]);
+    let notch = area_of(&[vec![v(5.0, 0.0), v(7.0, 3.0), v(3.0, 3.0)]]);
+    let cut = base.difference(&notch).unwrap();
+    assert_eq!(cut.area(), 94.0);
+    assert_canonical(&cut);
+    let inner = area_of(&[vec![v(5.0, 5.0), v(6.0, 8.0), v(4.0, 8.0)]]);
+    let both = cut.difference(&inner).unwrap();
+    assert_eq!(both.area(), 94.0 - 3.0);
+    // Two holes touching each other at (5, 3) in a third square.
+    let touching = area_of(&[vec![v(5.0, 3.0), v(6.0, 5.0), v(4.0, 5.0)]]);
+    let three = cut.difference(&touching).unwrap();
+    assert!(
+        (three.area() - (94.0 - 2.0)).abs() < 1e-9,
+        "{}",
+        three.area()
+    );
+    assert_canonical(&three);
 }
