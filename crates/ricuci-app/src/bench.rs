@@ -26,6 +26,8 @@ pub struct BenchOptions {
     pub stitches: usize,
     /// Seconds of camera path in each view.
     pub seconds_per_view: f64,
+    /// Measure with the floating glass panels (`--glass`, `?glass`; P5).
+    pub glass: bool,
 }
 
 impl Default for BenchOptions {
@@ -33,6 +35,7 @@ impl Default for BenchOptions {
         Self {
             stitches: bench_design::STITCHES,
             seconds_per_view: 5.0,
+            glass: false,
         }
     }
 }
@@ -246,6 +249,7 @@ mod tests {
         let options = BenchOptions {
             stitches: 50_000,
             seconds_per_view: 0.2,
+            glass: false,
         };
         let mut run = BenchRun::new(options);
         let mut lines = Vec::new();
@@ -279,6 +283,7 @@ mod tests {
         let options = BenchOptions {
             stitches: 100,
             seconds_per_view: 0.2,
+            glass: false,
         };
         let mut run = BenchRun::new(options);
         // Start, then warm-up frames, then measured frames until the end of the

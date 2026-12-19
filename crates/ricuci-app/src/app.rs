@@ -52,6 +52,7 @@ impl StartOptions {
     /// - `--dev` turns development mode on;
     /// - `--bench` measures the frame rate, optionally of the file that
     ///   follows it when that argument does not start with `--`;
+    /// - `--glass` measures with the floating glass panels;
     /// - the first free argument is the file to open.
     #[must_use]
     ///
@@ -65,12 +66,14 @@ impl StartOptions {
         let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
         let is_flag = |arg: &std::ffi::OsString| arg.to_str().is_some_and(|a| a.starts_with("--"));
         let mut options = Self::default();
+        let mut glass = false;
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
             match arg.to_str() {
                 Some("--smoke") => options.smoke_frames = Some(RicuciApp::SMOKE_FRAMES),
                 Some("--dev") => options.dev = true,
+                Some("--glass") => glass = true,
                 Some("--bench") => {
                     options.bench = Some(BenchOptions::default());
                     if let Some(next) = args.get(i + 1)
@@ -89,18 +92,24 @@ impl StartOptions {
             }
             i += 1;
         }
+        if let Some(bench) = options.bench.as_mut() {
+            bench.glass = glass;
+        }
         options
     }
 
-    /// Parses the query string of the browser URL (`?dev&bench&gl`); `gl` is
-    /// returned by [`parse_query`] and stays out of [`StartOptions`].
+    /// Parses the query string of the browser URL (`?dev&bench&glass&gl`);
+    /// `gl` is returned by [`parse_query`] and stays out of [`StartOptions`].
     #[must_use]
     pub fn from_query(search: &str) -> Self {
         let query = parse_query(search);
         Self {
             smoke_frames: None,
             dev: query.dev,
-            bench: query.bench.then(BenchOptions::default),
+            bench: query.bench.then(|| BenchOptions {
+                glass: query.glass,
+                ..BenchOptions::default()
+            }),
             open_path: None,
         }
     }
@@ -113,6 +122,8 @@ pub struct QueryOptions {
     pub dev: bool,
     /// Frame-rate measurement (`?bench`).
     pub bench: bool,
+    /// Measure with the floating glass panels (`?glass`).
+    pub glass: bool,
     /// Use only the WebGL backend (`?gl`).
     pub gl: bool,
 }
@@ -126,6 +137,7 @@ pub fn parse_query(search: &str) -> QueryOptions {
         match part.trim() {
             "dev" => query.dev = true,
             "bench" => query.bench = true,
+            "glass" => query.glass = true,
             "gl" => query.gl = true,
             _ => {}
         }
@@ -225,6 +237,10 @@ impl RicuciApp {
                     })
             })
             .unwrap_or_default();
+        let mut editor = editor;
+        if options.bench.as_ref().is_some_and(|b| b.glass) {
+            editor.panels = crate::editor::PanelStyle::Floating;
+        }
         canvas.bench = options.bench.clone().map(BenchRun::new);
         #[allow(unused_mut)]
         let mut app = Self {
@@ -374,7 +390,8 @@ impl RicuciApp {
                 let scene = Scene {
                     dev: self.dev,
                     cpu_s: self.cpu_s,
-                    ..Scene::default()
+                    glass: self.editor.panels == crate::editor::PanelStyle::Floating,
+                    playhead: None,
                 };
                 let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
                 self.viewport = output.viewport;
@@ -940,10 +957,11 @@ mod tests {
     fn the_query_string_gives_the_browser_flags() {
         assert_eq!(parse_query(""), QueryOptions::default());
         assert_eq!(
-            parse_query("?dev&bench&gl"),
+            parse_query("?dev&bench&gl&glass"),
             QueryOptions {
                 dev: true,
                 bench: true,
+                glass: true,
                 gl: true,
             }
         );
@@ -952,6 +970,7 @@ mod tests {
             QueryOptions {
                 dev: false,
                 bench: true,
+                glass: false,
                 gl: false,
             }
         );
@@ -960,6 +979,7 @@ mod tests {
             QueryOptions {
                 dev: false,
                 bench: false,
+                glass: false,
                 gl: true,
             }
         );

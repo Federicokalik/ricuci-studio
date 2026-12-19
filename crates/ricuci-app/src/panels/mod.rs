@@ -4,7 +4,10 @@
 //! and Sequenza), Trama slot and status bar, in the docked and in the floating
 //! layout.
 //!
-//! The P5 slice S writes the panels here; [`glass`] is the backdrop of the
-//! floating panels (slice R).
+//! The P5 slice S writes the layout and the panels here; [`glass`] is the
+//! backdrop of the floating panels (slice R); [`properties`] and [`sequence`]
+//! are the two tabs of the right panel (slice P).
 
 pub mod glass;
+pub mod properties;
+pub mod sequence;
