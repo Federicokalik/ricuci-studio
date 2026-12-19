@@ -6,8 +6,8 @@ use crate::{
     ties, zones,
 };
 use ricuci_geom::{
-    Area, FillRule, bounds, divide_segment, flatten, horizontal_intersections, inset_polygon,
-    is_convex, offset, rotate_closed, signed_area, sin_cos_deg,
+    Vertex, bounds, divide_segment, flatten, horizontal_intersections, inset_polygon, is_convex,
+    rotate_closed, signed_area, sin_cos_deg,
 };
 
 #[derive(Clone, Copy)]
@@ -95,76 +95,158 @@ fn sew_rows(out: &mut Vec<ModelPoint>, scan: &[Row], pitch: f64, freq: f64, sin:
     }
 }
 
-fn zone_inset(
-    zone: &[zones::Row],
-    p: &FillParams,
-    origin: Vec2,
-    sin: f64,
-    cos: f64,
-) -> Result<Area, StitchError> {
-    let points: Vec<_> = zone
-        .iter()
-        .map(|r| Vec2::new(r.left, r.y))
-        .chain(zone.iter().rev().map(|r| Vec2::new(r.right, r.y)))
-        .map(|point| point.rotated(sin, cos) + origin)
-        .collect();
-    let area = Area::from_rings(&[points], FillRule::EvenOdd).map_err(|_| StitchError::TooLarge)?;
-    offset(&area, -p.underlay_inset, 2.0).map_err(|_| StitchError::TooLarge)
+/// Inset of a zone by `inset` (ADR 0017, point 5: the underlay of a zone
+/// on its shrunk contour), as closed contours in the region frame.
+///
+/// A row keeps the part where a disc of radius `inset` centred on it stays
+/// within the rows less than `inset` above and below, and within the first
+/// and the last row. Runs of at least two rows with overlapping parts are the
+/// pieces. The work is linear in the rows: the boolean offset of the whole
+/// zone grows faster than linearly with its vertices.
+fn zone_inset(zone: &[zones::Row], inset: f64, sin: f64, cos: f64) -> Vec<Vec<Vec2>> {
+    let (Some(first), Some(last)) = (zone.first(), zone.last()) else {
+        return Vec::new();
+    };
+    let mut pieces = Vec::new();
+    let mut run: Vec<(f64, f64, f64)> = Vec::new();
+    let mut low = 0;
+    for k in 0..=zone.len() {
+        let part = zone.get(k).and_then(|row| {
+            let y = row.y;
+            if y - inset < first.y || y + inset > last.y {
+                return None;
+            }
+            while zone[low].y < y - inset {
+                low += 1;
+            }
+            let (mut left, mut right) = (f64::NEG_INFINITY, f64::INFINITY);
+            for other in zone[low..].iter().take_while(|other| other.y <= y + inset) {
+                let dy = other.y - y;
+                let half = (inset * inset - dy * dy).max(0.0).sqrt();
+                left = left.max(other.left + half);
+                right = right.min(other.right - half);
+            }
+            (left < right).then_some((y, left, right))
+        });
+        match part {
+            Some(part)
+                if run
+                    .last()
+                    .is_none_or(|&(_, l, r)| part.1 <= r && l <= part.2) =>
+            {
+                run.push(part);
+            }
+            _ => {
+                if run.len() >= 2 {
+                    pieces.push(inset_contour(&run, sin, cos));
+                }
+                run.clear();
+                run.extend(part);
+            }
+        }
+    }
+    pieces
 }
 
+/// Contour of a run of row parts: up the left ends, down the right ends,
+/// with a chord fit within 0.02 mm. Not closed.
+fn inset_contour(run: &[(f64, f64, f64)], sin: f64, cos: f64) -> Vec<Vec2> {
+    let mut vertices: Vec<Vertex> = run
+        .iter()
+        .map(|&(y, left, _)| Vec2::new(left, y))
+        .chain(run.iter().rev().map(|&(y, _, right)| Vec2::new(right, y)))
+        .map(|point| Vertex { point, node: false })
+        .collect();
+    let count = run.len();
+    for corner in [0, count - 1, count, 2 * count - 1] {
+        if let Some(vertex) = vertices.get_mut(corner) {
+            vertex.node = true;
+        }
+    }
+    ricuci_geom::reduce_vertices(&mut vertices, 0.02);
+    vertices
+        .iter()
+        .filter(|vertex| vertex.node)
+        .map(|vertex| vertex.point.rotated(sin, cos))
+        .collect()
+}
+
+/// A zone that is not sewn yet: the travel of its underlay runs inside it.
+struct Inside<'a> {
+    rings: &'a [zones::Ring],
+    zone: &'a [zones::Row],
+    sin: f64,
+    cos: f64,
+}
+
+impl Inside<'_> {
+    /// Travel between two points of the region frame: the shortest path
+    /// through the zone, in stitches up to 2.5 mm.
+    fn travel(
+        &self,
+        out: &mut Vec<ModelPoint>,
+        budget: &mut zones::Budget,
+        from: Vec2,
+        to: Vec2,
+    ) -> Result<(), StitchError> {
+        let (sin, cos) = (self.sin, self.cos);
+        let path = zones::funnel(
+            self.rings,
+            self.zone,
+            from.rotated(-sin, cos),
+            to.rotated(-sin, cos),
+            budget,
+        )?;
+        for w in path.windows(2) {
+            for point in divide_segment(w[0], w[1], 2.5) {
+                push(out, point.rotated(sin, cos), false);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Underlay of one zone, from its starting corner back to it. Every travel
+/// stays inside the zone, whose rows come next.
 fn sew_zone_underlay(
     out: &mut Vec<ModelPoint>,
-    rings: &[Vec<Vec2>],
-    zone: &[zones::Row],
+    inside: &Inside<'_>,
     p: &FillParams,
-    origin: Vec2,
-    current: &mut Vec2,
+    corner: Vec2,
+    budget: &mut zones::Budget,
 ) -> Result<(), StitchError> {
-    if zone.len() < 2 {
-        return Ok(());
-    }
-    let (sin, cos) = sin_cos_deg(p.angle_deg);
-    let inset = zone_inset(zone, p, origin, sin, cos)?;
-    for piece in inset.pieces {
-        let mut contour: Vec<_> = piece.outer.iter().map(|point| *point - origin).collect();
+    let (sin, cos) = (inside.sin, inside.cos);
+    let zone = inside.zone;
+    let mut current = corner;
+    for mut contour in zone_inset(zone, p.underlay_inset, sin, cos) {
         if contour.len() < 3 {
             continue;
         }
+        // The contour starts at its vertex nearest to the current point.
+        let nearest = (0..contour.len())
+            .min_by(|&a, &b| {
+                (contour[a] - current)
+                    .length_squared()
+                    .total_cmp(&(contour[b] - current).length_squared())
+                    .then(a.cmp(&b))
+            })
+            .unwrap_or(0);
+        contour.rotate_left(nearest);
         contour.push(contour[0]);
-        for point in zones::travel(rings, *current, contour[0]).ok_or(StitchError::EmptyGeometry)? {
-            push(out, point, false);
-        }
+        inside.travel(out, budget, current, contour[0])?;
         for edge in contour.windows(2) {
             segment(out, edge[0], edge[1], 2.5);
         }
-        *current = contour[0];
+        current = contour[0];
         let (s, c) = sin_cos_deg(p.angle_deg + 90.0);
         let outer: Vec<_> = contour.iter().map(|v| v.rotated(-s, c)).collect();
-        let holes: Vec<Vec<Vec2>> = piece
-            .holes
-            .iter()
-            .map(|hole| {
-                let mut ring: Vec<_> = hole
-                    .iter()
-                    .map(|point| (*point - origin).rotated(-s, c))
-                    .collect();
-                if let Some(first) = ring.first().copied() {
-                    ring.push(first);
-                }
-                ring
-            })
-            .collect();
-        let scans = zones::decompose(&outer, &holes, p.underlay_spacing, 0.0)?;
+        let scans = zones::decompose(&outer, &[], p.underlay_spacing, 0.0)?;
         for scan in scans {
             for (i, row) in scan.iter().enumerate() {
                 let forward = i % 2 == 0;
                 let start =
                     Vec2::new(if forward { row.left } else { row.right }, row.y).rotated(s, c);
-                for point in
-                    zones::travel(rings, *current, start).ok_or(StitchError::EmptyGeometry)?
-                {
-                    push(out, point, false);
-                }
+                inside.travel(out, budget, current, start)?;
                 let row = Row {
                     y: row.y,
                     left: row.left,
@@ -179,110 +261,154 @@ fn sew_zone_underlay(
                         push(out, point.rotated(s, c), false);
                     }
                 }
-                *current = out.last().map_or(start, |point| point.point);
+                current = out.last().map_or(start, |point| point.point);
                 if out.len() > crate::MAX_STITCHES as usize {
                     return Err(StitchError::TooLarge);
                 }
             }
         }
     }
+    inside.travel(out, budget, current, corner)?;
     Ok(())
 }
 
+/// Rows of one zone from its starting corner, turning along the ring
+/// between two rows. Returns the end of the last row, in the frame of the
+/// rows.
+fn sew_zone_rows(
+    out: &mut Vec<ModelPoint>,
+    layout: &zones::Layout,
+    zone: &[zones::Row],
+    corner: usize,
+    p: &FillParams,
+) -> Result<Vec2, StitchError> {
+    let (sin, cos) = (layout.sin, layout.cos);
+    let count = zone.len();
+    let reverse = corner >= 2;
+    let start_left = corner.is_multiple_of(2);
+    let mut end: Option<(zones::Anchor, Vec2)> = None;
+    for i in 0..count {
+        let row = zone[if reverse { count - 1 - i } else { i }];
+        let forward = (i % 2 == 0) == start_left;
+        let (start_at, start) = if forward {
+            (row.left_at, Vec2::new(row.left, row.y))
+        } else {
+            (row.right_at, Vec2::new(row.right, row.y))
+        };
+        if let Some((at, point)) = end {
+            let mut previous = point;
+            for next in zones::along_ring(&layout.rings, at, point, start_at, start) {
+                for q in divide_segment(previous, next, 2.5) {
+                    push(out, q.rotated(sin, cos), false);
+                }
+                previous = next;
+            }
+        }
+        if p.pull_comp > 0.0 {
+            let x = if forward {
+                row.left - p.pull_comp
+            } else {
+                row.right + p.pull_comp
+            };
+            push(out, Vec2::new(x, row.y).rotated(sin, cos), false);
+        }
+        let wide = Row {
+            y: row.y,
+            left: row.left - p.pull_comp,
+            right: row.right + p.pull_comp,
+            index: row.index,
+        };
+        for point in row_points(wide, p.pitch, p.frequency, forward, true) {
+            push(out, point.rotated(sin, cos), false);
+        }
+        if p.pull_comp > 0.0 {
+            let x = if forward {
+                wide.right - p.pull_comp
+            } else {
+                wide.left + p.pull_comp
+            };
+            push(out, Vec2::new(x, row.y).rotated(sin, cos), false);
+        }
+        end = Some(if forward {
+            (row.right_at, Vec2::new(row.right, row.y))
+        } else {
+            (row.left_at, Vec2::new(row.left, row.y))
+        });
+        if out.len() > crate::MAX_STITCHES as usize {
+            return Err(StitchError::TooLarge);
+        }
+    }
+    end.map(|(_, point)| point)
+        .ok_or(StitchError::EmptyGeometry)
+}
+
+/// Fill in zones (ADR 0017, point 5): each zone in the order of the plan,
+/// with its underlay, then its rows. The object ends where the last row
+/// ends: a travel back to the entry would cross sewn zones.
 fn generate_zones(
     region: &Region,
     p: &FillParams,
     origin: Vec2,
     poly: &[Vec2],
 ) -> Result<Vec<StitchPoint>, StitchError> {
-    let mut rings = vec![poly.to_vec()];
+    let mut holes = Vec::with_capacity(region.holes.len());
     for hole in &region.holes {
         let local = hole.map(|v| v - origin);
         let vertices = flatten(&local, 0.01).ok_or(StitchError::EmptyGeometry)?;
-        rings.push(vertices.into_iter().map(|v| v.point).collect());
+        holes.push(vertices.into_iter().map(|v| v.point).collect::<Vec<_>>());
     }
-    let (sin, cos) = sin_cos_deg(p.angle_deg);
-    let rotated: Vec<Vec<Vec2>> = rings
-        .iter()
-        .map(|ring| ring.iter().map(|v| v.rotated(-sin, cos)).collect())
-        .collect();
-    let mut remaining = zones::decompose(&rotated[0], &rotated[1..], 1.0 / p.density, 0.0)?;
-    if remaining.is_empty() {
-        return Err(StitchError::EmptyGeometry);
-    }
-    let (edge, entry) = ties::entry(poly).ok_or(StitchError::EmptyGeometry)?;
-    let direction = (poly[edge + 1] - entry)
-        .normalized()
-        .unwrap_or(Vec2::new(1.0, 0.0));
+    let mut layout = zones::layout(
+        poly,
+        &holes,
+        p.angle_deg,
+        1.0 / p.density,
+        zones::TRAVEL_BUDGET,
+    )?;
+    let mut budget = std::mem::replace(&mut layout.budget, zones::Budget::new(0));
+    let (sin, cos) = (layout.sin, layout.cos);
+    let entry = layout.entry;
     let mut out = vec![ModelPoint {
         point: entry,
         kind: Kind::Jump,
         tie: false,
     }];
     push(&mut out, entry, false);
-    for point in ties::start(entry, direction, false) {
+    for point in ties::start(entry, layout.entry_direction, false) {
         push(&mut out, point, true);
     }
-    let mut current = entry;
-    while !remaining.is_empty() {
-        let selected = remaining
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let a = Vec2::new(a[0].left, a[0].y).rotated(sin, cos);
-                let b = Vec2::new(b[0].left, b[0].y).rotated(sin, cos);
-                current.distance(a).total_cmp(&current.distance(b))
-            })
-            .map(|(i, _)| i)
-            .ok_or(StitchError::EmptyGeometry)?;
-        let zone = remaining.remove(selected);
-        if p.underlay {
-            sew_zone_underlay(&mut out, &rings, &zone, p, origin, &mut current)?;
-        }
-        for (i, row) in zone.iter().enumerate() {
-            let forward = i % 2 == 0;
-            let start =
-                Vec2::new(if forward { row.left } else { row.right }, row.y).rotated(sin, cos);
-            let path = zones::travel(&rings, current, start).ok_or(StitchError::EmptyGeometry)?;
-            for point in path {
-                push(&mut out, point, false);
-            }
-            if p.pull_comp > 0.0 {
-                let x = if forward {
-                    row.left - p.pull_comp
-                } else {
-                    row.right + p.pull_comp
-                };
-                push(&mut out, Vec2::new(x, row.y).rotated(sin, cos), false);
-            }
-            let row = Row {
-                y: row.y,
-                left: row.left - p.pull_comp,
-                right: row.right + p.pull_comp,
-                index: row.index,
-            };
-            for point in row_points(row, p.pitch, p.frequency, forward, true) {
+    let mut current = entry.rotated(-sin, cos);
+    for step in &layout.steps {
+        for &next in &step.travel {
+            for point in divide_segment(current, next, 2.5) {
                 push(&mut out, point.rotated(sin, cos), false);
             }
-            if p.pull_comp > 0.0 {
-                let x = if forward {
-                    row.right - p.pull_comp
-                } else {
-                    row.left + p.pull_comp
-                };
-                push(&mut out, Vec2::new(x, row.y).rotated(sin, cos), false);
-            }
-            current = out.last().map_or(start, |point| point.point);
-            if out.len() > crate::MAX_STITCHES as usize {
-                return Err(StitchError::TooLarge);
-            }
+            current = next;
         }
+        if out.len() > crate::MAX_STITCHES as usize {
+            return Err(StitchError::TooLarge);
+        }
+        let zone = &layout.zones[step.zone];
+        if p.underlay {
+            let inside = Inside {
+                rings: &layout.rings,
+                zone,
+                sin,
+                cos,
+            };
+            sew_zone_underlay(&mut out, &inside, p, current.rotated(sin, cos), &mut budget)?;
+        }
+        current = sew_zone_rows(&mut out, &layout, zone, step.corner, p)?;
     }
-    let path = zones::travel(&rings, current, entry).ok_or(StitchError::EmptyGeometry)?;
-    for point in path {
-        push(&mut out, point, false);
-    }
-    for point in ties::end(entry, direction, 0.2) {
+    let last = out.last().map_or(entry, |point| point.point);
+    let before = out
+        .iter()
+        .rev()
+        .map(|point| point.point)
+        .find(|&point| point != last);
+    let direction = before
+        .and_then(|before| (last - before).normalized())
+        .unwrap_or(layout.entry_direction);
+    for point in ties::end(last, direction, 0.2) {
         push(&mut out, point, true);
     }
     for point in &mut out {
