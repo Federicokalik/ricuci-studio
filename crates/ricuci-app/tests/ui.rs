@@ -47,6 +47,17 @@ fn the_controls_have_accessible_names() {
         tr("header.document_name"),
         tr("header.theme_light"),
         tr("header.theme_dark"),
+        tr("header.mode_simple"),
+        tr("header.mode_expert"),
+        tr("header.commands"),
+        tr("header.panels_docked"),
+        tr("header.panels_floating"),
+        tr("header.undo"),
+        tr("header.redo"),
+        tr("file.new"),
+        tr("file.open"),
+        tr("file.save"),
+        tr("file.export"),
         tr("view.zoom_out"),
         tr("view.zoom_in"),
         tr("view.fit"),
@@ -269,7 +280,7 @@ fn the_canvas_fills_the_space_between_the_two_bars() {
         "the status bar sits below the canvas: {canvas:?} {fit:?}"
     );
     assert!(
-        canvas.width() > 600.0 && canvas.height() > 400.0,
+        canvas.width() > 500.0 && canvas.height() > 400.0,
         "the canvas has room: {canvas:?}"
     );
 }

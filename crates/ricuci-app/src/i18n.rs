@@ -97,11 +97,34 @@ pub fn tr(key: &'static str) -> &'static str {
 }
 
 /// Returns the text for `key`, with each `{name}` replaced by its value.
+///
+/// The substitution is a single pass over the template: a value that contains
+/// `{other}` stays as it is.
 #[must_use]
 pub fn tr_args(key: &'static str, args: &[(&str, &str)]) -> String {
-    args.iter().fold(tr(key).to_owned(), |text, (name, value)| {
-        text.replace(&format!("{{{name}}}"), value)
-    })
+    let template = tr(key);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            let name = &after[..close];
+            if let Some((_, value)) = args.iter().find(|(key, _)| *key == name) {
+                out.push_str(value);
+            } else {
+                out.push('{');
+                out.push_str(name);
+                out.push('}');
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push('{');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Every key with its text, in key order.
@@ -141,5 +164,28 @@ mod tests {
     #[test]
     fn shipped_catalogue_parses() {
         assert!(parse_catalog(IT_TOML).is_ok());
+    }
+
+    #[test]
+    fn a_value_with_placeholders_is_not_expanded_again() {
+        let text = tr_args(
+            "message.opened",
+            &[
+                ("file", "{stitches}.pes"),
+                ("stitches", "12"),
+                ("colors", "1"),
+            ],
+        );
+        assert!(text.contains("{stitches}.pes"), "{text}");
+        assert!(text.ends_with("12 punti, 1 colori."), "{text}");
+    }
+
+    #[test]
+    fn unknown_placeholders_stay_as_they_are() {
+        assert_eq!(
+            tr_args("status.zoom", &[]),
+            "{value} %",
+            "an argument list without the value keeps the placeholder"
+        );
     }
 }
