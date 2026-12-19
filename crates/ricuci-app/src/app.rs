@@ -13,6 +13,7 @@ use eframe::egui::{
     Order, Pos2, Rect, RichText, Role, Sense, Stroke, Vec2,
 };
 use eframe::egui_wgpu::RenderState;
+use ricuci_doc::auto::AutoEffect;
 use ricuci_doc::native::{self, NativeError, SaveMeta};
 use ricuci_doc::{Command, CommandKind, Object};
 use ricuci_formats::{Format, ReadError, UnsupportedReason, WRITABLE, WarningCode, WriteError};
@@ -23,6 +24,7 @@ use crate::bench_design;
 use crate::camera::ZOOM_STEP;
 use crate::canvas::{self, CanvasState, Scene};
 use crate::document::{self, OpenError};
+use crate::editor::tools::AddNotice;
 use crate::editor::{Editor, Mode, PanelStyle, Tool};
 use crate::files::{self, FileError, FileEvent, FileFailure, Files};
 use crate::fonts;
@@ -157,6 +159,13 @@ pub fn parse_query(search: &str) -> QueryOptions {
     query
 }
 
+/// An action a message at the bottom of the canvas offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageAction {
+    /// Undo the step that showed the message.
+    Undo,
+}
+
 /// A message shown at the bottom of the canvas.
 #[derive(Debug, Clone)]
 struct MessageState {
@@ -164,6 +173,7 @@ struct MessageState {
     warnings: Vec<String>,
     error: bool,
     shown_at: Option<f64>,
+    action: Option<MessageAction>,
 }
 
 impl MessageState {
@@ -173,11 +183,23 @@ impl MessageState {
             warnings,
             error,
             shown_at: None,
+            action: None,
+        }
+    }
+
+    /// A message that offers «Annulla» and stays until it is used or closed.
+    fn undo(text: String) -> Self {
+        Self {
+            text,
+            warnings: Vec::new(),
+            error: false,
+            shown_at: None,
+            action: Some(MessageAction::Undo),
         }
     }
 
     fn persistent(&self) -> bool {
-        self.error || !self.warnings.is_empty()
+        self.error || !self.warnings.is_empty() || self.action.is_some()
     }
 }
 
@@ -552,7 +574,10 @@ impl RicuciApp {
 
     pub(crate) fn execute_command(&mut self, command: Command, kind: CommandKind) -> bool {
         match self.editor.execute_as(command, kind) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.clear_undo_notice();
+                true
+            }
             Err(err) => {
                 log::error!("command failed: {err}");
                 self.message = Some(MessageState::new(
@@ -750,6 +775,53 @@ impl RicuciApp {
         if output.toggle_density {
             self.toggle_density_map();
         }
+        if let Some(notice) = self.canvas.tools.take_notice() {
+            self.show_add_notice(notice);
+        }
+    }
+
+    /// Dismisses the notice with its «Annulla», if it is shown.
+    pub(crate) fn clear_undo_notice(&mut self) {
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| message.action.is_some())
+        {
+            self.message = None;
+        }
+    }
+
+    /// Shows the notice of an automatic hole or merge; its «Annulla» undoes
+    /// the addition.
+    fn show_add_notice(&mut self, notice: AddNotice) {
+        let text = match notice.effect {
+            AutoEffect::Holes { under } => {
+                let names = under
+                    .iter()
+                    .filter_map(|id| self.editor.document().object(*id))
+                    .map(|object| format!("\u{ab}{}\u{bb}", object.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let overlap = format::number(self.editor.document().settings.overlap_mm, 1);
+                tr_args(
+                    "message.auto_holes",
+                    &[("names", &names), ("overlap", &overlap)],
+                )
+            }
+            AutoEffect::Merged { into } => {
+                let name = self
+                    .editor
+                    .document()
+                    .object(into)
+                    .map_or_else(String::new, |object| object.name.clone());
+                tr_args("message.auto_merge", &[("name", &name)])
+            }
+            AutoEffect::None => {
+                self.clear_undo_notice();
+                return;
+            }
+        };
+        self.message = Some(MessageState::undo(text));
     }
 
     fn show_docked(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1091,6 +1163,7 @@ impl RicuciApp {
             return;
         }
         let mut close = false;
+        let mut undo = false;
         egui::Area::new(egui::Id::unique("status_message"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -1116,15 +1189,31 @@ impl RicuciApp {
                                         .extend(),
                                 );
                             }
-                            if message.persistent()
-                                && ui.add(theme::small_button(tr("message.close"))).clicked()
-                            {
-                                close = true;
+                            if message.persistent() {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if message.action == Some(MessageAction::Undo) {
+                                        let label = tr("header.undo");
+                                        if ui
+                                            .add(theme::small_button(label))
+                                            .accessible_name(label)
+                                            .clicked()
+                                        {
+                                            undo = true;
+                                        }
+                                    }
+                                    if ui.add(theme::small_button(tr("message.close"))).clicked() {
+                                        close = true;
+                                    }
+                                });
                             }
                         });
                     });
             });
-        if close {
+        if undo {
+            let _ = self.editor.undo();
+            self.message = None;
+        } else if close {
             self.message = None;
         }
     }
@@ -1457,6 +1546,9 @@ impl RicuciApp {
             }
             if i.consume_key(cmd, Key::D) {
                 actions_to_run.push(Action::Duplicate);
+            }
+            if i.consume_key(cmd, Key::J) {
+                actions_to_run.push(Action::Merge);
             }
             if i.consume_key(cmd, Key::C) {
                 actions_to_run.push(Action::Copy);

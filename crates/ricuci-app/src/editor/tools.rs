@@ -11,8 +11,10 @@
 use eframe::egui::{
     self, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Response, Ui,
 };
+use ricuci_doc::auto::AutoEffect;
 use ricuci_doc::{
-    Bounds, Command, CommandKind, NodePart, ObjectBody, ObjectId, TransformOp, Vec2 as ModelVec2,
+    Bounds, Command, CommandKind, Contour, Node, NodePart, ObjectBody, ObjectId, TransformOp,
+    Vec2 as ModelVec2,
 };
 
 use crate::camera::Camera;
@@ -128,6 +130,81 @@ pub(crate) struct PreviewResult {
     pub valid: bool,
 }
 
+/// A notice for the application after adding an object: the automatic hole
+/// or merge that `Editor::add_object` applied.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AddNotice {
+    /// What the addition did besides adding.
+    pub effect: AutoEffect,
+    /// The id of the object that was added (ignored in a merge).
+    pub added: ObjectId,
+}
+
+/// The shape a node drag edits: the main shape or one more contour.
+#[derive(Debug, Clone)]
+pub(crate) enum NodeEdit {
+    /// Nodes of the main shape and whether it is closed.
+    Main {
+        /// Nodes.
+        nodes: Vec<Node>,
+        /// Closed shape.
+        closed: bool,
+    },
+    /// More contours of a fill, with the contour being edited.
+    Contour {
+        /// All contours of the object.
+        contours: Vec<Contour>,
+        /// Index of the contour being edited.
+        index: usize,
+    },
+}
+
+impl NodeEdit {
+    /// `true` when it edits a more contour rather than the main shape.
+    #[must_use]
+    pub(crate) fn is_contour(&self) -> bool {
+        matches!(self, Self::Contour { .. })
+    }
+
+    /// Nodes of the edited shape.
+    #[must_use]
+    pub(crate) fn nodes(&self) -> &[Node] {
+        match self {
+            Self::Main { nodes, .. } => nodes,
+            Self::Contour { contours, index } => contours
+                .get(*index)
+                .map_or(&[], |contour| contour.shape.nodes.as_slice()),
+        }
+    }
+
+    /// A node of the edited shape.
+    pub(crate) fn node_mut(&mut self, index: usize) -> Option<&mut Node> {
+        match self {
+            Self::Main { nodes, .. } => nodes.get_mut(index),
+            Self::Contour {
+                contours,
+                index: ci,
+            } => contours.get_mut(*ci)?.shape.nodes.get_mut(index),
+        }
+    }
+
+    /// The command that applies the edited nodes to `id`.
+    #[must_use]
+    pub(crate) fn command(&self, id: ObjectId) -> Command {
+        match self {
+            Self::Main { nodes, closed } => Command::SetNodes {
+                id,
+                nodes: nodes.clone(),
+                closed: *closed,
+            },
+            Self::Contour { contours, .. } => Command::SetContours {
+                id,
+                contours: contours.clone(),
+            },
+        }
+    }
+}
+
 /// What one drag does.
 #[derive(Debug)]
 pub(crate) enum GestureKind {
@@ -157,13 +234,12 @@ pub(crate) enum GestureKind {
         start_angle: f64,
         current: ModelVec2,
     },
-    /// Moves one node of a shape.
+    /// Moves one node of a shape or of one of its more contours.
     NodeDrag {
         id: ObjectId,
         index: usize,
+        edit: NodeEdit,
         start_node: ModelVec2,
-        nodes: Vec<ricuci_doc::Node>,
-        closed: bool,
         start: ModelVec2,
         current: ModelVec2,
     },
@@ -173,8 +249,7 @@ pub(crate) enum GestureKind {
         index: usize,
         part: NodePart,
         base_handles: (ModelVec2, ModelVec2),
-        nodes: Vec<ricuci_doc::Node>,
-        closed: bool,
+        edit: NodeEdit,
         start: ModelVec2,
         current: ModelVec2,
     },
@@ -189,7 +264,13 @@ impl GestureKind {
             Self::Marquee { .. } => CommandKind::Edit,
             Self::Scale { .. } => CommandKind::Scale,
             Self::Rotate { .. } => CommandKind::Rotate,
-            Self::NodeDrag { .. } | Self::HandleDrag { .. } => CommandKind::EditNodes,
+            Self::NodeDrag { edit, .. } | Self::HandleDrag { edit, .. } => {
+                if edit.is_contour() {
+                    CommandKind::Contours
+                } else {
+                    CommandKind::EditNodes
+                }
+            }
         }
     }
 }
@@ -220,6 +301,16 @@ pub struct ToolState {
     pub(crate) measure_drag: Option<measure::Measure>,
     /// The object under the pointer, for the light outline.
     pub(crate) hover: Option<ObjectId>,
+    /// Notice of the last addition with automatic holes or merge, for the
+    /// application to show.
+    pub(crate) notice: Option<AddNotice>,
+}
+
+impl ToolState {
+    /// Consumes the notice of an automatic hole or merge, if any.
+    pub(crate) fn take_notice(&mut self) -> Option<AddNotice> {
+        self.notice.take()
+    }
 }
 
 /// Screen points to model millimetres.

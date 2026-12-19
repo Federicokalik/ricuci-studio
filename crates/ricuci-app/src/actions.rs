@@ -9,7 +9,8 @@
 //! the editor.
 
 use eframe::egui;
-use ricuci_doc::{Command, CommandKind, MirrorAxis, Object, TransformOp, Vec2};
+use ricuci_doc::auto::{self, Refusal};
+use ricuci_doc::{Command, CommandKind, Document, MirrorAxis, Object, ObjectId, TransformOp, Vec2};
 
 use crate::RicuciApp;
 use crate::camera::ZOOM_STEP;
@@ -17,6 +18,65 @@ use crate::editor::{Mode, PanelStyle, Tool};
 use crate::i18n::tr;
 use crate::panels::layout::{tool_key, tool_name};
 use crate::view::ViewMode;
+
+/// Why Unisci or Sottrai refused the selection, in a copyable form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefusalKind {
+    /// Wrong number of selected objects.
+    WrongCount,
+    /// An object is not a fill shape.
+    NotAFill,
+    /// A shape is open.
+    Open,
+    /// An object already has contours or knockouts.
+    HasContours,
+    /// The shapes do not overlap.
+    NoOverlap,
+    /// The geometry refused the operation.
+    Geometry,
+}
+
+impl RefusalKind {
+    /// Copies the kind of `refusal`.
+    #[must_use]
+    pub const fn of(refusal: &Refusal) -> Self {
+        match refusal {
+            Refusal::WrongCount => Self::WrongCount,
+            Refusal::NotAFill(_) => Self::NotAFill,
+            Refusal::Open(_) => Self::Open,
+            Refusal::HasContours(_) => Self::HasContours,
+            Refusal::NoOverlap => Self::NoOverlap,
+            Refusal::Geometry(_) => Self::Geometry,
+            _ => Self::Geometry,
+        }
+    }
+
+    /// Catalogue key of the reason.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::WrongCount => "command.reason_refusal_count",
+            Self::NotAFill => "command.reason_refusal_not_fill",
+            Self::Open => "command.reason_refusal_open",
+            Self::HasContours => "command.reason_refusal_has_contours",
+            Self::NoOverlap => "command.reason_refusal_no_overlap",
+            Self::Geometry => "command.reason_refusal_geometry",
+        }
+    }
+
+    /// Translated text of the reason.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::WrongCount => tr("command.reason_refusal_count"),
+            Self::NotAFill => tr("command.reason_refusal_not_fill"),
+            Self::Open => tr("command.reason_refusal_open"),
+            Self::HasContours => tr("command.reason_refusal_has_contours"),
+            Self::NoOverlap => tr("command.reason_refusal_no_overlap"),
+            Self::Geometry => tr("command.reason_refusal_geometry"),
+        }
+    }
+}
 
 /// Why an action is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,12 +93,14 @@ pub enum Disabled {
     EmptyDesign,
     /// The tool or action needs the Expert mode.
     ExpertOnly,
+    /// Unisci or Sottrai refused the selection.
+    Refusal(RefusalKind),
 }
 
 impl Disabled {
     /// Catalogue key of the reason.
     #[must_use]
-    pub const fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::NothingToUndo => "command.reason_nothing_to_undo",
             Self::NothingToRedo => "command.reason_nothing_to_redo",
@@ -46,6 +108,7 @@ impl Disabled {
             Self::EmptyClipboard => "command.reason_empty_clipboard",
             Self::EmptyDesign => "command.reason_empty_design",
             Self::ExpertOnly => "command.reason_expert_only",
+            Self::Refusal(kind) => kind.key(),
         }
     }
 
@@ -59,8 +122,36 @@ impl Disabled {
             Self::EmptyClipboard => tr("command.reason_empty_clipboard"),
             Self::EmptyDesign => tr("command.reason_empty_design"),
             Self::ExpertOnly => tr("command.reason_expert_only"),
+            Self::Refusal(kind) => kind.text(),
         }
     }
+}
+
+/// The command of Unisci on the selection `ids` of `doc`, or why it is off.
+///
+/// # Errors
+///
+/// The [`Disabled`] reason of the refusal.
+pub fn merge_from_selection(doc: &Document, ids: &[ObjectId]) -> Result<Command, Disabled> {
+    auto::merge_command(doc, ids).map_err(|r| Disabled::Refusal(RefusalKind::of(&r)))
+}
+
+/// The command of Sottrai on the selection `ids` of `doc` (the shape that
+/// sews later, above, becomes the hole of the one below), or why it is off.
+///
+/// # Errors
+///
+/// The [`Disabled`] reason of the refusal.
+pub fn subtract_from_selection(doc: &Document, ids: &[ObjectId]) -> Result<Command, Disabled> {
+    let [a, b] = ids else {
+        return Err(Disabled::Refusal(RefusalKind::WrongCount));
+    };
+    let command = match (doc.index_of(*a), doc.index_of(*b)) {
+        (Some(ia), Some(ib)) if ia > ib => auto::subtract_command(doc, *a, *b),
+        (Some(_), Some(_)) => auto::subtract_command(doc, *b, *a),
+        _ => auto::subtract_command(doc, *a, *b),
+    };
+    command.map_err(|r| Disabled::Refusal(RefusalKind::of(&r)))
 }
 
 /// One command of the application.
@@ -98,6 +189,10 @@ pub enum Action {
     MirrorVertical,
     /// Rotate the selection by 90°.
     Rotate90,
+    /// Join the selected fills into one (Expert).
+    Merge,
+    /// Cut the upper selected fill out of the lower one (Expert).
+    Subtract,
     /// Show a view of the stitches.
     View(ViewMode),
     /// Switch between Simple and Expert.
@@ -143,6 +238,8 @@ impl Action {
             Self::MirrorHorizontal,
             Self::MirrorVertical,
             Self::Rotate90,
+            Self::Merge,
+            Self::Subtract,
         ];
         actions.extend(ViewMode::ALL.into_iter().map(Self::View));
         actions.extend([
@@ -180,6 +277,8 @@ impl Action {
             Self::MirrorHorizontal => "command.mirror_horizontal",
             Self::MirrorVertical => "command.mirror_vertical",
             Self::Rotate90 => "command.rotate_90",
+            Self::Merge => "command.merge",
+            Self::Subtract => "command.subtract",
             Self::View(ViewMode::Realistic) => "command.view_realistic",
             Self::View(ViewMode::Stitches) => "command.view_stitches",
             Self::View(ViewMode::Outlines) => "command.view_outlines",
@@ -237,6 +336,8 @@ impl Action {
             Self::MirrorHorizontal => tr("command.mirror_horizontal").to_owned(),
             Self::MirrorVertical => tr("command.mirror_vertical").to_owned(),
             Self::Rotate90 => tr("command.rotate_90").to_owned(),
+            Self::Merge => tr("command.merge").to_owned(),
+            Self::Subtract => tr("command.subtract").to_owned(),
             Self::View(ViewMode::Realistic) => tr("command.view_realistic").to_owned(),
             Self::View(ViewMode::Stitches) => tr("command.view_stitches").to_owned(),
             Self::View(ViewMode::Outlines) => tr("command.view_outlines").to_owned(),
@@ -280,6 +381,7 @@ impl Action {
             Self::Copy => Some("Ctrl+C"),
             Self::Paste => Some("Ctrl+V"),
             Self::SelectAll => Some("Ctrl+A"),
+            Self::Merge => Some("Ctrl+J"),
             Self::View(ViewMode::Realistic) => Some("1"),
             Self::View(ViewMode::Stitches) => Some("2"),
             Self::View(ViewMode::Outlines) => Some("3"),
@@ -297,7 +399,17 @@ impl Action {
             | Self::Deselect
             | Self::MirrorHorizontal
             | Self::MirrorVertical
-            | Self::Rotate90 => None,
+            | Self::Rotate90
+            | Self::Subtract => None,
+        }
+    }
+
+    /// Tooltip of the command when it has one.
+    #[must_use]
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Subtract => Some(tr("command.subtract_hint")),
+            _ => None,
         }
     }
 
@@ -350,6 +462,21 @@ impl Action {
                     Err(Disabled::ExpertOnly)
                 }
             }
+            Self::Merge => {
+                if app.editor.mode != Mode::Expert {
+                    Err(Disabled::ExpertOnly)
+                } else {
+                    merge_from_selection(app.editor.document(), app.editor.selection()).map(|_| ())
+                }
+            }
+            Self::Subtract => {
+                if app.editor.mode != Mode::Expert {
+                    Err(Disabled::ExpertOnly)
+                } else {
+                    subtract_from_selection(app.editor.document(), app.editor.selection())
+                        .map(|_| ())
+                }
+            }
             Self::New
             | Self::Open
             | Self::Save
@@ -380,13 +507,27 @@ impl Action {
             Self::Export => app.export_menu_open = true,
             Self::Undo => {
                 let _ = app.editor.undo();
+                app.clear_undo_notice();
             }
             Self::Redo => {
                 let _ = app.editor.redo();
+                app.clear_undo_notice();
             }
             Self::Delete => {
                 let ids = app.editor.selection().to_vec();
                 app.execute_command(Command::RemoveObjects { ids }, CommandKind::Remove);
+            }
+            Self::Merge => {
+                let ids = app.editor.selection().to_vec();
+                if let Ok(command) = merge_from_selection(app.editor.document(), &ids) {
+                    app.execute_command(command, CommandKind::Merge);
+                }
+            }
+            Self::Subtract => {
+                let ids = app.editor.selection().to_vec();
+                if let Ok(command) = subtract_from_selection(app.editor.document(), &ids) {
+                    app.execute_command(command, CommandKind::Subtract);
+                }
             }
             Self::Duplicate => duplicate_selection(app),
             Self::Copy => {

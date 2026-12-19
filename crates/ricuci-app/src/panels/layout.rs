@@ -83,7 +83,7 @@ pub const fn tool_height(mode: Mode) -> f32 {
 
 /// Height of the tools in the floating card.
 #[must_use]
-pub fn tool_bar_height(mode: Mode, tool: Tool, _shape_kind: ShapeKind) -> f32 {
+pub fn tool_bar_height(mode: Mode, tool: Tool, shape_kind: ShapeKind) -> f32 {
     let count = Tool::ALL.iter().filter(|t| t.available_in(mode)).count() as f32;
     let button_h = tool_height(mode);
     let mut height = 2.0 * TOOLS_PADDING + count * button_h + (count - 1.0).max(0.0) * TOOL_GAP;
@@ -93,12 +93,12 @@ pub fn tool_bar_height(mode: Mode, tool: Tool, _shape_kind: ShapeKind) -> f32 {
     };
     match tool {
         Tool::Shapes => {
-            let shapes = ShapeKind::ALL.len() as f32;
-            height += OPTION_GAP
-                + shapes * option_h
-                + (shapes - 1.0) * TOOL_GAP
-                + OPTION_GAP
-                + SIDES_HEIGHT;
+            // The shapes sit in a grid of two columns.
+            let rows = ShapeKind::ALL.len().div_ceil(2) as f32;
+            height += OPTION_GAP + rows * option_h + (rows - 1.0) * TOOL_GAP;
+            if shape_kind == ShapeKind::Polygon {
+                height += OPTION_GAP + SIDES_HEIGHT;
+            }
         }
         Tool::Line | Tool::Column | Tool::Fill => {
             height += OPTION_GAP + option_h;
@@ -369,32 +369,41 @@ pub fn tool_bar(ui: &mut Ui, palette: &Palette, editor: &mut Editor) {
         }
         if editor.tool == Tool::Shapes {
             ui.add_space(OPTION_GAP - TOOL_GAP);
-            for kind in ShapeKind::ALL {
-                let label = shape_name(kind);
-                let caption = with_caption.then_some(label);
-                let response = icons::icon_button(
-                    ui,
-                    palette,
-                    shape_icon(kind),
-                    label,
-                    label,
-                    Vec2::new(width, option_height),
-                    editor.shape_kind == kind,
-                    caption,
-                );
-                if response.clicked() {
-                    editor.shape_kind = kind;
-                }
+            let gap = TOOL_GAP;
+            let cell_w = ((ui.available_width() - gap) / 2.0).max(16.0);
+            for row in ShapeKind::ALL.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &kind in row {
+                        let label = shape_name(kind);
+                        let caption = (with_caption && cell_w >= 56.0).then_some(label);
+                        let response = icons::icon_button(
+                            ui,
+                            palette,
+                            shape_icon(kind),
+                            label,
+                            label,
+                            Vec2::new(cell_w, option_height),
+                            editor.shape_kind == kind,
+                            caption,
+                        );
+                        if response.clicked() {
+                            editor.shape_kind = kind;
+                        }
+                    }
+                });
             }
-            ui.add_space(OPTION_GAP - TOOL_GAP);
-            let label = tr("tool.polygon_sides");
-            let response = ui
-                .add_sized(
-                    [width, SIDES_HEIGHT],
-                    egui::DragValue::new(&mut editor.polygon_sides).range(3..=12),
-                )
-                .on_hover_text(label);
-            response.accessible_name(label);
+            if editor.shape_kind == ShapeKind::Polygon {
+                ui.add_space(OPTION_GAP - TOOL_GAP);
+                let label = tr("tool.polygon_sides");
+                let response = ui
+                    .add_sized(
+                        [width, SIDES_HEIGHT],
+                        egui::DragValue::new(&mut editor.polygon_sides).range(3..=12),
+                    )
+                    .on_hover_text(label);
+                response.accessible_name(label);
+            }
         }
         if matches!(editor.tool, Tool::Line | Tool::Column | Tool::Fill) {
             ui.add_space(OPTION_GAP - TOOL_GAP);

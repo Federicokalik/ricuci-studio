@@ -15,9 +15,10 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Label, Layout, RichText, Ui};
 use ricuci_doc::{
     Bounds, Command, CommandKind, FillParams, NodeKind, ObjectBody, ObjectId, Quality,
-    RunningParams, SatinParams, StitchKind, StitchSpec, Thread, TransformOp, Vec2,
+    RunningParams, SatinParams, Shape, StitchKind, StitchSpec, Thread, TransformOp, Vec2,
 };
 
+use crate::actions;
 use crate::editor::{Editor, Mode, Tool};
 use crate::fonts;
 use crate::format;
@@ -223,6 +224,7 @@ fn selected_state(
         let mut shape_specs = Vec::new();
         let mut has_block = false;
         let mut any_open = false;
+        let mut has_contours = false;
         for id in selection {
             let Some(obj) = doc.object(*id) else {
                 continue;
@@ -230,11 +232,19 @@ fn selected_state(
             names.push(obj.name.clone());
             threads.push(obj.thread.clone());
             match &obj.body {
-                ObjectBody::Shape { shape, stitch, .. } => {
+                ObjectBody::Shape {
+                    shape,
+                    stitch,
+                    contours,
+                    ..
+                } => {
                     kinds.push(Some(stitch.kind()));
                     shape_specs.push((*id, *stitch));
                     if !shape.closed {
                         any_open = true;
+                    }
+                    if !contours.is_empty() {
+                        has_contours = true;
                     }
                 }
                 ObjectBody::StitchBlock { .. } => {
@@ -252,6 +262,7 @@ fn selected_state(
             shape_specs,
             has_block,
             any_open,
+            has_contours,
         }
     };
     if snapshot.names.is_empty() {
@@ -306,6 +317,14 @@ fn selected_state(
         &mut state.gesture,
     );
     show_meta(ui, p, editor, selection, common_kind, all_blocks, bounds);
+
+    // Unisci and Sottrai on a multiple selection (Expert).
+    if editor.mode == Mode::Expert && selection.len() > 1 {
+        show_boolean_actions(ui, p, editor, selection, &mut state.gesture);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(10.0);
+    }
 
     // Error boxes of the stitches.
     let mut errors = Vec::new();
@@ -498,6 +517,7 @@ struct DocSnapshot {
     shape_specs: Vec<(ObjectId, StitchSpec)>,
     has_block: bool,
     any_open: bool,
+    has_contours: bool,
 }
 
 fn show_name(
@@ -581,6 +601,72 @@ fn show_meta(
             .font(FontId::new(11.0, FontFamily::Monospace))
             .color(p.ink2),
     );
+}
+
+/// Unisci and Sottrai buttons on a multiple selection in the Expert mode,
+/// with the reason when they are off.
+fn show_boolean_actions(
+    ui: &mut Ui,
+    p: &Palette,
+    editor: &mut Editor,
+    selection: &[ObjectId],
+    gesture: &mut Gesture,
+) {
+    let merge = actions::merge_from_selection(editor.document(), selection);
+    let subtract = actions::subtract_from_selection(editor.document(), selection);
+    let width = ((ui.available_width() - 6.0) / 2.0).max(40.0);
+    let mut run_merge = false;
+    let mut run_subtract = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let merge_label = tr("command.merge");
+        let merge_enabled = merge.is_ok();
+        let response = ui
+            .add_enabled(
+                merge_enabled,
+                theme::small_button(merge_label)
+                    .min_size(egui::vec2(width, theme::SMALL_BUTTON_HEIGHT)),
+            )
+            .accessible_name(merge_label);
+        let response = if let Err(reason) = &merge {
+            response.on_disabled_hover_text(reason.text())
+        } else {
+            response
+        };
+        if response.clicked() && merge_enabled {
+            run_merge = true;
+        }
+
+        let subtract_label = tr("command.subtract");
+        let subtract_enabled = subtract.is_ok();
+        let response = ui
+            .add_enabled(
+                subtract_enabled,
+                theme::small_button(subtract_label)
+                    .min_size(egui::vec2(width, theme::SMALL_BUTTON_HEIGHT)),
+            )
+            .accessible_name(subtract_label);
+        let response = if let Err(reason) = &subtract {
+            response.on_disabled_hover_text(reason.text())
+        } else {
+            response.on_hover_text(tr("command.subtract_hint"))
+        };
+        if response.clicked() && subtract_enabled {
+            run_subtract = true;
+        }
+    });
+    if let Err(reason) = &merge {
+        widgets::muted_text(ui, p, reason.text());
+    }
+    if let Err(reason) = &subtract {
+        widgets::muted_text(ui, p, reason.text());
+    }
+    if run_merge && let Ok(command) = merge {
+        let _ = widgets::run_direct(editor, gesture, command, CommandKind::Merge);
+    }
+    if run_subtract && let Ok(command) = subtract {
+        let _ = widgets::run_direct(editor, gesture, command, CommandKind::Subtract);
+    }
 }
 
 fn geo_fields(bounds: Option<Bounds>, has_block: bool) -> [(GeoAxis, &'static str, f64, bool); 4] {
@@ -826,24 +912,23 @@ fn show_stitch_type(
         }
     });
     ui.add_space(4.0);
-    let blocks_disabled = snapshot.has_block;
-    let fill_disabled = blocks_disabled || snapshot.any_open;
-    let reason = if blocks_disabled {
-        Some(tr("props.stitch_block_reason"))
-    } else if snapshot.any_open {
-        Some(tr("props.fill_open_reason"))
-    } else {
-        None
-    };
     let width = ((ui.available_width() - 16.0) / 3.0).max(40.0);
+    let mut shown_reasons: Vec<&'static str> = Vec::new();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for kind in StitchKind::ALL {
-            let enabled = if kind == StitchKind::Fill {
-                !fill_disabled
+            let reason = if snapshot.has_block {
+                Some(tr("props.stitch_block_reason"))
             } else {
-                !blocks_disabled
+                match kind {
+                    StitchKind::Fill if snapshot.any_open => Some(tr("props.fill_open_reason")),
+                    StitchKind::Running | StitchKind::Satin if snapshot.has_contours => {
+                        Some(tr("props.contours_fill_only"))
+                    }
+                    _ => None,
+                }
             };
+            let enabled = reason.is_none();
             let selected = common_kind == Some(kind);
             let label = widgets::stitch_kind_name(kind);
             let icon = stitch_icon(kind);
@@ -864,6 +949,9 @@ fn show_stitch_type(
             let clicked = response.clicked();
             if !enabled && let Some(reason) = reason {
                 let _ = response.on_disabled_hover_text(reason);
+                if !shown_reasons.contains(&reason) {
+                    shown_reasons.push(reason);
+                }
             }
             if clicked && enabled && !selected {
                 let command = spec_batch(&snapshot.shape_specs, |spec, _| {
@@ -876,7 +964,7 @@ fn show_stitch_type(
             }
         }
     });
-    if let Some(reason) = reason {
+    for reason in shown_reasons {
         ui.add_space(2.0);
         widgets::muted_text(ui, p, reason);
     }
@@ -1215,6 +1303,50 @@ fn show_satin_expert(
             let _ = widgets::run_direct(editor, gesture, command, CommandKind::Stitch);
         }
     }
+    ui.add_space(6.0);
+    let split = common_field(specs, |spec| match spec {
+        StitchSpec::Satin(params) => Some(params.split_mm),
+        _ => None,
+    });
+    let split_on = matches!(split, Some(Some(_)));
+    let label = tr("props.split_long");
+    if widgets::switch_row(ui, p, label, split_on, true).clicked() {
+        let next = if split_on { None } else { Some(7.0) };
+        let command = spec_batch(specs, |spec, _| match spec {
+            StitchSpec::Satin(params) => StitchSpec::Satin(SatinParams {
+                split_mm: next,
+                ..params
+            }),
+            other => other,
+        });
+        if let Some(command) = command {
+            let _ = widgets::run_direct(editor, gesture, command, CommandKind::Stitch);
+        }
+    }
+    if split_on {
+        let value = split.and_then(|v| v);
+        spec_slider(
+            ui,
+            p,
+            editor,
+            gesture,
+            specs,
+            tr("props.split_over"),
+            value,
+            7.0,
+            1.0..=50.0,
+            0.1,
+            1,
+            tr("props.mm_unit"),
+            |spec, value| match spec {
+                StitchSpec::Satin(params) => StitchSpec::Satin(SatinParams {
+                    split_mm: Some(value),
+                    ..params
+                }),
+                other => other,
+            },
+        );
+    }
 }
 
 fn show_fill_expert(
@@ -1386,27 +1518,48 @@ fn show_fill_expert(
     });
 }
 
+/// The shape of `object` edited by a node: the main shape or contour
+/// `contour`.
+fn node_shape(object: &ricuci_doc::Object, contour: Option<usize>) -> Option<&Shape> {
+    let ObjectBody::Shape {
+        shape, contours, ..
+    } = &object.body
+    else {
+        return None;
+    };
+    match contour {
+        None => Some(shape),
+        Some(index) => contours.get(index).map(|contour| &contour.shape),
+    }
+}
+
 fn apply_node_kind(
     editor: &mut Editor,
     gesture: &mut Gesture,
     node_ref: crate::editor::NodeRef,
     value: u8,
 ) {
-    let command = {
+    let (command, kind) = {
         let doc = editor.document();
         let Some(obj) = doc.object(node_ref.object) else {
             return;
         };
-        let ObjectBody::Shape { shape, .. } = &obj.body else {
+        let ObjectBody::Shape {
+            shape, contours, ..
+        } = &obj.body
+        else {
             return;
         };
-        if node_ref.index >= shape.nodes.len() {
+        let Some(target) = node_shape(obj, node_ref.contour) else {
+            return;
+        };
+        if node_ref.index >= target.nodes.len() {
             return;
         }
         let new_kind = match value {
             0 => NodeKind::Auto,
             1 => {
-                let (handle_in, handle_out) = shape
+                let (handle_in, handle_out) = target
                     .handles(node_ref.index)
                     .unwrap_or((Vec2::ZERO, Vec2::ZERO));
                 NodeKind::Curve {
@@ -1416,15 +1569,31 @@ fn apply_node_kind(
             }
             _ => NodeKind::Corner,
         };
-        let mut nodes = shape.nodes.clone();
+        let mut nodes = target.nodes.clone();
         nodes[node_ref.index].kind = new_kind;
-        Command::SetNodes {
-            id: node_ref.object,
-            nodes,
-            closed: shape.closed,
+        match node_ref.contour {
+            None => (
+                Command::SetNodes {
+                    id: node_ref.object,
+                    nodes,
+                    closed: shape.closed,
+                },
+                CommandKind::EditNodes,
+            ),
+            Some(index) => {
+                let mut new_contours = contours.clone();
+                new_contours[index].shape.nodes = nodes;
+                (
+                    Command::SetContours {
+                        id: node_ref.object,
+                        contours: new_contours,
+                    },
+                    CommandKind::Contours,
+                )
+            }
         }
     };
-    let _ = widgets::run_direct(editor, gesture, command, CommandKind::EditNodes);
+    let _ = widgets::run_direct(editor, gesture, command, kind);
 }
 
 fn show_node(
@@ -1438,10 +1607,10 @@ fn show_node(
         let Some(obj) = editor.document().object(node_ref.object) else {
             return;
         };
-        let ObjectBody::Shape { shape, .. } = &obj.body else {
+        let Some(target) = node_shape(obj, node_ref.contour) else {
             return;
         };
-        let Some(node) = shape.nodes.get(node_ref.index) else {
+        let Some(node) = target.nodes.get(node_ref.index) else {
             return;
         };
         (node_ref.index, *node)

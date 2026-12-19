@@ -61,6 +61,8 @@ pub struct Entry {
     pub shortcut: Option<&'static str>,
     /// Translated reason, when the action is off.
     pub disabled: Option<&'static str>,
+    /// Tooltip of the command, if any.
+    pub hint: Option<&'static str>,
 }
 
 /// Builds the rows of the palette for `app`.
@@ -75,6 +77,7 @@ pub fn entries(app: &RicuciApp) -> Vec<Entry> {
                 label: action.label(app),
                 shortcut: action.shortcut(),
                 disabled,
+                hint: action.hint(),
             }
         })
         .collect()
@@ -238,6 +241,11 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, entries: &[Entry]) ->
                                 let response = ui
                                     .add_enabled(enabled, button)
                                     .accessible_name(&entry.label);
+                                let response = if let Some(hint) = entry.hint {
+                                    response.on_hover_text(hint)
+                                } else {
+                                    response
+                                };
                                 if response.clicked() {
                                     clicked = true;
                                 }

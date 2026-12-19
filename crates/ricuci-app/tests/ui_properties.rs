@@ -12,8 +12,8 @@ use ricuci_app::i18n::{tr, tr_args};
 use ricuci_app::threads;
 use ricuci_app::{RicuciApp, StartOptions};
 use ricuci_doc::{
-    Command, CommandKind, FillParams, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchKind,
-    StitchSpec, Thread, Vec2,
+    Command, CommandKind, Contour, ContourRole, FillParams, NodeKind, Object, ObjectBody, ObjectId,
+    Shape, StitchKind, StitchSpec, Thread, Vec2,
 };
 
 fn harness() -> Harness<'static, RicuciApp> {
@@ -742,4 +742,200 @@ fn expert_properties_of_every_stitch_kind_fit_in_the_panel() {
             canvas.x1
         );
     }
+}
+
+fn ring_object(name: &str, thread: Thread) -> Object {
+    Object {
+        id: ObjectId(0),
+        name: name.to_owned(),
+        thread: Some(thread),
+        body: ObjectBody::Shape {
+            shape: Shape::rect(Vec2::new(-20.0, -20.0), Vec2::new(20.0, 20.0)),
+            stitch: StitchSpec::default_for(StitchKind::Fill),
+            contours: vec![Contour {
+                shape: Shape::rect(Vec2::new(-8.0, -8.0), Vec2::new(8.0, 8.0)),
+                role: ContourRole::Cut,
+            }],
+            knockouts: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn satin_split_switch_turns_on_at_seven_millimetres_and_back_off() {
+    let mut harness = harness();
+    let id = add_object(
+        &mut harness,
+        shape_object(
+            "Colonna 1",
+            open_line(),
+            StitchSpec::default_for(StitchKind::Satin),
+            Some(threads::thread(0)),
+        ),
+    );
+    select(&mut harness, vec![id]);
+    switch_expert(&mut harness);
+
+    harness.get_by_label(tr("props.split_long")).click();
+    harness.run();
+    let (_, stitch) = shape_of(harness.state().editor(), id);
+    match stitch {
+        StitchSpec::Satin(params) => {
+            assert!(
+                approx(params.split_mm.unwrap_or(0.0), 7.0),
+                "{:?}",
+                params.split_mm
+            );
+        }
+        other => panic!("expected satin, got {other:?}"),
+    }
+    let editor = harness.state_mut().editor_mut();
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Stitch));
+    assert_eq!(editor.undo(), Some(CommandKind::Stitch));
+    let (_, stitch) = shape_of(harness.state().editor(), id);
+    match stitch {
+        StitchSpec::Satin(params) => assert_eq!(params.split_mm, None),
+        other => panic!("expected satin, got {other:?}"),
+    }
+    harness.run();
+
+    harness.get_by_label(tr("props.split_long")).click();
+    harness.run();
+    harness
+        .get_by_label(tr("props.split_over"))
+        .set_value_accesskit(10.0);
+    harness.run();
+    let (_, stitch) = shape_of(harness.state().editor(), id);
+    match stitch {
+        StitchSpec::Satin(params) => {
+            assert!(
+                approx(params.split_mm.unwrap_or(0.0), 10.0),
+                "{:?}",
+                params.split_mm
+            );
+        }
+        other => panic!("expected satin, got {other:?}"),
+    }
+    let editor = harness.state_mut().editor_mut();
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Stitch));
+    assert_eq!(editor.undo(), Some(CommandKind::Stitch));
+}
+
+#[test]
+fn stitch_types_are_off_on_an_object_with_contours() {
+    let mut harness = harness();
+    let id = add_object(&mut harness, ring_object("Anello 1", threads::thread(0)));
+    select(&mut harness, vec![id]);
+    switch_expert(&mut harness);
+
+    assert!(
+        harness
+            .get_by_label(tr("stitch.satin"))
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        harness
+            .get_by_label(tr("stitch.running"))
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        !harness
+            .get_by_label(tr("stitch.fill"))
+            .accesskit_node()
+            .is_disabled()
+    );
+    harness.get_by_label(tr("props.contours_fill_only"));
+}
+
+#[test]
+fn node_kind_changes_on_a_contour() {
+    let mut harness = harness();
+    let id = add_object(&mut harness, ring_object("Anello 1", threads::thread(0)));
+    select(&mut harness, vec![id]);
+    switch_expert(&mut harness);
+    harness.state_mut().editor_mut().tool = Tool::Nodes;
+    harness
+        .state_mut()
+        .editor_mut()
+        .set_selected_node(Some(NodeRef {
+            object: id,
+            contour: Some(0),
+            index: 0,
+        }));
+    harness.run();
+    harness.get_by_label(&tr_args("props.node", &[("index", "1")]));
+    harness.get_by_label(tr("props.node_auto")).click();
+    harness.run();
+
+    let ObjectBody::Shape { contours, .. } =
+        &harness.state().editor().document().object(id).unwrap().body
+    else {
+        panic!("expected a shape");
+    };
+    assert_eq!(contours[0].shape.nodes[0].kind, NodeKind::Auto);
+    let editor = harness.state_mut().editor_mut();
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Contours));
+    assert_eq!(editor.undo(), Some(CommandKind::Contours));
+    let ObjectBody::Shape { contours, .. } = &editor.document().object(id).unwrap().body else {
+        panic!("expected a shape");
+    };
+    assert_eq!(contours[0].shape.nodes[0].kind, NodeKind::Corner);
+}
+
+#[test]
+fn multiple_selection_shows_merge_and_subtract_buttons_in_expert() {
+    let mut harness = harness();
+    let a = add_object(
+        &mut harness,
+        shape_object(
+            "A",
+            rect((-20.0, -10.0), (0.0, 10.0)),
+            StitchSpec::default_for(StitchKind::Fill),
+            Some(threads::thread(0)),
+        ),
+    );
+    let b = add_object(
+        &mut harness,
+        shape_object(
+            "B",
+            rect((-10.0, -10.0), (10.0, 10.0)),
+            StitchSpec::default_for(StitchKind::Fill),
+            Some(threads::thread(1)),
+        ),
+    );
+    select(&mut harness, vec![a, b]);
+    assert!(harness.query_by_label(tr("command.merge")).is_none());
+    switch_expert(&mut harness);
+
+    let merge = harness.get_by_label(tr("command.merge"));
+    assert!(!merge.accesskit_node().is_disabled());
+    let subtract = harness.get_by_label(tr("command.subtract"));
+    assert!(!subtract.accesskit_node().is_disabled());
+
+    harness.get_by_label(tr("command.merge")).click();
+    harness.run();
+    assert_eq!(harness.state().editor().document().objects.len(), 1);
+    assert_eq!(
+        harness.state().editor().undo_kind(),
+        Some(CommandKind::Merge)
+    );
+    assert_eq!(
+        harness.state_mut().editor_mut().undo(),
+        Some(CommandKind::Merge)
+    );
+    harness.run();
+
+    select(&mut harness, vec![b, a]);
+    harness.get_by_label(tr("command.subtract")).click();
+    harness.run();
+    let editor = harness.state().editor();
+    assert_eq!(editor.document().objects.len(), 1);
+    let ObjectBody::Shape { contours, .. } = &editor.document().objects[0].body else {
+        panic!("expected a shape");
+    };
+    assert_eq!(contours.len(), 1);
+    assert_eq!(contours[0].role, ContourRole::Cut);
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Subtract));
 }
