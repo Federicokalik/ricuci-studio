@@ -3,7 +3,7 @@
 //! P5 DoD: a rectangle, an ellipse and a curve drawn from scratch export to
 //! PES and DST and read back with the same stitches (ADR 0013).
 //!
-//! The objects come from the same commands the tools give. «Same stitches»:
+//! The objects come from the same commands the tools give. Â«Same stitchesÂ»:
 //! the needle points (`Stitch` records) are the same, in the same order, and
 //! the colour changes are as many. DST splits long jumps into several records
 //! and has no trims of its own: jumps and trims are not compared.
@@ -90,7 +90,6 @@ fn colour_changes(design: &MachineDesign) -> usize {
 }
 
 #[test]
-#[ignore = "P5 D2"]
 fn drawn_shapes_export_to_pes_and_dst_and_read_back_the_same() {
     let doc = drawn();
     let output = doc.to_machine(&mut StitchCache::new());
@@ -118,7 +117,6 @@ fn drawn_shapes_export_to_pes_and_dst_and_read_back_the_same() {
 }
 
 #[test]
-#[ignore = "P5 D2"]
 fn the_export_of_the_drawn_shapes_is_deterministic() {
     let output = drawn().to_machine(&mut StitchCache::new());
     let mut bytes = Vec::new();
@@ -131,4 +129,4 @@ fn the_export_of_the_drawn_shapes_is_deterministic() {
 }
 
 /// Hash of the records of [`drawn`]; D2 writes the value.
-const EXPORT_HASH: u64 = 0;
+const EXPORT_HASH: u64 = 2_616_294_703_225_346_506;

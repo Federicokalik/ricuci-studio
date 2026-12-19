@@ -126,7 +126,6 @@ fn node_bits(doc: &Document) -> Vec<u64> {
 }
 
 #[test]
-#[ignore = "P5 D2"]
 fn save_then_open_gives_the_same_document() {
     let doc = sample();
     let bytes = native::save(&doc, &meta());
@@ -140,7 +139,6 @@ fn save_then_open_gives_the_same_document() {
 }
 
 #[test]
-#[ignore = "P5 D2"]
 fn the_envelope_is_checked() {
     let bytes = native::save(&sample(), &meta());
     let text = String::from_utf8(bytes).unwrap();
@@ -163,7 +161,6 @@ fn the_envelope_is_checked() {
 }
 
 #[test]
-#[ignore = "P5 D2"]
 fn untrusted_files_never_panic() {
     let bytes = native::save(&sample(), &meta());
     for end in 0..bytes.len() {
@@ -183,7 +180,6 @@ fn untrusted_files_never_panic() {
 }
 
 #[test]
-#[ignore = "P5 D2"]
 fn limits_and_ranges_are_enforced() {
     let text = String::from_utf8(native::save(&sample(), &meta())).unwrap();
     // A coordinate far beyond the engine range.
@@ -198,4 +194,26 @@ fn limits_and_ranges_are_enforced() {
         native::load(twice.as_bytes()),
         Err(NativeError::Invalid(_))
     ));
+}
+
+#[test]
+fn empty_and_null_envelopes_are_rejected() {
+    assert_eq!(native::load(b"{}"), Err(NativeError::NotRicuci));
+    assert!(matches!(
+        native::load(br#"{"format":"ricuci","version":1,"saved_at":"","app":"","document":null}"#),
+        Err(NativeError::Malformed(_))
+    ));
+}
+
+#[test]
+fn all_stitch_variants_round_trip() {
+    let mut doc = sample();
+    let mut running = doc.objects[1].clone();
+    running.id = ObjectId(9);
+    if let ObjectBody::Shape { stitch, .. } = &mut running.body {
+        *stitch = StitchSpec::Running(ricuci_doc::RunningParams::default());
+    }
+    doc.objects.push(running);
+    doc.next_id = 10;
+    assert_eq!(native::load(&native::save(&doc, &meta())).unwrap(), doc);
 }
