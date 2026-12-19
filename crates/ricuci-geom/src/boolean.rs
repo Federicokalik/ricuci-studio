@@ -276,13 +276,26 @@ fn split_segments(segments: &[GridSegment]) -> Vec<GridSegment> {
     }
     let mut result = Vec::new();
     for (segment, mut cuts) in segments.iter().zip(points) {
-        cuts.sort_unstable();
+        let dx = i128::from(segment.end.x - segment.start.x);
+        let dy = i128::from(segment.end.y - segment.start.y);
+        cuts.sort_unstable_by_key(|point| {
+            (
+                i128::from(point.x - segment.start.x) * dx
+                    + i128::from(point.y - segment.start.y) * dy,
+                *point,
+            )
+        });
         cuts.dedup();
         for pair in cuts.windows(2) {
+            let (start, end, forward) = if pair[0] < pair[1] {
+                (pair[0], pair[1], segment.forward)
+            } else {
+                (pair[1], pair[0], !segment.forward)
+            };
             result.push(GridSegment {
-                start: pair[0],
-                end: pair[1],
-                forward: segment.forward,
+                start,
+                end,
+                forward,
                 group: segment.group,
             });
         }
@@ -613,7 +626,13 @@ fn overlay(a: &[Ring], b: &[Ring], operation: Operation) -> Result<Area, Boolean
     }
     segments.extend(other);
     segments.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
-    let segments = split_segments(&segments);
+    loop {
+        let split = split_segments(&segments);
+        if split == segments {
+            break;
+        }
+        segments = split;
+    }
     Ok(canonical_area(trace_rings(&boundary_edges(
         &segments, operation,
     ))))
@@ -939,6 +958,28 @@ mod tests {
         let area = Area::from_rings(&[ring], FillRule::NonZero).unwrap();
         assert_eq!(area.pieces[0].outer.len(), 4);
         assert_eq!(area.area(), 198.0);
+    }
+
+    #[test]
+    fn snapped_intersection_is_resplit_at_new_overlap() {
+        let segment = |a, b| GridSegment {
+            start: a,
+            end: b,
+            forward: true,
+            group: 0,
+        };
+        let point = |x, y| GridPoint { x, y };
+        let segments = vec![
+            segment(point(0, 0), point(7, 1)),
+            segment(point(2, 9), point(6, 1)),
+            segment(point(3, 2), point(5, 8)),
+            segment(point(5, 0), point(9, 9)),
+        ];
+        let once = split_segments(&segments);
+        let twice = split_segments(&once);
+        assert!(twice.len() > once.len());
+        assert_eq!(split_segments(&twice), twice);
+        assert!(twice.iter().all(|edge| edge.start < edge.end));
     }
 
     #[test]
