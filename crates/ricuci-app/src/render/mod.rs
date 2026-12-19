@@ -40,6 +40,8 @@ use crate::camera::Camera;
 use crate::mesh::{self, SegmentInstance, StitchMesh};
 use crate::view::ViewMode;
 
+pub(crate) mod glass;
+
 /// Size of the uniform block on both sides, in bytes.
 const UNIFORM_BYTES: usize = 64;
 /// Vertices emitted for each instance: 6 for the segment, 6 for the dot.
@@ -66,7 +68,8 @@ struct Uniforms {
     /// `x`, `y`: camera centre in model millimetres; `z`: points per
     /// millimetre; `w`: unused.
     camera: [f32; 4],
-    /// `x`: view mode (`ViewMode::shader_mode`); rest unused.
+    /// `x`: view mode (`ViewMode::shader_mode`); `y`: the Trama playhead
+    /// (first faded instance, `u32::MAX` for none); rest unused.
     mode: [u32; 4],
     /// The theme's `ink2` colour of dashed jumps, sRGB normalised.
     ink2: [f32; 4],
@@ -111,6 +114,34 @@ fn project_local(
     ]
 }
 
+/// What the canvas draws under the floating glass panels (ADR 0015, point 2):
+/// the stage, the hoop field and its grid, in the theme colours. The renderer
+/// draws them with the stitches into the texture it blurs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassBackdrop {
+    /// Width and height of the hoop field, mm, centred on the origin.
+    pub hoop_mm: [f32; 2],
+    /// Colour around the hoop.
+    pub stage: Color32,
+    /// Colour of the hoop field.
+    pub field: Color32,
+    /// Fine grid lines (every 2.5 mm).
+    pub line: Color32,
+    /// Coarse grid lines (every 10 mm).
+    pub line2: Color32,
+}
+
+/// Per-frame options of the stitch callback besides the view and the camera.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FrameOptions {
+    /// Draw the canvas also into the blurred texture of the glass panels.
+    /// `None` without floating panels: no extra work.
+    pub glass: Option<GlassBackdrop>,
+    /// The Trama playhead: instances from this index on are drawn faded.
+    /// `None` draws every instance sewn.
+    pub playhead: Option<u32>,
+}
+
 /// A paint callback that draws one design's mesh in the current view.
 pub struct StitchCallback {
     /// Generation of the design, to upload its mesh once.
@@ -121,13 +152,21 @@ pub struct StitchCallback {
     instances: u32,
     /// Uniform of the frame.
     uniforms: Uniforms,
+    /// Top-left of the callback rectangle in screen points.
+    viewport_origin_pt: [f32; 2],
+    /// Pixels per point of the screen, sanitised.
+    pixels_per_point: f32,
+    /// Glass backdrop and playhead.
+    options: FrameOptions,
 }
 
 impl StitchCallback {
     /// The callback of `mesh` for one frame: `viewport` is the rectangle of
     /// the canvas in points, `camera` the view, `pixels_per_point` the scale
-    /// of the screen and `ink2` the theme colour of the dashed jumps.
+    /// of the screen, `ink2` the theme colour of the dashed jumps and
+    /// `options` the glass backdrop and the playhead.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         generation: u64,
         mesh: Arc<StitchMesh>,
@@ -136,6 +175,7 @@ impl StitchCallback {
         viewport: Rect,
         pixels_per_point: f32,
         ink2: Color32,
+        options: &FrameOptions,
     ) -> Self {
         let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
             pixels_per_point
@@ -151,7 +191,12 @@ impl StitchCallback {
                 camera.points_per_mm(),
                 0.0,
             ],
-            mode: [view.shader_mode(), 0, 0, 0],
+            mode: [
+                view.shader_mode(),
+                options.playhead.unwrap_or(u32::MAX),
+                0,
+                0,
+            ],
             ink2: [
                 f32::from(r) / 255.0,
                 f32::from(g) / 255.0,
@@ -165,6 +210,9 @@ impl StitchCallback {
             mesh,
             instances,
             uniforms,
+            viewport_origin_pt: [viewport.min.x, viewport.min.y],
+            pixels_per_point: ppp,
+            options: *options,
         }
     }
 }
@@ -172,8 +220,16 @@ impl StitchCallback {
 /// Resources installed once in `render.renderer.callback_resources`.
 struct StitchResources {
     pipeline: wgpu::RenderPipeline,
+    /// The same stitches into the half-resolution glass texture (gamma
+    /// values, no sRGB conversion).
+    pipeline_glass: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// Uniform and bind group of the stitches into the glass texture.
+    glass_stitch_uniform: wgpu::Buffer,
+    glass_stitch_bind_group: wgpu::BindGroup,
+    /// Glass resources, `None` when the device limits refuse them.
+    glass: Option<glass::GlassRenderer>,
     /// Generation whose mesh is in `instance_buffer` (or failed to fit).
     uploaded_generation: Option<u64>,
     instance_buffer: Option<wgpu::Buffer>,
@@ -193,8 +249,17 @@ pub fn install(render: &RenderState) {
     // A GPU error (out of memory, a lost device) is logged instead of ending
     // the app: wgpu's default handler panics, and egui-wgpu installs none.
     device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
-        log::error!("wgpu error: {error}");
+        log::warn!("wgpu error: {error}");
     }));
+
+    let limits = device.limits();
+    let uniform_size = UNIFORM_BYTES as u64;
+    if uniform_size > limits.max_buffer_size
+        || uniform_size > limits.max_uniform_buffer_binding_size
+    {
+        log::warn!("stitch uniform of {uniform_size} bytes exceeds the device limits; not drawn");
+        return;
+    }
 
     let shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("ricuci_stitches"),
@@ -228,6 +293,22 @@ pub fn install(render: &RenderState) {
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
             resource: uniform_buffer.as_entire_binding(),
+        }],
+    });
+
+    let glass_stitch_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ricuci_glass_stitches_uniform"),
+        size: UNIFORM_BYTES as u64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let glass_stitch_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ricuci_glass_stitches_bind_group"),
+        layout: &bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: glass_stitch_uniform.as_entire_binding(),
         }],
     });
 
@@ -301,10 +382,51 @@ pub fn install(render: &RenderState) {
         cache: None,
     });
 
+    // The same stitches drawn into the glass texture (`Rgba8Unorm`, gamma
+    // values written as they are).
+    let pipeline_glass = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("ricuci_glass_stitches_pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &vertex_buffers,
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..PrimitiveState::default()
+        },
+        depth_stencil: None,
+        multisample: MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main_gamma_framebuffer"),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: Some(blend),
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let glass = glass::GlassRenderer::new(device, target_format);
     let resources = StitchResources {
         pipeline,
+        pipeline_glass,
         uniform_buffer,
         bind_group,
+        glass_stitch_uniform,
+        glass_stitch_bind_group,
+        glass,
         uploaded_generation: None,
         instance_buffer: None,
         instance_count: 0,
@@ -317,8 +439,8 @@ impl CallbackTrait for StitchCallback {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _screen_descriptor: &ScreenDescriptor,
-        _egui_encoder: &mut wgpu::CommandEncoder,
+        screen_descriptor: &ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut CallbackResources,
     ) -> Vec<CommandBuffer> {
         let Some(resources) = callback_resources.get_mut::<StitchResources>() else {
@@ -331,8 +453,10 @@ impl CallbackTrait for StitchCallback {
             resources.instance_count = 0;
 
             if self.instances > 0 && !self.mesh.instances.is_empty() {
-                let bytes = mesh::to_bytes(&self.mesh.instances);
-                let size = bytes.len() as u64;
+                // The size is known before the bytes are built: a mesh too
+                // large for the device costs no copy.
+                let size = (self.mesh.instances.len() as u64)
+                    .saturating_mul(SegmentInstance::BYTES as u64);
                 let max_buffer_size = device.limits().max_buffer_size;
                 if size > max_buffer_size {
                     log::warn!(
@@ -340,6 +464,7 @@ impl CallbackTrait for StitchCallback {
                         self.instances
                     );
                 } else {
+                    let bytes = mesh::to_bytes(&self.mesh.instances);
                     let buffer = device.create_buffer_init(&BufferInitDescriptor {
                         label: Some("ricuci_stitch_instances"),
                         contents: &bytes,
@@ -352,6 +477,39 @@ impl CallbackTrait for StitchCallback {
         }
 
         queue.write_buffer(&resources.uniform_buffer, 0, &self.uniforms.to_bytes());
+
+        if let Some(backdrop) = self.options.glass {
+            let mut glass_uniforms = self.uniforms;
+            // One half-resolution pixel spans two physical pixels, so the
+            // antialias feather is twice as wide in points.
+            glass_uniforms.viewport[2] = self.uniforms.viewport[2] * 2.0;
+            queue.write_buffer(
+                &resources.glass_stitch_uniform,
+                0,
+                &glass_uniforms.to_bytes(),
+            );
+            if let Some(glass) = resources.glass.as_mut() {
+                let canvas = glass::GlassCanvas {
+                    origin_pt: self.viewport_origin_pt,
+                    size_pt: [self.uniforms.viewport[0], self.uniforms.viewport[1]],
+                    camera_center_mm: [self.uniforms.camera[0], self.uniforms.camera[1]],
+                    points_per_mm: self.uniforms.camera[2],
+                    pixels_per_point: self.pixels_per_point,
+                };
+                glass.render_canvas(
+                    device,
+                    queue,
+                    egui_encoder,
+                    screen_descriptor,
+                    &backdrop,
+                    &canvas,
+                    &resources.pipeline_glass,
+                    &resources.glass_stitch_bind_group,
+                    resources.instance_buffer.as_ref(),
+                    resources.instance_count,
+                );
+            }
+        }
         Vec::new()
     }
 
@@ -421,6 +579,44 @@ mod tests {
         let bytes = uniforms.to_bytes();
         assert_eq!(bytes.len(), UNIFORM_BYTES);
         assert_eq!(&bytes[0..4], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[32..36], &0u32.to_le_bytes());
+        assert_eq!(&bytes[36..40], &1u32.to_le_bytes());
+        assert_eq!(&bytes[40..44], &2u32.to_le_bytes());
+        assert_eq!(&bytes[44..48], &3u32.to_le_bytes());
         assert_eq!(&bytes[48..52], &0.1f32.to_le_bytes());
+    }
+
+    #[test]
+    fn the_playhead_goes_into_the_uniform() {
+        let mesh = Arc::new(StitchMesh::default());
+        let camera = Camera::new();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 80.0));
+        let none = StitchCallback::new(
+            1,
+            Arc::clone(&mesh),
+            ViewMode::Stitches,
+            &camera,
+            viewport,
+            1.0,
+            Color32::TRANSPARENT,
+            &FrameOptions::default(),
+        );
+        assert_eq!(none.uniforms.mode[1], u32::MAX);
+
+        let some = StitchCallback::new(
+            1,
+            mesh,
+            ViewMode::Outlines,
+            &camera,
+            viewport,
+            1.0,
+            Color32::TRANSPARENT,
+            &FrameOptions {
+                glass: None,
+                playhead: Some(7),
+            },
+        );
+        assert_eq!(some.uniforms.mode[0], ViewMode::Outlines.shader_mode());
+        assert_eq!(some.uniforms.mode[1], 7);
     }
 }

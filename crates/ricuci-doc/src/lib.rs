@@ -4,16 +4,55 @@
 //!
 //! Content:
 //! - [`machine`] (P3): the machine design that `ricuci-formats` reads and
-//!   writes (ADR 0011).
-//!
-//! Planned content (P5): objects (vector geometry plus parameters), threads,
-//! hoop, undoable commands and the per-object stitch cache.
+//!   writes (ADR 0011);
+//! - the document (P5, ADR 0013): objects (vector shapes with stitch
+//!   parameters, stitch blocks), commands with undo, the stitch cache, the
+//!   export to and import from the machine design;
+//! - [`native`] (P5, ADR 0014): the `.ric` file.
 //!
 //! Rules (ADR 0004, ADR 0006):
 //! - the object is the source of truth; stitches are derived;
-//! - no UI dependency and no platform I/O;
+//! - model units: millimetres `f64`, y up;
+//! - no UI dependency and no platform I/O (no clock, no files);
 //! - the shared contract types live here and change only with the coordinator.
 
 pub mod machine;
+pub mod native;
 
-pub use machine::{Command, DesignInfo, Extents, Hoop, MachineDesign, Record, Thread};
+mod command;
+mod document;
+mod export;
+mod history;
+mod import;
+mod object;
+mod pick;
+mod shape;
+mod stitching;
+mod transform;
+pub mod validate;
+
+pub use command::{Command, CommandError, CommandKind};
+pub use document::{
+    DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_DOCUMENT_STITCHES, MAX_NEXT_ID,
+    MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
+};
+pub use export::{MachineOutput, ObjectSpan, SkippedObject};
+pub use history::History;
+pub use import::ImportError;
+pub use machine::{DesignInfo, Extents, Hoop, MachineDesign, Record, Thread};
+pub use object::{
+    BlockKind, BlockPoint, Bounds, Node, NodeKind, Object, ObjectBody, ObjectId, Quality, Shape,
+    StitchKind, StitchSpec,
+};
+pub use pick::{NodeHit, NodePart};
+pub use stitching::{Fingerprint, StitchCache, Stitched};
+pub use transform::{MirrorAxis, TransformOp};
+
+pub use ricuci_geom::{Path, Seg, Vec2, Vertex, flatten};
+pub use ricuci_stitch::{FillParams, RunningParams, SatinParams, StitchError, StitchPoint};
+
+/// Colours of the blocks whose thread the file does not give, as `0xRRGGBB`.
+/// Our own set: distinct on both themes, in this order (ADR 0012).
+pub const FALLBACK_PALETTE: [u32; 8] = [
+    0x1F_4E_79, 0xC0_39_2B, 0x1A_7A_50, 0xC8_86_1F, 0x6C_3B_8E, 0x2E_86_AB, 0x8E_44_2D, 0x4A_4A_4A,
+];

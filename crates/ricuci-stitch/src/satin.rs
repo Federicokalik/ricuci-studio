@@ -60,6 +60,14 @@ fn push(model: &mut Vec<ModelPoint>, point: Vec2, tie: bool) {
 }
 
 pub(crate) fn generate(path: &Path, params: &SatinParams) -> Result<Vec<StitchPoint>, StitchError> {
+    generate_with_lookup(path, params, true)
+}
+
+fn generate_with_lookup(
+    path: &Path,
+    params: &SatinParams,
+    linear: bool,
+) -> Result<Vec<StitchPoint>, StitchError> {
     if !path.is_finite() {
         return Err(StitchError::NonFinite);
     }
@@ -143,6 +151,7 @@ pub(crate) fn generate(path: &Path, params: &SatinParams) -> Result<Vec<StitchPo
         }
     }
     let mut index = 0usize;
+    let mut corner_index = 0usize;
     let mut edge = 0usize;
     let mut edge_start = 0.0;
     let mut previous_inner: Option<Vec2> = None;
@@ -162,7 +171,16 @@ pub(crate) fn generate(path: &Path, params: &SatinParams) -> Result<Vec<StitchPo
             0.0
         };
         let inner = index % 2 == 1;
-        let near_corner = corners.iter().any(|c| (s - c).abs() <= 2.0);
+        while corner_index < corners.len() && s - corners[corner_index] > 2.0 {
+            corner_index += 1;
+        }
+        let near_corner = if linear {
+            corners
+                .get(corner_index)
+                .is_some_and(|c| (s - c).abs() <= 2.0)
+        } else {
+            corners.iter().any(|c| (s - c).abs() <= 2.0)
+        };
         let half = inner && params.half_stitch && near_corner && index % 4 == 1;
         let side = if inner { inside } else { -inside };
         let offset = side * params.width / 2.0 * if half { 0.5 } else { 1.0 };
@@ -204,6 +222,32 @@ mod tests {
             start: Vec2::ZERO,
             segs: vec![Seg::Line(Vec2::new(10.0, 0.0))],
             closed: false,
+        }
+    }
+
+    #[test]
+    fn linear_corner_lookup_matches_reference_paths() {
+        let params = SatinParams {
+            half_stitch: true,
+            ..SatinParams::default()
+        };
+        for count in [2, 3, 10, 50, 500] {
+            let path = Path {
+                start: Vec2::ZERO,
+                segs: (1..count)
+                    .map(|i| {
+                        Seg::Line(Vec2::new(
+                            i as f64 * 0.3,
+                            if i % 2 == 0 { 0.0 } else { 1.0 },
+                        ))
+                    })
+                    .collect(),
+                closed: false,
+            };
+            assert_eq!(
+                generate_with_lookup(&path, &params, true),
+                generate_with_lookup(&path, &params, false)
+            );
         }
     }
 

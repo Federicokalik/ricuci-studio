@@ -34,8 +34,10 @@ fn corpus(name: &str) -> Vec<u8> {
 #[test]
 fn open_and_save_have_buttons() {
     let harness = harness();
-    harness.get_by_label(tr("file.open_name"));
-    harness.get_by_label(tr("file.save_as_name"));
+    harness.get_by_label(tr("file.new"));
+    harness.get_by_label(tr("file.open"));
+    harness.get_by_label(tr("file.save"));
+    harness.get_by_label(tr("file.export"));
 }
 
 #[test]
@@ -47,14 +49,14 @@ fn an_opened_file_names_the_document_and_the_hoop() {
         .unwrap();
     harness.run();
     assert_eq!(harness.state().document_name(), "lobster");
-    let design = harness.state().design().unwrap();
-    assert_eq!(design.mesh.stats.stitches, 9_302);
+    let stats = harness.state().editor().mesh().stats;
+    assert_eq!(stats.stitches, 9_302);
     // The status bar gives the figures of the design.
     let status = ricuci_app::i18n::tr_args(
         "status.design",
         &[
-            ("stitches", "9302"),
-            ("colors", &design.mesh.stats.colors.to_string()),
+            ("stitches", "9302 punti"),
+            ("colors", &format!("{} colori", stats.colors)),
         ],
     );
     harness.get_by_label(&status);
@@ -85,7 +87,7 @@ fn save_as_lists_the_ten_writable_formats() {
         .open_bytes("lobster.pes", &corpus("lobster.pes"))
         .unwrap();
     harness.run();
-    harness.get_by_label(tr("file.save_as_name")).click();
+    harness.get_by_label(tr("file.export")).click();
     harness.run();
     for format in ricuci_formats::WRITABLE {
         harness.get_by_label(&ricuci_app::files::format_label(format));
@@ -100,20 +102,13 @@ fn an_opened_file_shows_the_opened_message() {
         .open_bytes("lobster.pes", &corpus("lobster.pes"))
         .unwrap();
     harness.run();
-    let colors = harness
-        .state()
-        .design()
-        .unwrap()
-        .mesh
-        .stats
-        .colors
-        .to_string();
+    let colors = harness.state().editor().mesh().stats.colors;
     let text = ricuci_app::i18n::tr_args(
         "message.opened",
         &[
             ("file", "lobster.pes"),
-            ("stitches", "9302"),
-            ("colors", &colors),
+            ("stitches", "9302 punti"),
+            ("colors", &format!("{colors} colori")),
         ],
     );
     harness.get_by_label(&text);

@@ -19,8 +19,13 @@
 // The uniforms are the Rust `Uniforms` in `render/mod.rs`, in this order:
 //   viewport: (width_pt, height_pt, pixel_pt, 0)
 //   camera:   (center_x_mm, center_y_mm, points_per_mm, 0)
-//   mode:     (view_mode, 0, 0, 0)
+//   mode:     (view_mode, playhead, 0, 0)
 //   ink2:     (r, g, b, a) sRGB normalised
+//
+// `playhead` is the first instance drawn faded (the Trama playhead, ADR 0015
+// point 7); `u32::MAX` draws every instance sewn. In the Contorni view the
+// instances of vector shapes (bit 1 of `kind`) are skipped: the canvas draws
+// their true outline (ADR 0015 point 10).
 
 struct Uniforms {
     viewport: vec4<f32>,
@@ -39,7 +44,12 @@ struct VertexOutput {
     @location(3) seg_b: vec2<f32>,
     @location(4) @interpolate(flat) kind: u32,
     @location(5) @interpolate(flat) part: u32,
+    @location(6) @interpolate(flat) fade: f32,
 };
+
+// Stitches after the Trama playhead are drawn faded, as in the mockup
+// (`op: 0.13`).
+const FADED_ALPHA: f32 = 0.13;
 
 fn safe_dir(delta: vec2<f32>) -> vec2<f32> {
     let len = length(delta);
@@ -83,6 +93,7 @@ fn to_clip(p: vec2<f32>) -> vec4<f32> {
 @vertex
 fn vs_main(
     @builtin(vertex_index) vi: u32,
+    @builtin(instance_index) instance_index: u32,
     @location(0) a: vec2<f32>,
     @location(1) b: vec2<f32>,
     @location(2) color: vec4<f32>,
@@ -112,14 +123,22 @@ fn vs_main(
     out.color = color;
     out.seg_a = a_pt;
     out.seg_b = b_pt;
-    out.kind = kind;
+    // Bit 0: jump. Bit 1: the segment of a vector shape (mesh.rs).
+    let jump = kind & 1u;
+    out.kind = jump;
+    out.fade = select(1.0, FADED_ALPHA, instance_index >= u.mode.y);
 
     var visible = true;
-    if kind == 1u && mode != 1u {
+    if jump == 1u && mode != 1u {
         // Jumps are hidden in the Realistica and Contorni views.
         visible = false;
     }
-    let dot_active = mode == 1u && kind == 0u && len > 4.0;
+    if mode == 2u && (kind & 2u) != 0u {
+        // The Contorni view skips the instances of vector shapes: the canvas
+        // draws their true outline (ADR 0015, point 10).
+        visible = false;
+    }
+    let dot_active = mode == 1u && jump == 0u && len > 4.0;
 
     var pos = a_pt;
     if mode == 0u {
@@ -293,11 +312,12 @@ fn gamma_to_linear(rgb: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
-    return shade(in);
+    let c = shade(in);
+    return vec4<f32>(c.rgb, c.a * in.fade);
 }
 
 @fragment
 fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
     let c = shade(in);
-    return vec4<f32>(gamma_to_linear(c.rgb), c.a);
+    return vec4<f32>(gamma_to_linear(c.rgb), c.a * in.fade);
 }

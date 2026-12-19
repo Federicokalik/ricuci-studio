@@ -8,20 +8,27 @@
 //!
 //! Every user-facing text goes through [`i18n::tr`].
 
+pub mod actions;
 pub mod app;
 pub mod bench;
 pub mod bench_design;
 pub mod camera;
 pub mod canvas;
 pub mod document;
+pub mod editor;
 pub mod files;
 pub mod fonts;
 pub mod format;
 pub mod frame_stats;
 pub mod i18n;
+pub mod icons;
 pub mod mesh;
+pub mod palette;
+pub mod panels;
 pub mod render;
 pub mod theme;
+pub mod threads;
+pub mod trama;
 pub mod view;
 
 pub use app::{RicuciApp, StartOptions};

@@ -251,8 +251,9 @@ pub fn running(path: &Path, params: &RunningParams) -> Result<Vec<StitchPoint>, 
     at_least("pitch", params.pitch, MIN_STEP_MM)?;
     at_least("curve_tolerance", params.curve_tolerance, MIN_TOLERANCE_MM)?;
     let passes = f64::from(params.passes.max(1));
-    within_budget((length / params.pitch + nodes(path)) * passes)?;
-    running::generate(path, params)
+    let vertices = flatten_count(path, params.curve_tolerance * 0.1)? as f64;
+    within_budget((length / params.pitch + vertices) * passes)?;
+    check_result(running::generate(path, params)?)
 }
 
 /// Satin column centred on a path (`spec/stitches/02-satin.md`).
@@ -266,8 +267,16 @@ pub fn satin_line(path: &Path, params: &SatinParams) -> Result<Vec<StitchPoint>,
     at_most("density", params.density, 1.0 / MIN_STEP_MM)?;
     // Cover crossings, plus one underlay run of 2 mm stitches per millimetre
     // of width.
-    within_budget(length * params.density + (params.width + 1.0) * length / 2.0 + nodes(path))?;
-    satin::generate(path, params)
+    let vertices = flatten_count(path, 0.05)? as f64;
+    let lanes = if params.underlay {
+        params.width.ceil().max(1.0)
+    } else {
+        0.0
+    };
+    within_budget(
+        length * params.density + (params.width + 1.0) * length / 2.0 + vertices * (lanes + 1.0),
+    )?;
+    check_result(satin::generate(path, params)?)
 }
 
 /// Row fill of a region (`spec/stitches/03-riempimento.md`).
@@ -294,8 +303,74 @@ pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, St
         .map_or(0.0, |(lo, hi)| lo.distance(hi));
     let cover = (diagonal * params.density + 1.0) * (diagonal / params.pitch + 2.0);
     let underlay = (diagonal / params.underlay_spacing + 1.0) * (diagonal / 4.0 + 2.0);
-    within_budget(cover + underlay + 4.0 * diagonal + nodes(&region.outer))?;
-    fill::generate(region, params)
+    let vertices = flatten_count(&region.outer, 0.01)? as f64;
+    within_budget(cover + underlay + 4.0 * diagonal + vertices)?;
+    check_result(fill::generate(region, params)?)
+}
+
+fn check_result(points: Vec<StitchPoint>) -> Result<Vec<StitchPoint>, StitchError> {
+    if points.len() > MAX_STITCHES as usize {
+        Err(StitchError::TooLarge)
+    } else {
+        Ok(points)
+    }
+}
+
+// Count the same subdivisions as the geometry flattener without allocating vertices.
+fn flatten_count(path: &Path, tolerance: f64) -> Result<usize, StitchError> {
+    fn distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+        let d = b - a;
+        let l = d.length_squared();
+        if l == 0.0 {
+            p.distance(a)
+        } else {
+            p.distance(a + d * ((p - a).dot(d) / l).clamp(0.0, 1.0))
+        }
+    }
+    fn count(
+        a: Vec2,
+        b: Vec2,
+        c: Vec2,
+        d: Vec2,
+        tolerance: f64,
+        depth: u8,
+        total: &mut usize,
+    ) -> Result<(), StitchError> {
+        if depth >= 32 || (distance(b, a, d) <= tolerance && distance(c, a, d) <= tolerance) {
+            *total += 1;
+            return if *total > MAX_STITCHES as usize {
+                Err(StitchError::TooLarge)
+            } else {
+                Ok(())
+            };
+        }
+        let ab = a.lerp(b, 0.5);
+        let bc = b.lerp(c, 0.5);
+        let cd = c.lerp(d, 0.5);
+        let abc = ab.lerp(bc, 0.5);
+        let bcd = bc.lerp(cd, 0.5);
+        let mid = abc.lerp(bcd, 0.5);
+        count(a, ab, abc, mid, tolerance, depth + 1, total)?;
+        count(mid, bcd, cd, d, tolerance, depth + 1, total)
+    }
+    let mut total = 1usize;
+    let mut a = path.start;
+    for seg in &path.segs {
+        match *seg {
+            Seg::Line(_) => {
+                total += 1;
+                if total > MAX_STITCHES as usize {
+                    return Err(StitchError::TooLarge);
+                }
+            }
+            Seg::Cubic(b, c, d) => count(a, b, c, d, tolerance, 0, &mut total)?,
+        }
+        a = seg.end();
+    }
+    if path.closed && a != path.start {
+        total += 1;
+    }
+    Ok(total)
 }
 
 /// Every point of a path, control points included.
@@ -304,11 +379,6 @@ fn control_points(path: &Path) -> impl Iterator<Item = Vec2> + '_ {
         Seg::Line(end) => [end, end, end],
         Seg::Cubic(c1, c2, end) => [c1, c2, end],
     }))
-}
-
-/// Number of path nodes, as `f64`.
-fn nodes(path: &Path) -> f64 {
-    path.segs.len() as f64 + 2.0
 }
 
 /// Checks the coordinates and returns the length of the control polygon,
@@ -410,6 +480,23 @@ mod tests {
                 name: "curve_tolerance"
             })
         );
+    }
+
+    #[test]
+    fn many_fine_cubics_are_rejected_before_stitch_generation() {
+        let path = Path {
+            start: Vec2::ZERO,
+            segs: vec![
+                super::Seg::Cubic(Vec2::new(0.0, 0.1), Vec2::new(0.1, 0.1), Vec2::ZERO);
+                100_000
+            ],
+            closed: false,
+        };
+        let params = RunningParams {
+            curve_tolerance: 0.01,
+            ..RunningParams::default()
+        };
+        assert_eq!(super::running(&path, &params), Err(StitchError::TooLarge));
     }
 
     #[test]

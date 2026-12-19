@@ -50,6 +50,11 @@ web-sys = { version = "=0.3.107", features = [
     "Window",
 ] }
 
+# Native `.ric` file (ADR 0014): JSON with exact f64 round trip. Same versions
+# that `cargo_metadata` already brings into the lockfile.
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+
 # Developer tooling (xtask only).
 cargo_metadata = "=0.23.1"
 

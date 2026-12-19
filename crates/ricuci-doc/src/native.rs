@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The native `.ric` file (ADR 0014): JSON UTF-8 with `serde_json`.
+//!
+//! # Contract
+//!
+//! - Envelope: `{"format":"ricuci","version":1,"saved_at":…,"app":…,
+//!   "document":{…}}`, compact, with a final newline.
+//! - The file types are private mirrors of the model (`…File` structs with
+//!   `serde` derives), so the model does not depend on `serde` and the file
+//!   can change version on its own.
+//! - Same document and same [`SaveMeta`], same bytes. `load(save(doc))`
+//!   equals `doc`; `save(load(bytes))` gives `bytes` back for a file this
+//!   version wrote.
+//! - `f64` are written in the shortest form that reads back equal, and read
+//!   back bit for bit (`float_roundtrip`). `-0.0` stays `-0.0`.
+//! - Reading is untrusted input: size limit first, then JSON, then the limits
+//!   of ADR 0013 and the ranges of the engine parameters. Unknown fields are
+//!   ignored. No panic on any input.
+
+use std::fmt;
+
+use crate::document::Document;
+
+/// Current major version of the format.
+pub const VERSION: u32 = 1;
+
+/// Largest file [`load`] reads, bytes.
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the app writes into the envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveMeta {
+    /// Save time, UTC, ISO 8601 (`2026-12-19T10:30:00Z`). The app reads the
+    /// clock; this crate does not.
+    pub saved_at: String,
+    /// Version of the app, for example `0.1.0`.
+    pub app: String,
+}
+
+/// Why a file could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NativeError {
+    /// Larger than [`MAX_FILE_BYTES`].
+    TooLarge,
+    /// Not JSON, or JSON of another program (`format` is not `"ricuci"`).
+    NotRicuci,
+    /// A major version this app does not read.
+    UnsupportedVersion(u32),
+    /// The JSON does not match the format: the message of the parser, with
+    /// line and column.
+    Malformed(String),
+    /// The content breaks a limit or a range; the reason, in English.
+    Invalid(String),
+    /// Not written yet (P5 contract skeleton).
+    NotImplemented,
+}
+
+impl fmt::Display for NativeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("the file is too large"),
+            Self::NotRicuci => f.write_str("not a Ricuci file"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported file version {v}"),
+            Self::Malformed(m) => write!(f, "malformed file: {m}"),
+            Self::Invalid(m) => write!(f, "invalid file: {m}"),
+            Self::NotImplemented => f.write_str("not implemented yet"),
+        }
+    }
+}
+
+impl std::error::Error for NativeError {}
+
+/// The bytes of the `.ric` file of `doc`.
+/// # Errors
+///
+/// Returns an error if the document is invalid or cannot be serialized or reopened.
+pub fn save(doc: &Document, meta: &SaveMeta) -> Result<Vec<u8>, NativeError> {
+    crate::validate::document(doc).map_err(|e| NativeError::Invalid(e.to_string()))?;
+    let file = EnvelopeFile {
+        format: "ricuci".into(),
+        version: VERSION,
+        saved_at: meta.saved_at.clone(),
+        app: meta.app.clone(),
+        document: doc.into(),
+    };
+    let mut bytes = serde_json::to_vec(&file).map_err(|e| NativeError::Malformed(e.to_string()))?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(NativeError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// The document of a `.ric` file.
+///
+/// # Errors
+///
+/// [`NativeError`] for a file that is too large, not ours, of another major
+/// version, malformed, or beyond the limits.
+pub fn load(bytes: &[u8]) -> Result<Document, NativeError> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(NativeError::TooLarge);
+    }
+    let header: HeaderFile =
+        serde_json::from_slice(bytes).map_err(|e| NativeError::Malformed(e.to_string()))?;
+    if header.format.as_deref() != Some("ricuci") {
+        return Err(NativeError::NotRicuci);
+    }
+    let version = header
+        .version
+        .ok_or_else(|| NativeError::Malformed("missing version".into()))?;
+    if version != VERSION {
+        return Err(NativeError::UnsupportedVersion(version));
+    }
+    let file: EnvelopeFile =
+        serde_json::from_slice(bytes).map_err(|e| NativeError::Malformed(e.to_string()))?;
+    let doc: Document = file.document.into();
+    crate::validate::document(&doc).map_err(|e| NativeError::Invalid(e.to_string()))?;
+    Ok(doc)
+}
+
+use crate::document::{DocSettings, HoopSize};
+use crate::machine::{DesignInfo, Thread};
+use crate::object::{
+    BlockKind, BlockPoint, Node, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec,
+};
+use ricuci_stitch::{FillParams, RunningParams, SatinParams, Vec2};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+struct HeaderFile {
+    format: Option<String>,
+    version: Option<u32>,
+}
+#[derive(Serialize, Deserialize)]
+struct EnvelopeFile {
+    format: String,
+    version: u32,
+    saved_at: String,
+    app: String,
+    document: DocumentFile,
+}
+#[derive(Serialize, Deserialize)]
+struct DocumentFile {
+    objects: Vec<ObjectFile>,
+    hoop: HoopFile,
+    info: InfoFile,
+    settings: SettingsFile,
+    next_id: u64,
+}
+#[derive(Serialize, Deserialize)]
+struct ObjectFile {
+    id: u64,
+    name: String,
+    thread: Option<ThreadFile>,
+    body: BodyFile,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BodyFile {
+    Shape {
+        shape: ShapeFile,
+        stitch: StitchFile,
+    },
+    StitchBlock {
+        points: Vec<PointFile>,
+        color_change_at: Option<VecFile>,
+    },
+}
+#[derive(Serialize, Deserialize)]
+struct ShapeFile {
+    nodes: Vec<NodeFile>,
+    closed: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct NodeFile {
+    pos: VecFile,
+    kind: NodeKindFile,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NodeKindFile {
+    Auto,
+    Curve {
+        handle_in: VecFile,
+        handle_out: VecFile,
+    },
+    Corner,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StitchFile {
+    Running(RunningFile),
+    Satin(SatinFile),
+    Fill(FillFile),
+}
+#[derive(Serialize, Deserialize)]
+struct VecFile {
+    x: f64,
+    y: f64,
+}
+#[derive(Serialize, Deserialize)]
+struct PointFile(f64, f64, KindFile);
+#[derive(Serialize, Deserialize)]
+enum KindFile {
+    #[serde(rename = "s")]
+    Stitch,
+    #[serde(rename = "j")]
+    Jump,
+    #[serde(rename = "t")]
+    Trim,
+    #[serde(rename = "p")]
+    Stop,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HoopFile {
+    width_mm: f64,
+    height_mm: f64,
+    name: Option<String>,
+    declared: bool,
+}
+impl From<HoopSize> for HoopFile {
+    fn from(v: HoopSize) -> Self {
+        Self {
+            width_mm: v.width_mm,
+            height_mm: v.height_mm,
+            name: v.name,
+            declared: v.declared,
+        }
+    }
+}
+impl From<HoopFile> for HoopSize {
+    fn from(v: HoopFile) -> Self {
+        Self {
+            width_mm: v.width_mm,
+            height_mm: v.height_mm,
+            name: v.name,
+            declared: v.declared,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct InfoFile {
+    name: Option<String>,
+    category: Option<String>,
+    author: Option<String>,
+    keywords: Option<String>,
+    comments: Option<String>,
+}
+impl From<DesignInfo> for InfoFile {
+    fn from(v: DesignInfo) -> Self {
+        Self {
+            name: v.name,
+            category: v.category,
+            author: v.author,
+            keywords: v.keywords,
+            comments: v.comments,
+        }
+    }
+}
+impl From<InfoFile> for DesignInfo {
+    fn from(v: InfoFile) -> Self {
+        Self {
+            name: v.name,
+            category: v.category,
+            author: v.author,
+            keywords: v.keywords,
+            comments: v.comments,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SettingsFile {
+    trim_jump_mm: f64,
+}
+impl From<DocSettings> for SettingsFile {
+    fn from(v: DocSettings) -> Self {
+        Self {
+            trim_jump_mm: v.trim_jump_mm,
+        }
+    }
+}
+impl From<SettingsFile> for DocSettings {
+    fn from(v: SettingsFile) -> Self {
+        Self {
+            trim_jump_mm: v.trim_jump_mm,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ThreadFile {
+    rgb: u32,
+    catalog: Option<String>,
+    description: Option<String>,
+    brand: Option<String>,
+    chart: Option<String>,
+}
+impl From<Thread> for ThreadFile {
+    fn from(v: Thread) -> Self {
+        Self {
+            rgb: v.rgb,
+            catalog: v.catalog,
+            description: v.description,
+            brand: v.brand,
+            chart: v.chart,
+        }
+    }
+}
+impl From<ThreadFile> for Thread {
+    fn from(v: ThreadFile) -> Self {
+        Self {
+            rgb: v.rgb,
+            catalog: v.catalog,
+            description: v.description,
+            brand: v.brand,
+            chart: v.chart,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RunningFile {
+    pitch: f64,
+    passes: u8,
+    curve_tolerance: f64,
+    long_tie: bool,
+}
+impl From<RunningParams> for RunningFile {
+    fn from(v: RunningParams) -> Self {
+        Self {
+            pitch: v.pitch,
+            passes: v.passes,
+            curve_tolerance: v.curve_tolerance,
+            long_tie: v.long_tie,
+        }
+    }
+}
+impl From<RunningFile> for RunningParams {
+    fn from(v: RunningFile) -> Self {
+        Self {
+            pitch: v.pitch,
+            passes: v.passes,
+            curve_tolerance: v.curve_tolerance,
+            long_tie: v.long_tie,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SatinFile {
+    width: f64,
+    density: f64,
+    underlay: bool,
+    half_stitch: bool,
+}
+impl From<SatinParams> for SatinFile {
+    fn from(v: SatinParams) -> Self {
+        Self {
+            width: v.width,
+            density: v.density,
+            underlay: v.underlay,
+            half_stitch: v.half_stitch,
+        }
+    }
+}
+impl From<SatinFile> for SatinParams {
+    fn from(v: SatinFile) -> Self {
+        Self {
+            width: v.width,
+            density: v.density,
+            underlay: v.underlay,
+            half_stitch: v.half_stitch,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct FillFile {
+    density: f64,
+    angle_deg: f64,
+    pitch: f64,
+    frequency: f64,
+    pull_comp: f64,
+    underlay: bool,
+    underlay_spacing: f64,
+    underlay_inset: f64,
+}
+impl From<FillParams> for FillFile {
+    fn from(v: FillParams) -> Self {
+        Self {
+            density: v.density,
+            angle_deg: v.angle_deg,
+            pitch: v.pitch,
+            frequency: v.frequency,
+            pull_comp: v.pull_comp,
+            underlay: v.underlay,
+            underlay_spacing: v.underlay_spacing,
+            underlay_inset: v.underlay_inset,
+        }
+    }
+}
+impl From<FillFile> for FillParams {
+    fn from(v: FillFile) -> Self {
+        Self {
+            density: v.density,
+            angle_deg: v.angle_deg,
+            pitch: v.pitch,
+            frequency: v.frequency,
+            pull_comp: v.pull_comp,
+            underlay: v.underlay,
+            underlay_spacing: v.underlay_spacing,
+            underlay_inset: v.underlay_inset,
+        }
+    }
+}
+
+impl From<Vec2> for VecFile {
+    fn from(v: Vec2) -> Self {
+        Self { x: v.x, y: v.y }
+    }
+}
+impl From<VecFile> for Vec2 {
+    fn from(v: VecFile) -> Self {
+        Self::new(v.x, v.y)
+    }
+}
+impl From<&Document> for DocumentFile {
+    fn from(d: &Document) -> Self {
+        Self {
+            objects: d.objects.iter().cloned().map(Into::into).collect(),
+            hoop: d.hoop.clone().into(),
+            info: d.info.clone().into(),
+            settings: d.settings.into(),
+            next_id: d.next_id,
+        }
+    }
+}
+impl From<DocumentFile> for Document {
+    fn from(d: DocumentFile) -> Self {
+        Self {
+            objects: d.objects.into_iter().map(Into::into).collect(),
+            hoop: d.hoop.into(),
+            info: d.info.into(),
+            settings: d.settings.into(),
+            next_id: d.next_id,
+        }
+    }
+}
+impl From<Object> for ObjectFile {
+    fn from(o: Object) -> Self {
+        Self {
+            id: o.id.0,
+            name: o.name,
+            thread: o.thread.map(Into::into),
+            body: match o.body {
+                ObjectBody::Shape { shape, stitch } => BodyFile::Shape {
+                    shape: shape.into(),
+                    stitch: stitch.into(),
+                },
+                ObjectBody::StitchBlock {
+                    points,
+                    color_change_at,
+                } => BodyFile::StitchBlock {
+                    points: points.into_iter().map(Into::into).collect(),
+                    color_change_at: color_change_at.map(Into::into),
+                },
+            },
+        }
+    }
+}
+impl From<ObjectFile> for Object {
+    fn from(o: ObjectFile) -> Self {
+        Self {
+            id: ObjectId(o.id),
+            name: o.name,
+            thread: o.thread.map(Into::into),
+            body: match o.body {
+                BodyFile::Shape { shape, stitch } => ObjectBody::Shape {
+                    shape: shape.into(),
+                    stitch: stitch.into(),
+                },
+                BodyFile::StitchBlock {
+                    points,
+                    color_change_at,
+                } => ObjectBody::StitchBlock {
+                    points: points.into_iter().map(Into::into).collect(),
+                    color_change_at: color_change_at.map(Into::into),
+                },
+            },
+        }
+    }
+}
+impl From<Shape> for ShapeFile {
+    fn from(s: Shape) -> Self {
+        Self {
+            nodes: s.nodes.into_iter().map(Into::into).collect(),
+            closed: s.closed,
+        }
+    }
+}
+impl From<ShapeFile> for Shape {
+    fn from(s: ShapeFile) -> Self {
+        Self {
+            nodes: s.nodes.into_iter().map(Into::into).collect(),
+            closed: s.closed,
+        }
+    }
+}
+impl From<Node> for NodeFile {
+    fn from(n: Node) -> Self {
+        Self {
+            pos: n.pos.into(),
+            kind: match n.kind {
+                NodeKind::Auto => NodeKindFile::Auto,
+                NodeKind::Corner => NodeKindFile::Corner,
+                NodeKind::Curve {
+                    handle_in,
+                    handle_out,
+                } => NodeKindFile::Curve {
+                    handle_in: handle_in.into(),
+                    handle_out: handle_out.into(),
+                },
+            },
+        }
+    }
+}
+impl From<NodeFile> for Node {
+    fn from(n: NodeFile) -> Self {
+        Self {
+            pos: n.pos.into(),
+            kind: match n.kind {
+                NodeKindFile::Auto => NodeKind::Auto,
+                NodeKindFile::Corner => NodeKind::Corner,
+                NodeKindFile::Curve {
+                    handle_in,
+                    handle_out,
+                } => NodeKind::Curve {
+                    handle_in: handle_in.into(),
+                    handle_out: handle_out.into(),
+                },
+            },
+        }
+    }
+}
+impl From<StitchSpec> for StitchFile {
+    fn from(s: StitchSpec) -> Self {
+        match s {
+            StitchSpec::Running(p) => Self::Running(p.into()),
+            StitchSpec::Satin(p) => Self::Satin(p.into()),
+            StitchSpec::Fill(p) => Self::Fill(p.into()),
+        }
+    }
+}
+impl From<StitchFile> for StitchSpec {
+    fn from(s: StitchFile) -> Self {
+        match s {
+            StitchFile::Running(p) => Self::Running(p.into()),
+            StitchFile::Satin(p) => Self::Satin(p.into()),
+            StitchFile::Fill(p) => Self::Fill(p.into()),
+        }
+    }
+}
+impl From<BlockPoint> for PointFile {
+    fn from(p: BlockPoint) -> Self {
+        Self(
+            p.pos.x,
+            p.pos.y,
+            match p.kind {
+                BlockKind::Stitch => KindFile::Stitch,
+                BlockKind::Jump => KindFile::Jump,
+                BlockKind::Trim => KindFile::Trim,
+                BlockKind::Stop => KindFile::Stop,
+            },
+        )
+    }
+}
+impl From<PointFile> for BlockPoint {
+    fn from(p: PointFile) -> Self {
+        Self {
+            pos: Vec2::new(p.0, p.1),
+            kind: match p.2 {
+                KindFile::Stitch => BlockKind::Stitch,
+                KindFile::Jump => BlockKind::Jump,
+                KindFile::Trim => BlockKind::Trim,
+                KindFile::Stop => BlockKind::Stop,
+            },
+        }
+    }
+}

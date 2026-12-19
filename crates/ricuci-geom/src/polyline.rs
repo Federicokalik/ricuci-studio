@@ -269,6 +269,21 @@ pub fn horizontal_intersections(points: &[Vec2], y: f64) -> Vec<f64> {
 mod tests {
     use super::*;
     #[test]
+    fn inset_five_thousand_vertices() {
+        let mut points: Vec<_> = (0..5_000)
+            .map(|i| {
+                let (s, c) = crate::sin_cos_deg(i as f64 * 360.0 / 5_000.0);
+                Vec2::new(100.0 * c, 100.0 * s)
+            })
+            .collect();
+        points.push(points[0]);
+        let start = std::time::Instant::now();
+        let result = inset_polygon(&points, 1.0, 3.0);
+        eprintln!("inset 5000 vertices: {:?}", start.elapsed());
+        assert!(result.is_some());
+    }
+
+    #[test]
     fn geometry_basics() {
         let p = Path::rect(Vec2::ZERO, Vec2::new(30.0, 20.0));
         let v = flatten(&p, 0.1).unwrap();

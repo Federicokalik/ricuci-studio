@@ -5,11 +5,11 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P4 «Telaio e anteprima» completata il 2026-12-18: l'app apre un
-> ricamo (dialogo, file picker o trascinamento), lo mostra nelle viste
-> Realistica, Punti e Contorni e lo salva in 10 formati, sul desktop e nel
-> browser. 50.000 punti scorrono a più di 1.000 fps sul desktop e al refresh
-> dello schermo nel browser. Prossima fase: P5, editor di base (vedi
+> **Stato:** P5 «Editor di base» completata il 2026-12-19: si disegnano
+> linee, colonne, riempimenti e forme, si modificano con selezione, nodi e
+> pannello Proprietà in Semplice ed Esperto, si salvano nel file `.ric` e si
+> esportano in 10 formati macchina, sul desktop e nel browser. Prossima fase:
+> P6, geometria booleana e controllo cucitura (vedi
 > [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
@@ -62,6 +62,24 @@ gitleaks.
 | `cargo xtask preview-formats` | File letti da Ricuci accanto all'oracolo TS, in `target/preview/formats/` |
 | `cargo xtask oracle` | Clona il convertitore TS fissato in `target/oracle/` (ADR 0011) |
 | `cargo xtask golden` | Rigenera corpus e golden dei formati (servono Node e pnpm) |
+
+## Scorciatoie dell'editor
+
+| Tasti | Azione |
+|---|---|
+| V, H, R, S, F, U | Seleziona, Sposta, Linea, Colonna, Riempi, Forme |
+| A, M | Nodi, Misura (solo in Esperto) |
+| Invio, doppio clic | Chiude la linea in corso; Backspace toglie l'ultimo nodo, Esc annulla |
+| Maiusc, Alt (Forme) | Quadrato o cerchio; dal centro |
+| Ctrl (mentre disegni o sposti) | Aggancio alla griglia di 2,5 mm |
+| Frecce, Maiusc+frecce | Sposta la selezione di 0,1 mm o di 1 mm |
+| Ctrl+Z, Ctrl+Maiusc+Z | Annulla, Ripeti |
+| Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Maiusc+S | Nuovo, Apri, Salva (`.ric`), Salva come |
+| Ctrl+D, Ctrl+C, Ctrl+V, Ctrl+A, Canc | Duplica, Copia, Incolla, Seleziona tutto, Elimina |
+| 1, 2, 3 | Viste Realistica, Punti, Contorni |
+| Ctrl+K | Palette dei comandi |
+| Maiusc+E, Maiusc+P, Maiusc+T | Semplice/Esperto, pannelli agganciati/flottanti, tema |
+| Ctrl+0, Ctrl++, Ctrl+− | Adatta, ingrandisci, riduci |
 
 ## Documentazione
 
