@@ -204,18 +204,29 @@ pub(crate) fn decompose(
         if total_rows > crate::MAX_STITCHES as usize {
             return Err(StitchError::TooLarge);
         }
-        let linked = |a: Row, b: Row| a.left <= b.right && b.left <= a.right;
+        // Both scanlines are ordered by x. Sweep their overlapping intervals
+        // once instead of comparing every row with every other row.
+        let mut previous_links = vec![0usize; previous.len()];
+        let mut current_links = vec![0usize; current.len()];
+        let mut only_previous = vec![0usize; current.len()];
+        let mut first = 0;
+        for (i, row) in current.iter().enumerate() {
+            while first < previous.len() && previous[first].0.right < row.left {
+                first += 1;
+            }
+            let mut j = first;
+            while j < previous.len() && previous[j].0.left <= row.right {
+                previous_links[j] += 1;
+                current_links[i] += 1;
+                only_previous[i] = j;
+                j += 1;
+            }
+        }
         let mut next = Vec::with_capacity(current.len());
-        for row in &current {
-            let candidates: Vec<_> = previous.iter().filter(|(p, _)| linked(*p, *row)).collect();
-            let zone = if candidates.len() == 1
-                && current
-                    .iter()
-                    .filter(|r| linked(candidates[0].0, **r))
-                    .count()
-                    == 1
-            {
-                candidates[0].1
+        for (i, row) in current.iter().enumerate() {
+            let candidate = only_previous[i];
+            let zone = if current_links[i] == 1 && previous_links[candidate] == 1 {
+                previous[candidate].1
             } else {
                 zones.push(Vec::new());
                 zones.len() - 1
