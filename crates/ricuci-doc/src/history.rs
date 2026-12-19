@@ -8,7 +8,11 @@
 //! - **Undo** applies the inverse. **Redo** applies the original command
 //!   again: by determinism it gives the same document as the first time.
 //! - A new command after an Undo drops the steps to redo.
-//! - At most [`History::LIMIT`] steps; the oldest go.
+//! - At most [`History::LIMIT`] steps, and at most [`History::MAX_BYTES`]
+//!   of memory held by the steps to undo and to redo, estimated from the
+//!   objects, nodes, records and ids of their commands; past either limit
+//!   the oldest steps go. The last step always stays (one step is at most a
+//!   few hundred MB: [`crate::MAX_BLOCK_POINTS`] records twice).
 //! - **Preview of a gesture** (drag, handles, sliders): [`History::preview`]
 //!   applies a command without a step, undoing the previous preview first,
 //!   so each call starts from the document before the gesture.
@@ -30,6 +34,8 @@ pub struct History {
     current: u64,
     saved: u64,
     serial: u64,
+    /// Estimated bytes of the steps in `undo` and `redo`.
+    held: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -39,28 +45,49 @@ struct Step {
     kind: CommandKind,
     before: u64,
     after: u64,
+    /// Estimated bytes of `command` and `inverse`.
+    bytes: usize,
 }
 
 impl History {
     fn record(&mut self, command: Command, inverse: Command, kind: CommandKind) {
         self.serial = self.serial.wrapping_add(1);
+        let bytes = command.held_bytes().saturating_add(inverse.held_bytes());
         let step = Step {
             command,
             inverse,
             kind,
             before: self.current,
             after: self.serial,
+            bytes,
         };
         self.current = step.after;
-        self.redo.clear();
-        self.undo.push(step);
-        if self.undo.len() > Self::LIMIT {
-            self.undo.remove(0);
+        for dropped in self.redo.drain(..) {
+            self.held = self.held.saturating_sub(dropped.bytes);
         }
+        self.held = self.held.saturating_add(step.bytes);
+        self.undo.push(step);
+        let mut oldest = 0;
+        while self.undo.len() - oldest > 1
+            && (self.undo.len() - oldest > Self::LIMIT || self.held > Self::MAX_BYTES)
+        {
+            self.held = self.held.saturating_sub(self.undo[oldest].bytes);
+            oldest += 1;
+        }
+        self.undo.drain(..oldest);
     }
 
     /// Most steps kept.
     pub const LIMIT: usize = 500;
+
+    /// Most memory held by the steps, estimated (see the module rules).
+    pub const MAX_BYTES: usize = 256 << 20;
+
+    /// Estimated memory held by the steps to undo and to redo, bytes.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.held
+    }
 
     /// An empty history, saved.
     #[must_use]
@@ -164,6 +191,8 @@ impl History {
             kind,
             before: self.current,
             after: self.current,
+            // Counted when the preview becomes a step.
+            bytes: 0,
         });
         Ok(())
     }

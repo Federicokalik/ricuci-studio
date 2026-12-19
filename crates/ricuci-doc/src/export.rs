@@ -22,20 +22,31 @@
 //!   exported) the list stays empty, as in the file; otherwise a block without
 //!   a thread gets [`FALLBACK_PALETTE`] by block index.
 //! - The hoop goes into the design only when it is declared.
+//! - **Budget** (second round of the P6 review): the boolean operations of
+//!   the fills with contours or knockouts charge one budget of
+//!   [`DOC_WORK_UNITS`], in sewing order ([`crate::stitching`]). A fill
+//!   whose operations do not fit is skipped with [`StitchError::TooLarge`];
+//!   the objects after it that need no boolean operation are sewn.
 //!
 //! [`DocSettings::trim_jump_mm`]: crate::DocSettings::trim_jump_mm
 //! [`FALLBACK_PALETTE`]: crate::FALLBACK_PALETTE
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use ricuci_stitch::{Kind, StitchError, StitchPoint};
 
 use crate::FALLBACK_PALETTE;
 use crate::document::{Document, MAX_DOCUMENT_STITCHES};
 use crate::machine::{Command, Hoop, MachineDesign, Record, Thread};
-use crate::object::{BlockKind, Object, ObjectBody, ObjectId};
-use crate::stitching::StitchCache;
+use crate::object::{BlockKind, BlockPoint, Object, ObjectBody, ObjectId};
+use crate::stitching::{Budget, StitchCache};
+
+/// Units of boolean work of one export, about 1.8 s in a release build
+/// (3.5 ns a unit): the fills that do not fit have no stitches (module
+/// rules).
+pub const DOC_WORK_UNITS: u64 = 500_000_000;
 
 /// The records of one object in the machine design.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +80,15 @@ pub struct MachineOutput {
 impl Document {
     /// The machine design of the document (see the module rules).
     pub fn to_machine(&self, cache: &mut StitchCache) -> MachineOutput {
+        self.to_machine_within(cache, &mut Budget::new(DOC_WORK_UNITS))
+    }
+
+    /// As [`Self::to_machine`], charging `budget`.
+    pub(crate) fn to_machine_within(
+        &self,
+        cache: &mut StitchCache,
+        budget: &mut Budget,
+    ) -> MachineOutput {
         // One map for every object: a knockout costs one lookup.
         let positions: HashMap<ObjectId, usize> = self
             .objects
@@ -88,7 +108,7 @@ impl Document {
                 });
                 continue;
             }
-            let records = match object_records(self, object, cache, &positions) {
+            let records = match object_records(self, object, cache, &positions, budget) {
                 Ok(records) => records,
                 Err(error) => {
                     out.skipped.push(SkippedObject {
@@ -125,7 +145,7 @@ impl Document {
                         threads.push(object.thread.clone());
                     } else if records
                         .first()
-                        .is_some_and(|&first| needs_trim(last, first, self.settings.trim_jump_mm))
+                        .is_some_and(|first| needs_trim(last, first, self.settings.trim_jump_mm))
                     {
                         design
                             .records
@@ -135,7 +155,7 @@ impl Document {
                 _ => threads.push(object.thread.clone()),
             }
             let start = design.records.len();
-            design.records.extend(records);
+            records.append_to(&mut design.records);
             out.spans.push(ObjectSpan {
                 id: object.id,
                 records: start..design.records.len(),
@@ -164,31 +184,60 @@ impl Document {
     }
 }
 
+/// The records of one object: its stitches, or the points of a block.
+enum Records<'a> {
+    Stitches(Arc<[StitchPoint]>),
+    Block(&'a [BlockPoint]),
+}
+
+impl Records<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Stitches(points) => points.is_empty(),
+            Self::Block(points) => points.is_empty(),
+        }
+    }
+
+    fn first(&self) -> Option<Record> {
+        match self {
+            Self::Stitches(points) => points.first().map(stitch_record),
+            Self::Block(points) => points.first().map(block_record),
+        }
+    }
+
+    /// Appends the records to `out`, without a copy in between.
+    fn append_to(&self, out: &mut Vec<Record>) {
+        match self {
+            Self::Stitches(points) => out.extend(points.iter().map(stitch_record)),
+            Self::Block(points) => out.extend(points.iter().map(block_record)),
+        }
+    }
+}
+
 /// The records of one object, or the error of its shape.
-fn object_records(
+fn object_records<'a>(
     doc: &Document,
-    object: &Object,
+    object: &'a Object,
     cache: &mut StitchCache,
     positions: &HashMap<ObjectId, usize>,
-) -> Result<Vec<Record>, StitchError> {
+    budget: &mut Budget,
+) -> Result<Records<'a>, StitchError> {
     match &object.body {
-        ObjectBody::Shape { .. } => {
-            let points = cache.stitches_at(doc, object, |id| positions.get(&id).copied())?;
-            Ok(points.iter().map(stitch_record).collect())
-        }
-        ObjectBody::StitchBlock { points, .. } => Ok(points
-            .iter()
-            .map(|p| {
-                let command = match p.kind {
-                    BlockKind::Stitch => Command::Stitch,
-                    BlockKind::Jump => Command::Jump,
-                    BlockKind::Trim => Command::Trim,
-                    BlockKind::Stop => Command::Stop,
-                };
-                Record::new(p.pos.x * 10.0, -p.pos.y * 10.0, command)
-            })
-            .collect()),
+        ObjectBody::Shape { .. } => cache
+            .stitches_at(doc, object, |id| positions.get(&id).copied(), budget)
+            .map(Records::Stitches),
+        ObjectBody::StitchBlock { points, .. } => Ok(Records::Block(points)),
     }
+}
+
+fn block_record(p: &BlockPoint) -> Record {
+    let command = match p.kind {
+        BlockKind::Stitch => Command::Stitch,
+        BlockKind::Jump => Command::Jump,
+        BlockKind::Trim => Command::Trim,
+        BlockKind::Stop => Command::Stop,
+    };
+    Record::new(p.pos.x * 10.0, -p.pos.y * 10.0, command)
 }
 
 fn stitch_record(p: &StitchPoint) -> Record {

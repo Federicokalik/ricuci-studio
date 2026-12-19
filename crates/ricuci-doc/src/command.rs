@@ -206,6 +206,40 @@ impl Command {
         }
     }
 
+    /// Estimated memory the command holds, bytes: the command itself and
+    /// its objects, nodes, records, ids and texts, counted by length (the
+    /// size limit of [`crate::History`]).
+    #[must_use]
+    pub(crate) fn held_bytes(&self) -> usize {
+        let ids = |ids: &[ObjectId]| ids.len().saturating_mul(size_of::<ObjectId>());
+        let own = size_of::<Self>();
+        let inner = match self {
+            Self::AddObjects { objects, .. } | Self::ReplaceObjects { objects } => objects
+                .iter()
+                .fold(0usize, |sum, o| sum.saturating_add(object_bytes(o))),
+            Self::RemoveObjects { ids: list }
+            | Self::Transform { ids: list, .. }
+            | Self::SetStitch { ids: list, .. }
+            | Self::Reorder { order: list }
+            | Self::SetKnockouts {
+                knockouts: list, ..
+            } => ids(list),
+            Self::SetThread { ids: list, thread } => ids(list).saturating_add(thread_bytes(thread)),
+            Self::SetNodes { nodes, .. } => nodes.len().saturating_mul(size_of::<Node>()),
+            Self::Rename { name, .. } => name.len(),
+            Self::SetHoop { hoop } => hoop.name.as_ref().map_or(0, String::len),
+            Self::SetContours { contours, .. } => contours_bytes(contours),
+            Self::SetBlockPoints { points, .. } => {
+                points.len().saturating_mul(size_of::<BlockPoint>())
+            }
+            Self::SetSettings { .. } | Self::SetNextId(_) => 0,
+            Self::Batch(commands) => commands
+                .iter()
+                .fold(0usize, |sum, c| sum.saturating_add(c.held_bytes())),
+        };
+        own.saturating_add(inner)
+    }
+
     /// Applies the command and returns its inverse.
     ///
     /// # Errors
@@ -526,6 +560,51 @@ impl Command {
             }
         }
     }
+}
+
+/// Estimated memory of the texts of a thread, bytes.
+fn thread_bytes(thread: &Thread) -> usize {
+    [
+        &thread.catalog,
+        &thread.description,
+        &thread.brand,
+        &thread.chart,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(0usize, |sum, text| sum.saturating_add(text.len()))
+}
+
+/// Estimated memory of contours, bytes.
+fn contours_bytes(contours: &[Contour]) -> usize {
+    contours.iter().fold(0usize, |sum, c| {
+        sum.saturating_add(size_of::<Contour>())
+            .saturating_add(c.shape.nodes.len().saturating_mul(size_of::<Node>()))
+    })
+}
+
+/// Estimated memory of an object, bytes.
+fn object_bytes(object: &Object) -> usize {
+    let body = match &object.body {
+        ObjectBody::Shape {
+            shape,
+            contours,
+            knockouts,
+            ..
+        } => shape
+            .nodes
+            .len()
+            .saturating_mul(size_of::<Node>())
+            .saturating_add(contours_bytes(contours))
+            .saturating_add(knockouts.len().saturating_mul(size_of::<ObjectId>())),
+        ObjectBody::StitchBlock { points, .. } => {
+            points.len().saturating_mul(size_of::<BlockPoint>())
+        }
+    };
+    size_of::<Object>()
+        .saturating_add(object.name.len())
+        .saturating_add(object.thread.as_ref().map_or(0, thread_bytes))
+        .saturating_add(body)
 }
 
 /// Why a command was refused.

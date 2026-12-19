@@ -26,41 +26,35 @@
 //!
 //! # Work budget
 //!
-//! Every rule that compares covers (here and in the check) has its own
-//! budget of [`MAX_PAIR_WORK`] units, about a tenth of a second on a desktop.
-//! A test costs from the vertices of the covers it reads: a quick test (a
-//! point well inside every cover proves the overlap) a few units per vertex,
-//! a boolean operation about 1500. A rule whose budget runs out stops there,
-//! deterministically.
+//! [`optimal_order_with`] has a budget of
+//! [`CHECK_WORK_UNITS`](crate::check::CHECK_WORK_UNITS); in the check the
+//! order shares the budget of the check. Only the objects of a pair of
+//! touching boxes get a cover. The covers and the intersections are tasks
+//! of [`crate::stitching`]: the same document charges the same units,
+//! whatever the cache holds. A quick test (a point well inside every cover
+//! proves the overlap) costs a few units per vertex. Deterministic.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use ricuci_geom::{Area, BooleanError, GRID_MM, Vec2};
 
+use crate::check::CHECK_WORK_UNITS;
 use crate::document::Document;
 use crate::machine::Thread;
 use crate::object::{Bounds, ObjectId};
-use crate::stitching::{Cover, Covered, StitchCache};
+pub(crate) use crate::stitching::Spent;
+use crate::stitching::{Budget, Cover, Covered, Fingerprint, StitchCache};
 
 /// Most pairs of objects whose bounding boxes touch: past it the overlap
 /// graph is not built and the order of today stays.
 pub const MAX_OVERLAP_PAIRS: usize = 200_000;
 
-/// Work budget of the overlap tests of one rule (see the module contract).
-pub const MAX_PAIR_WORK: usize = 100_000_000;
-
 /// Units of a quick test per vertex.
-const QUICK_WORK: usize = 4;
-
-/// Units of an intersection per vertex of its inputs.
-const BOOLEAN_WORK: usize = 1500;
-
-/// Units of `Area::touches_or_overlaps` per vertex of its inputs; it also
-/// compares every edge with every edge.
-const TOUCH_WORK: usize = 100;
+const QUICK_WORK: u64 = 4;
 
 /// Units of any test.
-const TEST_WORK: usize = 16;
+const TEST_WORK: u64 = 16;
 
 /// Box comparisons of the grid allowed per pair.
 const GRID_WORK_PER_PAIR: usize = 8;
@@ -85,34 +79,36 @@ pub fn optimal_order(doc: &Document) -> Vec<ObjectId> {
 /// As [`optimal_order`], with the covers kept in `cache`.
 #[must_use]
 pub fn optimal_order_with(doc: &Document, cache: &mut StitchCache) -> Vec<ObjectId> {
+    let now = || doc.objects.iter().map(|o| o.id).collect();
     if grouped(&colour_classes(doc)) {
-        return doc.objects.iter().map(|o| o.id).collect();
+        return now();
     }
-    let covers: Vec<Covered> = doc.objects.iter().map(|o| cache.coverage(o)).collect();
     let bounds: Vec<Option<Bounds>> = doc.objects.iter().map(|o| cache.bounds(o)).collect();
-    order_of(doc, &covers, &BoxPairs::of(&bounds))
+    let pairs = BoxPairs::of(&bounds);
+    let mut budget = Budget::new(CHECK_WORK_UNITS);
+    order_of(&mut Geometry::new(doc, cache, &mut budget), &pairs).unwrap_or_else(|Spent| now())
 }
 
 /// The order of the module contract, from the covers and the box pairs of
-/// the objects of `doc`.
-pub(crate) fn order_of(doc: &Document, covers: &[Covered], pairs: &BoxPairs) -> Vec<ObjectId> {
+/// the objects of the document of `geo`; [`Spent`] when the budget runs out.
+pub(crate) fn order_of(geo: &mut Geometry<'_>, pairs: &BoxPairs) -> Result<Vec<ObjectId>, Spent> {
+    let doc = geo.doc;
     let now = || doc.objects.iter().map(|o| o.id).collect();
     let classes = colour_classes(doc);
     if grouped(&classes) || !pairs.complete {
-        return now();
+        return Ok(now());
     }
     let n = doc.objects.len();
-    let mut budget = Budget::new();
     let mut successors: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut waiting = vec![0usize; n];
     for &(lower, upper) in &pairs.pairs {
-        let constrained = match (&covers[lower], &covers[upper]) {
-            (Ok(Some(a)), Ok(Some(b))) => match overlap(a, b, &mut budget) {
-                Ok(result) => result.unwrap_or(true),
-                Err(Spent) => return now(),
+        // No cover (running stitch, stitch block) or an error of the
+        // geometry: the boxes decide.
+        let constrained = match geo.cover(lower)? {
+            Ok(Some(a)) => match geo.cover(upper)? {
+                Ok(Some(b)) => geo.overlap(&a, &b)?.unwrap_or(true),
+                _ => true,
             },
-            // No cover (running stitch, stitch block) or an error of the
-            // geometry: the boxes decide.
             _ => true,
         };
         if constrained {
@@ -153,7 +149,7 @@ pub(crate) fn order_of(doc: &Document, covers: &[Covered], pairs: &BoxPairs) -> 
             }
         }
     }
-    order
+    Ok(order)
 }
 
 /// Colour changes of the order `ids` in `doc`, as the export counts them.
@@ -357,39 +353,126 @@ impl BoxPairs {
     }
 }
 
-/// The work budget of a rule ran out: the rule stops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Spent;
+/// Result of an intersection of two covers.
+type Common = Result<Arc<Cover>, BooleanError>;
 
-/// Work budget of the overlap tests of one rule (see the module contract).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Budget {
-    left: usize,
+/// The covers and the overlap tests of one caller (the check, the order) on
+/// one budget: a cover or a test of two covers is charged the first time
+/// it is read.
+pub(crate) struct Geometry<'a> {
+    pub(crate) doc: &'a Document,
+    cache: &'a mut StitchCache,
+    budget: &'a mut Budget,
+    covers: Vec<Option<Covered>>,
+    commons: HashMap<(Fingerprint, Fingerprint), Common>,
+    touches: HashMap<(Fingerprint, Fingerprint), Result<bool, BooleanError>>,
 }
 
-impl Budget {
-    pub(crate) const fn new() -> Self {
+impl<'a> Geometry<'a> {
+    pub(crate) fn new(
+        doc: &'a Document,
+        cache: &'a mut StitchCache,
+        budget: &'a mut Budget,
+    ) -> Self {
         Self {
-            left: MAX_PAIR_WORK,
+            doc,
+            cache,
+            budget,
+            covers: vec![None; doc.objects.len()],
+            commons: HashMap::new(),
+            touches: HashMap::new(),
         }
     }
 
-    /// Takes `units` of work, or stops for good.
-    pub(crate) fn spend(&mut self, units: usize) -> Result<(), Spent> {
-        if let Some(left) = self.left.checked_sub(units) {
-            self.left = left;
-            Ok(())
-        } else {
-            self.left = 0;
-            Err(Spent)
+    /// The cover of the object at `index` of the sewing order.
+    pub(crate) fn cover(&mut self, index: usize) -> Result<Covered, Spent> {
+        if let Some(cover) = &self.covers[index] {
+            return Ok(cover.clone());
         }
+        let cover = self.cache.cover(&self.doc.objects[index], self.budget)?;
+        self.covers[index] = Some(cover.clone());
+        Ok(cover)
+    }
+
+    /// Radius of a disc inside every cover, around the centre of their
+    /// common box: `Some` proves that the interiors of the covers overlap;
+    /// `None` does not tell.
+    pub(crate) fn common_disc(&mut self, covers: &[&Cover]) -> Result<Option<f64>, Spent> {
+        let Some((lo, hi)) = common_box(covers) else {
+            return Ok(None);
+        };
+        self.budget
+            .spend(TEST_WORK.saturating_add(QUICK_WORK.saturating_mul(vertices(covers))))?;
+        let centre = (lo + hi) * 0.5;
+        let mut radius = f64::INFINITY;
+        for cover in covers {
+            let Some(d) = depth(&cover.area, centre) else {
+                return Ok(None);
+            };
+            radius = radius.min(d);
+        }
+        Ok((radius > CLEARANCE_MM).then_some(radius))
+    }
+
+    /// The interiors of `a` and `b` overlap: their intersection has a
+    /// positive area. An error of the geometry comes back as it is.
+    pub(crate) fn overlap(
+        &mut self,
+        a: &Cover,
+        b: &Cover,
+    ) -> Result<Result<bool, BooleanError>, Spent> {
+        if common_box(&[a, b]).is_none() {
+            return Ok(Ok(false));
+        }
+        if self.common_disc(&[a, b])?.is_some() {
+            return Ok(Ok(true));
+        }
+        let area = self.intersection(a, b)?;
+        Ok(area.map(|common| common.area.area() > 0.0))
+    }
+
+    /// The intersection of `a` and `b`.
+    pub(crate) fn intersection(&mut self, a: &Cover, b: &Cover) -> Result<Common, Spent> {
+        let key = (a.key, b.key);
+        if let Some(common) = self.commons.get(&key) {
+            return Ok(common.clone());
+        }
+        self.budget.spend(TEST_WORK)?;
+        let common = self.cache.common(a, b, self.budget)?;
+        self.commons.insert(key, common.clone());
+        Ok(common)
+    }
+
+    /// `a` and `b` share a point (`Area::touches_or_overlaps`).
+    pub(crate) fn touches(
+        &mut self,
+        a: &Cover,
+        b: &Cover,
+    ) -> Result<Result<bool, BooleanError>, Spent> {
+        let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (a.bounds, b.bounds) else {
+            return Ok(Ok(false));
+        };
+        if !(a_lo.x <= b_hi.x && b_lo.x <= a_hi.x && a_lo.y <= b_hi.y && b_lo.y <= a_hi.y) {
+            return Ok(Ok(false));
+        }
+        if self.common_disc(&[a, b])?.is_some() {
+            return Ok(Ok(true));
+        }
+        let key = (a.key, b.key);
+        if let Some(touch) = self.touches.get(&key) {
+            return Ok(touch.clone());
+        }
+        self.budget.spend(TEST_WORK)?;
+        let touch = self.cache.touch(a, b, self.budget)?;
+        self.touches.insert(key, touch.clone());
+        Ok(touch)
     }
 }
 
-fn vertices(covers: &[&Cover]) -> usize {
+fn vertices(covers: &[&Cover]) -> u64 {
     covers
         .iter()
-        .fold(0usize, |sum, c| sum.saturating_add(c.vertices))
+        .fold(0u64, |sum, c| sum.saturating_add(c.vertices as u64))
 }
 
 /// The box common to every cover, with a positive area.
@@ -428,76 +511,6 @@ fn depth(area: &Area, p: Vec2) -> Option<f64> {
         }
     }
     Some(nearest.sqrt())
-}
-
-/// Radius of a disc inside every cover, around the centre of their common
-/// box: `Some` proves that the interiors of the covers overlap; `None` does
-/// not tell.
-pub(crate) fn common_disc(covers: &[&Cover], budget: &mut Budget) -> Result<Option<f64>, Spent> {
-    let Some((lo, hi)) = common_box(covers) else {
-        return Ok(None);
-    };
-    budget.spend(TEST_WORK.saturating_add(QUICK_WORK.saturating_mul(vertices(covers))))?;
-    let centre = (lo + hi) * 0.5;
-    let mut radius = f64::INFINITY;
-    for cover in covers {
-        let Some(d) = depth(&cover.area, centre) else {
-            return Ok(None);
-        };
-        radius = radius.min(d);
-    }
-    Ok((radius > CLEARANCE_MM).then_some(radius))
-}
-
-/// The interiors of `a` and `b` overlap: their intersection has a positive
-/// area. An error of the geometry comes back as it is.
-pub(crate) fn overlap(
-    a: &Cover,
-    b: &Cover,
-    budget: &mut Budget,
-) -> Result<Result<bool, BooleanError>, Spent> {
-    if common_box(&[a, b]).is_none() {
-        return Ok(Ok(false));
-    }
-    if common_disc(&[a, b], budget)?.is_some() {
-        return Ok(Ok(true));
-    }
-    let area = intersection(a, b, budget)?;
-    Ok(area.map(|area| area.area() > 0.0))
-}
-
-/// The intersection of `a` and `b`.
-pub(crate) fn intersection(
-    a: &Cover,
-    b: &Cover,
-    budget: &mut Budget,
-) -> Result<Result<Area, BooleanError>, Spent> {
-    budget.spend(TEST_WORK.saturating_add(BOOLEAN_WORK.saturating_mul(vertices(&[a, b]))))?;
-    Ok(a.area.intersection(&b.area))
-}
-
-/// `a` and `b` share a point (`Area::touches_or_overlaps`).
-pub(crate) fn touches(
-    a: &Cover,
-    b: &Cover,
-    budget: &mut Budget,
-) -> Result<Result<bool, BooleanError>, Spent> {
-    let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (a.bounds, b.bounds) else {
-        return Ok(Ok(false));
-    };
-    if !(a_lo.x <= b_hi.x && b_lo.x <= a_hi.x && a_lo.y <= b_hi.y && b_lo.y <= a_hi.y) {
-        return Ok(Ok(false));
-    }
-    if common_disc(&[a, b], budget)?.is_some() {
-        return Ok(Ok(true));
-    }
-    let edges = a.vertices.saturating_mul(b.vertices);
-    budget.spend(
-        TEST_WORK
-            .saturating_add(TOUCH_WORK.saturating_mul(vertices(&[a, b])))
-            .saturating_add(edges / 2),
-    )?;
-    Ok(a.area.touches_or_overlaps(&b.area))
 }
 
 #[cfg(test)]
