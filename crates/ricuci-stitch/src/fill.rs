@@ -3,7 +3,7 @@
 use crate::{
     FillParams, Kind, Region, StitchError, StitchPoint, Vec2,
     quant::{ModelPoint, quantize},
-    ties,
+    ties, zones,
 };
 use ricuci_geom::{
     bounds, divide_segment, flatten, horizontal_intersections, inset_polygon, is_convex,
@@ -95,13 +95,108 @@ fn sew_rows(out: &mut Vec<ModelPoint>, scan: &[Row], pitch: f64, freq: f64, sin:
     }
 }
 
+fn generate_zones(
+    region: &Region,
+    p: &FillParams,
+    origin: Vec2,
+    poly: &[Vec2],
+) -> Result<Vec<StitchPoint>, StitchError> {
+    let mut rings = vec![poly.to_vec()];
+    for hole in &region.holes {
+        let local = hole.map(|v| v - origin);
+        let vertices = flatten(&local, 0.01).ok_or(StitchError::EmptyGeometry)?;
+        rings.push(vertices.into_iter().map(|v| v.point).collect());
+    }
+    let (sin, cos) = sin_cos_deg(p.angle_deg);
+    let rotated: Vec<Vec<Vec2>> = rings
+        .iter()
+        .map(|ring| ring.iter().map(|v| v.rotated(-sin, cos)).collect())
+        .collect();
+    let mut remaining = zones::decompose(&rotated[0], &rotated[1..], 1.0 / p.density, 0.0)?;
+    if remaining.is_empty() {
+        return Err(StitchError::EmptyGeometry);
+    }
+    let (edge, entry) = ties::entry(poly).ok_or(StitchError::EmptyGeometry)?;
+    let direction = (poly[edge + 1] - entry)
+        .normalized()
+        .unwrap_or(Vec2::new(1.0, 0.0));
+    let mut out = vec![ModelPoint {
+        point: entry,
+        kind: Kind::Jump,
+        tie: false,
+    }];
+    push(&mut out, entry, false);
+    for point in ties::start(entry, direction, false) {
+        push(&mut out, point, true);
+    }
+    let mut current = entry;
+    while !remaining.is_empty() {
+        let selected = remaining
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let a = Vec2::new(a[0].left, a[0].y).rotated(sin, cos);
+                let b = Vec2::new(b[0].left, b[0].y).rotated(sin, cos);
+                current.distance(a).total_cmp(&current.distance(b))
+            })
+            .map(|(i, _)| i)
+            .ok_or(StitchError::EmptyGeometry)?;
+        let zone = remaining.remove(selected);
+        for (i, row) in zone.iter().enumerate() {
+            let forward = i % 2 == 0;
+            let start =
+                Vec2::new(if forward { row.left } else { row.right }, row.y).rotated(sin, cos);
+            let path = zones::travel(&rings, current, start).ok_or(StitchError::EmptyGeometry)?;
+            for point in path {
+                push(&mut out, point, false);
+            }
+            if p.pull_comp > 0.0 {
+                let x = if forward {
+                    row.left - p.pull_comp
+                } else {
+                    row.right + p.pull_comp
+                };
+                push(&mut out, Vec2::new(x, row.y).rotated(sin, cos), false);
+            }
+            let row = Row {
+                y: row.y,
+                left: row.left - p.pull_comp,
+                right: row.right + p.pull_comp,
+                index: row.index,
+            };
+            for point in row_points(row, p.pitch, p.frequency, forward, true) {
+                push(&mut out, point.rotated(sin, cos), false);
+            }
+            if p.pull_comp > 0.0 {
+                let x = if forward {
+                    row.right - p.pull_comp
+                } else {
+                    row.left + p.pull_comp
+                };
+                push(&mut out, Vec2::new(x, row.y).rotated(sin, cos), false);
+            }
+            current = out.last().map_or(start, |point| point.point);
+            if out.len() > crate::MAX_STITCHES as usize {
+                return Err(StitchError::TooLarge);
+            }
+        }
+    }
+    let path = zones::travel(&rings, current, entry).ok_or(StitchError::EmptyGeometry)?;
+    for point in path {
+        push(&mut out, point, false);
+    }
+    for point in ties::end(entry, direction, 0.2) {
+        push(&mut out, point, true);
+    }
+    for point in &mut out {
+        point.point += origin;
+    }
+    Ok(quantize(&out))
+}
+
 pub(crate) fn generate(region: &Region, p: &FillParams) -> Result<Vec<StitchPoint>, StitchError> {
     if !region.outer.closed {
         return Err(StitchError::OpenRegion);
-    }
-    // Holes and zones arrive with slice Z of the P6 (ADR 0017, point 5).
-    if !region.holes.is_empty() {
-        return Err(StitchError::ConcaveRegion);
     }
     if !region.outer.is_finite() {
         return Err(StitchError::NonFinite);
@@ -137,8 +232,13 @@ pub(crate) fn generate(region: &Region, p: &FillParams) -> Result<Vec<StitchPoin
     if poly.len() < 4 || signed_area(&poly).abs() < 1e-12 {
         return Err(StitchError::EmptyGeometry);
     }
-    if !is_convex(&poly) {
-        return Err(StitchError::ConcaveRegion);
+    if !is_convex(&poly) || !region.holes.is_empty() {
+        let accurate: Vec<_> = flatten(&local, 0.01)
+            .ok_or(StitchError::EmptyGeometry)?
+            .into_iter()
+            .map(|v| v.point)
+            .collect();
+        return generate_zones(region, p, origin, &accurate);
     }
     let (_, end) = ties::entry(&poly).ok_or(StitchError::EmptyGeometry)?;
     let inset = if p.underlay {
@@ -193,7 +293,23 @@ pub(crate) fn generate(region: &Region, p: &FillParams) -> Result<Vec<StitchPoin
     }
     let (s, c) = sin_cos_deg(p.angle_deg);
     let rotated: Vec<_> = poly.iter().map(|v| v.rotated(-s, c)).collect();
-    let scan = rows(&rotated, 1.0 / p.density, p.pull_comp)?;
+    let mut scan = rows(&rotated, 1.0 / p.density, p.pull_comp)?;
+    if s.abs() == 1.0
+        && c == 0.0
+        && let Some((_, max)) = bounds(&rotated)
+        && let Some(last) = scan.last().copied()
+        && max.y - last.y > 1e-9
+    {
+        let xs = horizontal_intersections(&rotated, max.y - 1e-9);
+        if xs.len() == 2 {
+            scan.push(Row {
+                y: max.y,
+                left: xs[0] - p.pull_comp,
+                right: xs[1] + p.pull_comp,
+                index: last.index + 1,
+            });
+        }
+    }
     if scan.is_empty() {
         return Err(StitchError::EmptyGeometry);
     }
@@ -256,7 +372,7 @@ mod tests {
         assert!((a[0].x - b[0].x).abs() < 1e-12);
     }
     #[test]
-    fn rejects_open_and_concave() {
+    fn rejects_open_and_accepts_concave() {
         let open = Region::new(Path::polyline(&[Vec2::ZERO, Vec2::new(1.0, 1.0)]));
         assert_eq!(
             generate(&open, &FillParams::default()),
@@ -272,10 +388,7 @@ mod tests {
             Vec2::new(4.0, 4.0),
             Vec2::new(0.0, 4.0),
         ]));
-        assert_eq!(
-            generate(&c, &FillParams::default()),
-            Err(StitchError::ConcaveRegion)
-        );
+        assert!(generate(&c, &FillParams::default()).is_ok());
     }
     #[test]
     fn deterministic() {

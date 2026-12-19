@@ -68,6 +68,7 @@ mod quant;
 mod running;
 mod satin;
 mod ties;
+mod zones;
 
 /// What the machine does at a [`StitchPoint`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -292,6 +293,15 @@ pub fn satin_line(path: &Path, params: &SatinParams) -> Result<Vec<StitchPoint>,
 /// invalid parameter.
 pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, StitchError> {
     check_path(&region.outer)?;
+    let mut hole_vertices = 0usize;
+    for hole in &region.holes {
+        check_path(hole)?;
+        if !hole.closed {
+            return Err(StitchError::OpenRegion);
+        }
+        hole_vertices = hole_vertices.saturating_add(flatten_count(hole, 0.01)?);
+        within_budget(hole_vertices as f64)?;
+    }
     at_least("pitch", params.pitch, MIN_STEP_MM)?;
     at_most("density", params.density, 1.0 / MIN_STEP_MM)?;
     at_least("underlay_spacing", params.underlay_spacing, MIN_STEP_MM)?;
@@ -309,7 +319,10 @@ pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, St
     let cover = (diagonal * params.density + 1.0) * (diagonal / params.pitch + 2.0);
     let underlay = (diagonal / params.underlay_spacing + 1.0) * (diagonal / 4.0 + 2.0);
     let vertices = flatten_count(&region.outer, 0.01)? as f64;
-    within_budget(cover + underlay + 4.0 * diagonal + vertices)?;
+    let zone_overhead = (region.holes.len() as f64) * (diagonal * params.density + 1.0) * 2.0;
+    within_budget(
+        cover + underlay + 4.0 * diagonal + vertices + hole_vertices as f64 + zone_overhead,
+    )?;
     check_result(fill::generate(region, params)?)
 }
 

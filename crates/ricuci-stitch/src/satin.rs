@@ -76,6 +76,11 @@ fn generate_with_lookup(
             return Err(StitchError::InvalidParameter { name });
         }
     }
+    if let Some(limit) = params.split_mm
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return Err(StitchError::InvalidParameter { name: "split_mm" });
+    }
     let vertices = flatten(path, 0.05).ok_or(StitchError::EmptyGeometry)?;
     let mut points = Vec::new();
     for v in vertices {
@@ -192,6 +197,32 @@ fn generate_with_lookup(
         let b = points[edge + 1] + normals[edge + 1] * offset;
         let p = a.lerp(b, t);
         if !inner || half || previous_inner.is_none_or(|last| last.distance(p) >= 0.3) {
+            if let Some(limit) = params.split_mm.filter(|limit| *limit < params.width)
+                && let Some(from) = model.last().map(|point| point.point)
+            {
+                let length = from.distance(p);
+                if length > limit {
+                    let count = (length / limit).ceil();
+                    if !count.is_finite() || count > f64::from(crate::MAX_STITCHES) {
+                        return Err(StitchError::TooLarge);
+                    }
+                    let count = count as usize;
+                    if model.len().saturating_add(count) > crate::MAX_STITCHES as usize {
+                        return Err(StitchError::TooLarge);
+                    }
+                    // The traversal direction reverses on successive crossings,
+                    // so the same positive shift staggers their penetrations.
+                    let slack = (limit / length - 1.0 / count as f64).max(0.0);
+                    let shift = slack * 0.5;
+                    for part in 1..count {
+                        push(
+                            &mut model,
+                            from.lerp(p, part as f64 / count as f64 + shift),
+                            false,
+                        );
+                    }
+                }
+            }
             push(&mut model, p, false);
             if inner && !half {
                 previous_inner = Some(p);
