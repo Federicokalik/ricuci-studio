@@ -4,9 +4,11 @@
 //! crafted documents (security review of the P6). Every edit runs
 //! `to_machine` and `check::check`: both stay cheap and bounded.
 //!
-//! The limits are the release targets; the debug build allows ten times as
-//! much. `cargo test -p ricuci-doc --release --test perf -- --nocapture`
-//! prints the times.
+//! The limits of time are the release targets, and only a release build
+//! checks them: `cargo test -p ricuci-doc --release --test perf --
+//! --nocapture` prints the times. A debug build (the gate) runs the same
+//! cases on smaller inputs ([`sized`]) and checks only their results:
+//! issues, stitches, budgets.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -30,35 +32,26 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn limit(release_ms: u64) -> Duration {
-    limit_with(release_ms, 10)
-}
-
-fn limit_with(release_ms: u64, debug_factor: u64) -> Duration {
-    let factor = if cfg!(debug_assertions) {
-        debug_factor
+/// The input of a release build, or the smaller one of a debug build.
+fn sized<T>(release: T, debug: T) -> T {
+    if cfg!(debug_assertions) {
+        debug
     } else {
-        1
-    };
-    Duration::from_millis(release_ms * factor)
+        release
+    }
 }
 
+/// Runs `f` and prints its time; a release build checks it against
+/// `release_ms`.
 fn timed<T>(label: &str, release_ms: u64, f: impl FnOnce() -> T) -> T {
-    timed_with(label, limit(release_ms), f)
-}
-
-/// As `timed`, for a case made of the boolean operations of `ricuci-geom`,
-/// whose debug build is about 11 times slower than the release one.
-fn timed_geometry<T>(label: &str, release_ms: u64, f: impl FnOnce() -> T) -> T {
-    timed_with(label, limit_with(release_ms, 15), f)
-}
-
-fn timed_with<T>(label: &str, limit: Duration, f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let result = f();
     let elapsed = start.elapsed();
-    eprintln!("{label}: {elapsed:?} (limit {limit:?})");
-    assert!(elapsed < limit, "{label}: {elapsed:?} over {limit:?}");
+    let limit = Duration::from_millis(release_ms);
+    eprintln!("{label}: {elapsed:?} (limit {limit:?} in release)");
+    if !cfg!(debug_assertions) {
+        assert!(elapsed < limit, "{label}: {elapsed:?} over {limit:?}");
+    }
     result
 }
 
@@ -87,9 +80,9 @@ fn square(id: u64, min: Vec2, side: f64, rgb: u32) -> Object {
     )
 }
 
-/// 10 000 small fills on a grid, none touching.
-fn grid_of_fills() -> Vec<Object> {
-    (0..10_000u64)
+/// `count` small fills on a grid of 100 columns, none touching.
+fn grid_of_fills(count: u64) -> Vec<Object> {
+    (0..count)
         .map(|id| {
             let min = Vec2::new(
                 (id % 100) as f64 * 4.0 - 200.0,
@@ -104,7 +97,8 @@ fn grid_of_fills() -> Vec<Object> {
 fn jumps_of_an_imported_block_make_one_issue() {
     let _serial = serial();
     // 40 000 records: a stitch, then a jump of 20 mm, and again.
-    let points: Vec<BlockPoint> = (0..40_000usize)
+    let records = sized(40_000usize, 4_000);
+    let points: Vec<BlockPoint> = (0..records)
         .map(|i| BlockPoint {
             pos: Vec2::new(
                 if i.div_ceil(2).is_multiple_of(2) {
@@ -144,7 +138,7 @@ fn jumps_of_an_imported_block_make_one_issue() {
     let Detail::JumpWithoutTrim { length_mm, count } = issue.detail else {
         panic!("{:?}", issue.detail);
     };
-    assert_eq!(count, 20_000);
+    assert_eq!(count, records / 2);
     assert!((length_mm - 20.0).abs() < 1e-9);
     // Memory: the corrections hold the block once, not once per jump.
     let held: usize = issues
@@ -269,9 +263,11 @@ fn overlapping_lines_are_ordered_quickly() {
             0x0000_00AA
         }
     };
-    // 10 000 lines on the same spot: too many pairs, the order stays.
+    // 10 000 lines on the same spot: too many pairs, the order stays (2500
+    // lines are past the work of the grid too).
+    let lines = sized(10_000u64, 2_500);
     let doc = doc_of(
-        (0..10_000u64)
+        (0..lines)
             .map(|id| {
                 let y = id as f64 * 0.001;
                 line(id, Vec2::new(0.0, y), Vec2::new(10.0, y), colour(id))
@@ -291,7 +287,7 @@ fn overlapping_lines_are_ordered_quickly() {
 
     // 10 000 lines in a chain, each over the one before: the order stays.
     let doc = doc_of(
-        (0..10_000u64)
+        (0..lines)
             .map(|id| {
                 let x = id as f64 * 0.5;
                 line(
@@ -315,7 +311,7 @@ fn overlapping_lines_are_ordered_quickly() {
 
     // 10 000 separate lines in alternating colours: grouped by colour.
     let doc = doc_of(
-        (0..10_000u64)
+        (0..lines)
             .map(|id| {
                 let (x, y) = ((id % 100) as f64 * 3.0, (id / 100) as f64 * 3.0);
                 line(
@@ -342,7 +338,7 @@ fn overlapping_lines_are_ordered_quickly() {
 #[test]
 fn missing_knockouts_cost_nothing_with_a_warm_cache() {
     let _serial = serial();
-    let mut objects = grid_of_fills();
+    let mut objects = grid_of_fills(sized(10_000, 1_000));
     for object in &mut objects {
         let id = object.id.0;
         if let ObjectBody::Shape { knockouts, .. } = &mut object.body {
@@ -369,7 +365,7 @@ fn missing_knockouts_cost_nothing_with_a_warm_cache() {
 #[test]
 fn second_check_uses_the_cached_covers() {
     let _serial = serial();
-    let doc = doc_of(grid_of_fills());
+    let doc = doc_of(grid_of_fills(sized(10_000, 1_000)));
     let mut cache = StitchCache::new();
     let output = doc.to_machine(&mut cache);
     let first = timed("10 000 fills: first check", 2_000, || {
@@ -489,7 +485,9 @@ fn dragging_a_shape_over_twenty_holed_fills() {
     let output = doc.to_machine(&mut cache);
     let _ = check::check(&doc, &output, &mut cache);
     let mut worst = Duration::ZERO;
-    for _ in 0..100 {
+    let mut last = None;
+    // A debug build drags over the first two fills only.
+    for _ in 0..sized(100, 30) {
         let start = Instant::now();
         Command::Transform {
             ids: vec![top],
@@ -499,14 +497,19 @@ fn dragging_a_shape_over_twenty_holed_fills() {
         .unwrap();
         let output = doc.to_machine(&mut cache);
         let issues = check::check(&doc, &output, &mut cache);
-        std::hint::black_box(issues);
         worst = worst.max(start.elapsed());
+        last = Some((output, issues));
     }
-    eprintln!(
-        "drag over 20 holed fills: worst frame {worst:?} (limit {:?})",
-        limit(8)
-    );
-    assert!(worst < limit(8), "worst frame {worst:?}");
+    let limit = Duration::from_millis(8);
+    eprintln!("drag over 20 holed fills: worst frame {worst:?} (limit {limit:?} in release)");
+    if !cfg!(debug_assertions) {
+        assert!(worst < limit, "worst frame {worst:?}");
+    }
+    // The last frame is the one of a cold cache.
+    let mut cold = StitchCache::new();
+    let output = doc.to_machine(&mut cold);
+    let issues = check::check(&doc, &output, &mut cold);
+    assert_eq!(last, Some((output, issues)));
 }
 
 // Second round of the review (N1, N2, N3, N5): the cases of its bench.
@@ -532,17 +535,26 @@ fn star(id: u64, center: Vec2, outer: f64, inner: f64, nodes: u32, rgb: u32) -> 
     )
 }
 
+/// The stars of [`fill_with_star_holes`] and their nodes: in a debug build
+/// four stars that the fill can cut.
+const STARS: (u64, u32) = if cfg!(debug_assertions) {
+    (4, 61)
+} else {
+    (64, 1001)
+};
+
 /// A fill of 170 × 170 mm with 64 knockouts: stars of 1001 nodes (radii 6
 /// and 2.5 mm) on a grid of 20 mm, all on the fill. With radii of 9 and
 /// 4 mm the stars alone reach the stitches of a document.
 fn fill_with_star_holes() -> Document {
+    let (count, nodes) = STARS;
     let mut objects = vec![square(0, Vec2::new(-85.0, -85.0), 170.0, 0x00aa_0000)];
-    for k in 0..64u64 {
+    for k in 0..count {
         let center = Vec2::new((k % 8) as f64 * 20.0 - 70.0, (k / 8) as f64 * 20.0 - 70.0);
-        objects.push(star(k + 1, center, 6.0, 2.5, 1001, 0x0000_00aa));
+        objects.push(star(k + 1, center, 6.0, 2.5, nodes, 0x0000_00aa));
     }
     if let ObjectBody::Shape { knockouts, .. } = &mut objects[0].body {
-        *knockouts = (1..=64).map(ObjectId).collect();
+        *knockouts = (1..=count).map(ObjectId).collect();
     }
     doc_of(objects)
 }
@@ -574,32 +586,39 @@ fn a_fill_with_64_star_holes() {
     assert_eq!(validate::document(&doc), Ok(()));
     let mut cache = StitchCache::new();
     let (output, _) = timed("64 star holes: open", 3_000, || refresh(&doc, &mut cache));
-    // The shrink of one star is too complex on its own (`TASK_UNITS`): the
-    // fill has no stitches. The stars need no boolean operation: they are
-    // sewn up to the stitches of a document.
-    assert_eq!(
-        output.skipped.first(),
-        Some(&ricuci_doc::SkippedObject {
-            id: ObjectId(0),
-            error: ricuci_doc::StitchError::TooLarge
-        })
-    );
+    let (count, nodes) = STARS;
     let sewn = output.spans.len();
-    eprintln!("64 star holes: {sewn} stars sewn");
-    assert!(sewn == 64 || output.design.records.len() > ricuci_doc::MAX_DOCUMENT_STITCHES);
+    eprintln!("{count} star holes of {nodes} nodes: {sewn} objects sewn");
+    if nodes > 1000 {
+        // The shrink of one star is too complex on its own (`TASK_UNITS`):
+        // the fill has no stitches. The stars need no boolean operation:
+        // they are sewn up to the stitches of a document.
+        assert_eq!(
+            output.skipped.first(),
+            Some(&ricuci_doc::SkippedObject {
+                id: ObjectId(0),
+                error: ricuci_doc::StitchError::TooLarge
+            })
+        );
+        let stars = usize::try_from(count).unwrap();
+        assert!(sewn == stars || output.design.records.len() > ricuci_doc::MAX_DOCUMENT_STITCHES);
+    } else {
+        assert!(output.skipped.is_empty());
+    }
+    let moved = count.min(20);
     timed("64 star holes: move a hole on the fill", 3_000, || {
-        translate(&mut doc, 20, Vec2::new(1.0, 0.0));
+        translate(&mut doc, moved, Vec2::new(1.0, 0.0));
         refresh(&doc, &mut cache)
     });
     // Away from the fill the hole changes nothing of its stitches, and costs
     // no boolean operation. The stitches of the star itself (15 ms in
     // `ricuci-stitch`) are generated before the timed refresh, which
     // measures the work of the document.
-    translate(&mut doc, 20, Vec2::new(500.0, 0.0));
+    translate(&mut doc, moved, Vec2::new(500.0, 0.0));
     let (away, _) = refresh(&doc, &mut cache);
     let start = Instant::now();
-    translate(&mut doc, 20, Vec2::new(1.0, 0.0));
-    let _ = cache.stitches(&doc, &doc.objects[20]);
+    translate(&mut doc, moved, Vec2::new(1.0, 0.0));
+    let _ = cache.stitches(&doc, &doc.objects[usize::try_from(moved).unwrap()]);
     let restitch = start.elapsed();
     let (moved, _) = timed("64 star holes: move a hole away from the fill", 50, || {
         refresh(&doc, &mut cache)
@@ -649,12 +668,12 @@ fn comb(id: u64, origin: Vec2, teeth: u32, pitch: f64, turned: bool, rgb: u32) -
     )
 }
 
-/// 40 pairs of crossed combs of `teeth` teeth on 60 mm, in two
+/// `pairs` pairs of crossed combs of `teeth` teeth on 60 mm, in two
 /// alternating colours.
-fn crossed_combs(teeth: u32) -> Document {
+fn crossed_combs(pairs: u64, teeth: u32) -> Document {
     let mut objects = Vec::new();
     let pitch = 60.0 / f64::from(teeth);
-    for k in 0..40u64 {
+    for k in 0..pairs {
         let origin = Vec2::new((k % 8) as f64 * 70.0 - 280.0, (k / 8) as f64 * 70.0 - 175.0);
         objects.push(comb(2 * k, origin, teeth, pitch, false, 0x00aa_0000));
         objects.push(comb(2 * k + 1, origin, teeth, pitch, true, 0x0000_00aa));
@@ -666,16 +685,19 @@ fn crossed_combs(teeth: u32) -> Document {
 fn crossed_combs_are_checked_within_the_budget() {
     let _serial = serial();
     // 50 teeth: every pair fits in the budget; 240 teeth: the budget runs
-    // out and the check says so.
+    // out and the check says so. A debug build checks a tenth of the pairs
+    // with a tenth of the budget.
+    let pairs = sized(40, 4);
+    let units = check::CHECK_WORK_UNITS / 40 * pairs;
     for (teeth, stops) in [(50, false), (240, true)] {
-        let doc = crossed_combs(teeth);
+        let doc = crossed_combs(pairs, teeth);
         assert_eq!(validate::document(&doc), Ok(()));
         let mut cache = StitchCache::new();
         let output = doc.to_machine(&mut cache);
         let first = timed(
             &format!("40 crossed comb pairs of {teeth} teeth: first check"),
             1_500,
-            || check::check(&doc, &output, &mut cache),
+            || check::check_within(&doc, &output, &mut cache, units),
         );
         let unfinished: Vec<_> = first
             .iter()
@@ -690,14 +712,14 @@ fn crossed_combs_are_checked_within_the_budget() {
             50,
             || {
                 let output = doc.to_machine(&mut cache);
-                check::check(&doc, &output, &mut cache)
+                check::check_within(&doc, &output, &mut cache, units)
             },
         );
         assert_eq!(first, again);
         // A cold cache finds the same issues.
         let mut cold = StitchCache::new();
         let output = doc.to_machine(&mut cold);
-        assert_eq!(check::check(&doc, &output, &mut cold), first);
+        assert_eq!(check::check_within(&doc, &output, &mut cold, units), first);
     }
 }
 
@@ -705,7 +727,7 @@ fn crossed_combs_are_checked_within_the_budget() {
 fn separate_stars_are_checked_quickly() {
     let _serial = serial();
     let mut doc = doc_of(
-        (0..40u64)
+        (0..sized(40u64, 4))
             .map(|k| {
                 let center = Vec2::new((k % 8) as f64 * 25.0 - 90.0, (k / 8) as f64 * 25.0 - 60.0);
                 star(k, center, 10.0, 5.0, 1001, 0x0011_2233)
@@ -717,7 +739,7 @@ fn separate_stars_are_checked_quickly() {
     timed("40 separate stars: first check", 1_500, || {
         check::check(&doc, &output, &mut cache)
     });
-    timed("40 separate stars: move all", 1_500, || {
+    let moved = timed("40 separate stars: move all", 1_500, || {
         Command::Transform {
             ids: doc.objects.iter().map(|o| o.id).collect(),
             op: ricuci_doc::TransformOp::Translate(Vec2::new(1.0, 1.0)),
@@ -726,6 +748,8 @@ fn separate_stars_are_checked_quickly() {
         .unwrap();
         refresh(&doc, &mut cache)
     });
+    assert!(moved.0.skipped.is_empty());
+    assert_eq!(moved, refresh(&doc, &mut StitchCache::new()));
 }
 
 #[test]
@@ -788,7 +812,11 @@ fn results_do_not_depend_on_the_cache() {
     let mut cache = StitchCache::new();
     let start = refresh(&doc, &mut cache);
     let mut history = ricuci_doc::History::new();
-    for (id, by) in [(3, 1.0), (20, -2.0), (0, 0.5), (40, 300.0), (40, 1.0)] {
+    let moves = sized(
+        [(3, 1.0), (20, -2.0), (0, 0.5), (40, 300.0), (40, 1.0)],
+        [(3, 1.0), (2, -2.0), (0, 0.5), (4, 300.0), (4, 1.0)],
+    );
+    for (id, by) in moves {
         history
             .execute(
                 &mut doc,
@@ -838,10 +866,11 @@ fn heart(center: Vec2) -> Shape {
 }
 
 /// A background fill of 100 × 100 mm with 64 satin hearts (9 × 8 mm,
-/// 2 mm wide) on it as knockouts.
+/// 2 mm wide) on it as knockouts; 8 in a debug build.
 fn background_with_satin_hearts() -> Document {
+    let hearts = sized(64u64, 8);
     let mut objects = vec![square(0, Vec2::new(-50.0, -50.0), 100.0, 0x00aa_0000)];
-    for k in 0..64u64 {
+    for k in 0..hearts {
         let center = Vec2::new((k % 8) as f64 * 12.0 - 42.0, (k / 8) as f64 * 12.0 - 42.0);
         objects.push(shape_object(
             k + 1,
@@ -854,7 +883,7 @@ fn background_with_satin_hearts() -> Document {
         ));
     }
     if let ObjectBody::Shape { knockouts, .. } = &mut objects[0].body {
-        *knockouts = (1..=64).map(ObjectId).collect();
+        *knockouts = (1..=hearts).map(ObjectId).collect();
     }
     doc_of(objects)
 }
@@ -865,11 +894,11 @@ fn a_background_with_64_satin_hearts_is_sewn() {
     let doc = background_with_satin_hearts();
     assert_eq!(validate::document(&doc), Ok(()));
     let mut cache = StitchCache::new();
-    let (output, _) = timed_geometry("64 satin hearts as holes: open", 1_000, || {
+    let (output, _) = timed("64 satin hearts as holes: open", 1_000, || {
         refresh(&doc, &mut cache)
     });
     assert!(output.skipped.is_empty(), "{:?}", output.skipped);
-    assert_eq!(output.spans.len(), 65);
+    assert_eq!(output.spans.len(), doc.objects.len());
 }
 
 /// `columns` × `rows` curved ellipses on a grid of 8 mm, each overlapping
@@ -912,10 +941,10 @@ fn holed_ellipses(columns: u64, rows: u64) -> Document {
 #[test]
 fn four_hundred_holed_ellipses_are_sewn() {
     let _serial = serial();
-    let doc = holed_ellipses(20, 20);
+    let doc = sized(holed_ellipses(20, 20), holed_ellipses(5, 4));
     assert_eq!(validate::document(&doc), Ok(()));
     let mut cache = StitchCache::new();
-    let (output, _) = timed_geometry("400 holed ellipses: open", 3_000, || {
+    let (output, _) = timed("400 holed ellipses: open", 3_000, || {
         refresh(&doc, &mut cache)
     });
     eprintln!(
@@ -928,17 +957,17 @@ fn four_hundred_holed_ellipses_are_sewn() {
 #[test]
 fn a_thousand_holed_ellipses() {
     let _serial = serial();
-    let doc = holed_ellipses(40, 25);
+    let doc = sized(holed_ellipses(40, 25), holed_ellipses(8, 5));
     assert_eq!(validate::document(&doc), Ok(()));
     let mut cache = StitchCache::new();
-    let (output, _) = timed_geometry("1000 holed ellipses: open", 3_000, || {
+    let (output, _) = timed("1000 holed ellipses: open", 3_000, || {
         refresh(&doc, &mut cache)
     });
     let skipped = output.skipped.len();
     eprintln!("1000 holed ellipses: {skipped} without stitches");
     // The fills that do not fit are the last ones in the sewing order.
     let sewn = output.spans.len();
-    assert_eq!(sewn + skipped, 1000);
+    assert_eq!(sewn + skipped, doc.objects.len());
     assert!(
         output
             .skipped
