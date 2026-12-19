@@ -453,8 +453,10 @@ impl CallbackTrait for StitchCallback {
             resources.instance_count = 0;
 
             if self.instances > 0 && !self.mesh.instances.is_empty() {
-                let bytes = mesh::to_bytes(&self.mesh.instances);
-                let size = bytes.len() as u64;
+                // The size is known before the bytes are built: a mesh too
+                // large for the device costs no copy.
+                let size = (self.mesh.instances.len() as u64)
+                    .saturating_mul(SegmentInstance::BYTES as u64);
                 let max_buffer_size = device.limits().max_buffer_size;
                 if size > max_buffer_size {
                     log::warn!(
@@ -462,6 +464,7 @@ impl CallbackTrait for StitchCallback {
                         self.instances
                     );
                 } else {
+                    let bytes = mesh::to_bytes(&self.mesh.instances);
                     let buffer = device.create_buffer_init(&BufferInitDescriptor {
                         label: Some("ricuci_stitch_instances"),
                         contents: &bytes,

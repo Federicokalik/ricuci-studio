@@ -22,6 +22,7 @@ pub mod overlay;
 pub mod select;
 pub mod tools;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -153,6 +154,9 @@ pub struct Editor {
     stale: bool,
     generation: u64,
     output: Arc<MachineOutput>,
+    /// Index of each refused object in `output.skipped`: the canvas asks for
+    /// every object at every frame.
+    errors: HashMap<ObjectId, usize>,
     mesh: Arc<StitchMesh>,
 }
 
@@ -192,6 +196,7 @@ impl Editor {
             stale: true,
             generation: 0,
             output: Arc::default(),
+            errors: HashMap::new(),
             mesh: Arc::default(),
         };
         editor.refresh();
@@ -383,6 +388,12 @@ impl Editor {
         let output = self.doc.to_machine(&mut self.cache);
         self.cache.retain(&self.doc);
         self.mesh = Arc::new(mesh::build_from(&output, &self.doc));
+        self.errors = output
+            .skipped
+            .iter()
+            .enumerate()
+            .map(|(index, skipped)| (skipped.id, index))
+            .collect();
         self.output = Arc::new(output);
         self.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         true
@@ -409,11 +420,8 @@ impl Editor {
     /// Why the shape `id` has no stitches, as of the last refresh.
     #[must_use]
     pub fn stitch_error(&self, id: ObjectId) -> Option<&StitchError> {
-        self.output
-            .skipped
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| &s.error)
+        let index = *self.errors.get(&id)?;
+        self.output.skipped.get(index).map(|s| &s.error)
     }
 
     /// Width and height of the hoop, mm.

@@ -67,17 +67,58 @@ fn outline_points(shape: &Shape, camera: &Camera, viewport: egui::Rect) -> Optio
     )
 }
 
-/// Solid polyline.
+/// Largest number of dashes of one polyline; a longer one is drawn solid
+/// (egui makes one shape per dash: a file with a long zig-zag outline cost
+/// seconds and gigabytes per frame).
+const MAX_DASHES: f32 = 4_000.0;
+
+/// The runs of consecutive segments of `points` that touch `clip`: the parts
+/// of an outline the canvas shows.
+fn visible_runs(points: &[Pos2], clip: egui::Rect) -> Vec<Vec<Pos2>> {
+    let mut runs: Vec<Vec<Pos2>> = Vec::new();
+    let mut current: Vec<Pos2> = Vec::new();
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if egui::Rect::from_two_pos(a, b).intersects(clip) {
+            if current.is_empty() {
+                current.push(a);
+            }
+            current.push(b);
+        } else if current.len() >= 2 {
+            runs.push(std::mem::take(&mut current));
+        } else {
+            current.clear();
+        }
+    }
+    if current.len() >= 2 {
+        runs.push(current);
+    }
+    runs
+}
+
+/// Solid polyline, only where it is visible.
 fn paint_solid(painter: &egui::Painter, points: &[Pos2], stroke: Stroke) {
-    if points.len() >= 2 {
-        painter.add(egui::Shape::line(points.to_vec(), stroke));
+    for run in visible_runs(points, painter.clip_rect()) {
+        painter.add(egui::Shape::line(run, stroke));
     }
 }
 
-/// Dashed polyline.
+/// Dashed polyline, only where it is visible; solid beyond [`MAX_DASHES`].
 fn paint_dashed(painter: &egui::Painter, points: &[Pos2], stroke: Stroke, dash: f32, gap: f32) {
-    if points.len() >= 2 {
-        for shape in egui::Shape::dashed_line(points, stroke, dash, gap) {
+    let runs = visible_runs(points, painter.clip_rect());
+    let length: f32 = runs
+        .iter()
+        .flat_map(|run| run.windows(2).map(|w| w[0].distance(w[1])))
+        .sum();
+    let period = (dash + gap).max(1.0);
+    if !length.is_finite() || length / period > MAX_DASHES {
+        for run in runs {
+            painter.add(egui::Shape::line(run, stroke));
+        }
+        return;
+    }
+    for run in runs {
+        for shape in egui::Shape::dashed_line(&run, stroke, dash, gap) {
             painter.add(shape);
         }
     }
@@ -100,7 +141,13 @@ pub fn paint(
         let error = editor.stitch_error(object.id).is_some();
         match &object.body {
             ObjectBody::Shape { shape, .. } => {
-                let points = outline_points(shape, camera, viewport);
+                // The outline is flattened only when something draws it.
+                let needed = error || selected || hovered || view == ViewMode::Outlines;
+                let points = if needed {
+                    outline_points(shape, camera, viewport)
+                } else {
+                    None
+                };
                 if error {
                     if let Some(points) = &points {
                         paint_dashed(painter, points, Stroke::new(1.6, p.err), 6.0, 3.0);
@@ -429,5 +476,36 @@ pub fn show_hud(
                         });
                     });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_visible_runs_of_an_outline_are_kept() {
+        let clip = egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0));
+        let points = [
+            Pos2::new(-50.0, 50.0),
+            Pos2::new(50.0, 50.0),
+            Pos2::new(50.0, 300.0),
+            Pos2::new(400.0, 300.0),
+            Pos2::new(400.0, 50.0),
+            Pos2::new(80.0, 20.0),
+        ];
+        let runs = visible_runs(&points, clip);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], vec![points[0], points[1], points[2]]);
+        assert_eq!(runs[1], vec![points[4], points[5]]);
+    }
+
+    #[test]
+    fn an_outline_far_from_the_view_gives_nothing() {
+        let clip = egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0));
+        let points: Vec<Pos2> = (0..1000)
+            .map(|i| Pos2::new(1_000.0 + i as f32, if i % 2 == 0 { 500.0 } else { 900.0 }))
+            .collect();
+        assert!(visible_runs(&points, clip).is_empty());
     }
 }

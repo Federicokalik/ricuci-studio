@@ -189,6 +189,13 @@ pub fn build(design: &MachineDesign) -> StitchMesh {
 #[must_use]
 pub fn build_from(output: &MachineOutput, doc: &Document) -> StitchMesh {
     let (mut mesh, before) = build_indexed(&output.design);
+    // One pass over the objects instead of a search per span.
+    let shapes: std::collections::HashSet<ObjectId> = doc
+        .objects
+        .iter()
+        .filter(|o| matches!(o.body, ObjectBody::Shape { .. }))
+        .map(|o| o.id)
+        .collect();
     for span in &output.spans {
         let (Some(&first), Some(&end)) =
             (before.get(span.records.start), before.get(span.records.end))
@@ -196,9 +203,7 @@ pub fn build_from(output: &MachineOutput, doc: &Document) -> StitchMesh {
             continue;
         };
         let count = end.saturating_sub(first);
-        let vector = doc
-            .object(span.id)
-            .is_some_and(|o| matches!(o.body, ObjectBody::Shape { .. }));
+        let vector = shapes.contains(&span.id);
         if vector {
             for instance in mesh.instances.iter_mut().skip(first).take(count) {
                 instance.vector = true;
