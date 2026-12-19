@@ -195,6 +195,52 @@ ADR 0004).
     `src/palette.rs`);
   - icone: i tracciati del mockup disegnati con `epaint` (`src/icons/`).
 
+## Geometria booleana e controllo cucitura (P6)
+
+- **Booleane** (`crates/ricuci-geom/src/boolean.rs`, `boolean/snap.rs`,
+  `offset.rs`; ADR 0016): unione, differenza, intersezione, offset e
+  `stroke` su una griglia intera di 1/1024 mm, con predicati esatti in
+  `i64` e `i128`.
+  - Snap rounding a pixel caldi in due passate: gli incroci si calcolano una
+    volta, esatti, e si arrotondano una volta; nessun ciclo fino a un punto
+    fisso.
+  - Gerarchia di riquadri per incroci e pixel; avvolgimento per facce del
+    grafo planare.
+  - Uscita canonica: stesso input, stessi byte.
+  - Budget di lavoro per operazione: oltre il budget `TooComplex`, entro
+    mezzo secondo circa; mai un blocco.
+- **Oggetti** (`crates/ricuci-doc`, ADR 0017):
+  - un riempimento ha contorni in più (Aggiungi o Togli: Anello, Unisci,
+    Sottrai) e fori legati agli oggetti sopra;
+  - copertura e area cucita in `src/area.rs`: area cucita = copertura meno le
+    coperture degli oggetti sopra, ristrette del sormonto (0,4 mm);
+  - un foro conta solo se il riquadro della sua copertura tocca il
+    riempimento: spostare una forma lontana non ricalcola nulla;
+  - automatici all'aggiunta (`src/auto.rs`): unione con un riempimento uguale
+    che si tocca, altrimenti fori nei riempimenti sotto; un solo passo di
+    Annulla.
+- **Riempimento a zone** (`crates/ricuci-stitch/src/zones.rs`, `fill.rs`):
+  - regioni concave e con buchi divise in zone monotone, una riga per
+    intervallo;
+  - spostamenti fra zone solo lungo i bordi o dentro zone non ancora cucite
+    (grafo piccolo, imbuto, Dijkstra con `BinaryHeap`): non si vedono sul
+    ricamo finito; mai un salto dentro un pezzo;
+  - rinforzo per zona calcolato per righe (erosione con un disco);
+  - un budget unico; oltre, `StitchError::TooLarge`.
+  - Le forme convesse senza buchi seguono la strada di prima (P2).
+- **Controllo cucitura** (`src/check.rs`, `order.rs`, `density.rs`):
+  - sette regole, ognuna con la sua correzione come `Command` (un passo di
+    Annulla) e un tetto di problemi per regola;
+  - ordine con meno cambi colore senza invertire oggetti sovrapposti
+    (Kahn, una coda per colore);
+  - coperture e riquadri in `StitchCache`: il controllo non rifà le
+    booleane a ogni modifica;
+  - mappa densità: penetrazioni per cella da 1 mm, al massimo 2²⁰ celle.
+- **App**: scheda Controllo (Esperto), card «Prima di ricamare» (Semplice),
+  segnali numerati sul telaio, semaforo nella barra di stato, mappa densità
+  (`src/panels/check.rs`, `src/density.rs`); avvisi di foro e unione con
+  «Annulla»; Nodi sui contorni; Unisci e Sottrai.
+
 ## Flusso di un oggetto
 
 1. L'utente disegna o modifica un oggetto. `ricuci-app` crea un comando.
