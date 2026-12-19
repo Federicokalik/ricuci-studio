@@ -438,3 +438,26 @@ fn stroke_can_retrace_a_path() {
     let result = stroke(&[v(0.0, 0.0), v(5.0, 0.0), v(0.0, 0.0)], false, 1.0).unwrap();
     assert_eq!(result, area_of(&[rect(0.0, -1.0, 5.0, 1.0)]));
 }
+
+/// Review of the coordinator: a hole that touches the outer ring at one
+/// vertex stays a hole of that piece, and a hole touching a hole too.
+#[test]
+fn holes_touching_the_boundary_at_one_point() {
+    let base = area_of(&[square(0.0, 0.0, 10.0)]);
+    let notch = area_of(&[vec![v(5.0, 0.0), v(7.0, 3.0), v(3.0, 3.0)]]);
+    let cut = base.difference(&notch).unwrap();
+    assert_eq!(cut.area(), 94.0);
+    assert_canonical(&cut);
+    let inner = area_of(&[vec![v(5.0, 5.0), v(6.0, 8.0), v(4.0, 8.0)]]);
+    let both = cut.difference(&inner).unwrap();
+    assert_eq!(both.area(), 94.0 - 3.0);
+    // Two holes touching each other at (5, 3) in a third square.
+    let touching = area_of(&[vec![v(5.0, 3.0), v(6.0, 5.0), v(4.0, 5.0)]]);
+    let three = cut.difference(&touching).unwrap();
+    assert!(
+        (three.area() - (94.0 - 2.0)).abs() < 1e-9,
+        "{}",
+        three.area()
+    );
+    assert_canonical(&three);
+}

@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Offsets of areas and strokes of paths (ADR 0016, point 5).
+//!
+//! # Contract
+//!
+//! - Same grid, limits and canonical output as the boolean operations
+//!   ([`crate::boolean`]).
+//! - Every edge gets a band of `|delta|` on both sides, every vertex a mitre
+//!   join; a mitre longer than `miter_limit × |delta|` is cut (bevel). No
+//!   trigonometry (ADR 0010). Growing is the union with the bands, shrinking
+//!   the difference.
+//! - A shrink that makes a piece vanish removes it; a shrink can split a
+//!   piece in two. A grow can merge pieces and close holes.
+//! - `delta == 0` returns the area made canonical.
+//! - `stroke` is the band alone along a polyline, square at open ends: the
+//!   cover of a satin column.
 
 use crate::Vec2;
 use crate::boolean::{

@@ -29,7 +29,13 @@
 //! - **Limits** (untrusted input from `.ric` files): at most
 //!   [`MAX_BOOLEAN_VERTICES`] vertices in one operation and every coordinate
 //!   finite within [`MAX_BOOLEAN_COORDINATE_MM`]; otherwise a
-//!   [`BooleanError`]. Time O((n + k) log n) with k intersections.
+//!   [`BooleanError`].
+//! - **Time**: the split phase sweeps the segments by x with an active list
+//!   and a box filter: O(n log n + n·a + k), with `a` segments crossing the
+//!   sweep line at once and k intersections. Shapes from the editor keep `a`
+//!   small; the worst case (many long overlapping segments) is quadratic and
+//!   bounded by [`MAX_BOOLEAN_VERTICES`]. ADR 0016 asked for O((n + k) log n):
+//!   a balanced active structure is left for later (P6, «Resta aperto»).
 //! - Only IEEE-exact arithmetic (ADR 0010): no `sin`, `cos`, `atan2`, …
 
 use std::{cmp::Ordering, collections::BTreeMap, fmt};
