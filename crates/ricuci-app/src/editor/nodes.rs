@@ -379,6 +379,91 @@ fn closest_on_segment(shape: &Shape, seg: usize, p: ModelVec2) -> Option<(f64, M
     best.map(|(dist2, q)| (dist2.sqrt(), q))
 }
 
+/// Point of the cubic `p0 p1 p2 p3` at `t`.
+fn cubic_at(p: [ModelVec2; 4], t: f64) -> ModelVec2 {
+    let u = 1.0 - t;
+    p[0] * (u * u * u) + p[1] * (3.0 * u * u * t) + p[2] * (3.0 * u * t * t) + p[3] * (t * t * t)
+}
+
+/// Parameter of the point of the cubic `p` nearest to `point`: a coarse scan
+/// refined by a ternary search around the best sample.
+fn nearest_t(p: [ModelVec2; 4], point: ModelVec2) -> f64 {
+    const STEPS: u32 = 256;
+    let distance = |t: f64| cubic_at(p, t).distance(point);
+    let mut best = 0.0;
+    let mut best_d = f64::INFINITY;
+    for i in 0..=STEPS {
+        let t = f64::from(i) / f64::from(STEPS);
+        let d = distance(t);
+        if d < best_d {
+            best_d = d;
+            best = t;
+        }
+    }
+    let step = 1.0 / f64::from(STEPS);
+    let (mut lo, mut hi) = ((best - step).max(0.0), (best + step).min(1.0));
+    for _ in 0..40 {
+        let a = lo + (hi - lo) / 3.0;
+        let b = hi - (hi - lo) / 3.0;
+        if distance(a) < distance(b) {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    (lo + hi) * 0.5
+}
+
+/// The nodes of `shape` with a node added on segment `seg`, at the point of
+/// the segment nearest to `point`, without changing the outline: the cubic is
+/// split there (de Casteljau) and the two nodes of the segment keep the
+/// handles they had, made explicit (an Auto node would otherwise recompute
+/// them from the new neighbour). A straight segment between corners gets a
+/// corner. `None` for a segment out of range.
+fn split_nodes(shape: &Shape, seg: usize, point: ModelVec2) -> Option<Vec<Node>> {
+    let n = shape.nodes.len();
+    if seg >= n || (!shape.closed && seg + 1 >= n) {
+        return None;
+    }
+    let j = (seg + 1) % n;
+    let (in_i, out_i) = shape.handles(seg)?;
+    let (in_j, out_j) = shape.handles(j)?;
+    let p0 = shape.nodes[seg].pos;
+    let p3 = shape.nodes[j].pos;
+    let p = [p0, p0 + out_i, p3 + in_j, p3];
+    let t = nearest_t(p, point);
+    let q0 = p[0].lerp(p[1], t);
+    let q1 = p[1].lerp(p[2], t);
+    let q2 = p[2].lerp(p[3], t);
+    let r0 = q0.lerp(q1, t);
+    let r1 = q1.lerp(q2, t);
+    let s = r0.lerp(r1, t);
+    let explicit = |kind: NodeKind, handle_in: ModelVec2, handle_out: ModelVec2| {
+        if kind == NodeKind::Corner && handle_in == ModelVec2::ZERO && handle_out == ModelVec2::ZERO
+        {
+            NodeKind::Corner
+        } else {
+            NodeKind::Curve {
+                handle_in,
+                handle_out,
+            }
+        }
+    };
+    let mut nodes = shape.nodes.clone();
+    nodes[seg].kind = explicit(nodes[seg].kind, in_i, q0 - p0);
+    nodes[j].kind = explicit(nodes[j].kind, q2 - p3, out_j);
+    let kind = if out_i == ModelVec2::ZERO && in_j == ModelVec2::ZERO {
+        NodeKind::Corner
+    } else {
+        NodeKind::Curve {
+            handle_in: r0 - s,
+            handle_out: r1 - s,
+        }
+    };
+    nodes.insert(seg + 1, Node::new(s, kind));
+    Some(nodes)
+}
+
 /// Adds a node on the stroke (main shape or more contour) of `id` nearest to
 /// `point`, when one is within `tolerance`.
 fn add_node_on_stroke(editor: &mut Editor, id: ObjectId, point: ModelVec2, tolerance: f64) -> bool {
@@ -386,8 +471,6 @@ fn add_node_on_stroke(editor: &mut Editor, id: ObjectId, point: ModelVec2, toler
         dist: f64,
         contour: Option<usize>,
         seg: usize,
-        pos: ModelVec2,
-        kind: NodeKind,
     }
     let found = {
         let Some(object) = editor.document().object(id) else {
@@ -404,25 +487,11 @@ fn add_node_on_stroke(editor: &mut Editor, id: ObjectId, point: ModelVec2, toler
             let n = s.nodes.len();
             let segments = if s.closed { n } else { n.saturating_sub(1) };
             for seg in 0..segments {
-                let Some((dist, pos)) = closest_on_segment(s, seg, point) else {
+                let Some((dist, _)) = closest_on_segment(s, seg, point) else {
                     continue;
                 };
                 if dist <= tolerance && best.as_ref().is_none_or(|b| dist < b.dist) {
-                    let j = (seg + 1) % n;
-                    let kind = if matches!(s.nodes[seg].kind, NodeKind::Corner)
-                        && matches!(s.nodes[j].kind, NodeKind::Corner)
-                    {
-                        NodeKind::Corner
-                    } else {
-                        NodeKind::Auto
-                    };
-                    *best = Some(Found {
-                        dist,
-                        contour,
-                        seg,
-                        pos,
-                        kind,
-                    });
+                    *best = Some(Found { dist, contour, seg });
                 }
             }
         };
@@ -447,8 +516,9 @@ fn add_node_on_stroke(editor: &mut Editor, id: ObjectId, point: ModelVec2, toler
         };
         match found.contour {
             None => {
-                let mut nodes = shape.nodes.clone();
-                nodes.insert(found.seg + 1, Node::new(found.pos, found.kind));
+                let Some(nodes) = split_nodes(shape, found.seg, point) else {
+                    return false;
+                };
                 Command::SetNodes {
                     id,
                     nodes,
@@ -460,10 +530,10 @@ fn add_node_on_stroke(editor: &mut Editor, id: ObjectId, point: ModelVec2, toler
                 let Some(contour) = new_contours.get_mut(ci) else {
                     return false;
                 };
-                contour
-                    .shape
-                    .nodes
-                    .insert(found.seg + 1, Node::new(found.pos, found.kind));
+                let Some(nodes) = split_nodes(&contour.shape, found.seg, point) else {
+                    return false;
+                };
+                contour.shape.nodes = nodes;
                 Command::SetContours {
                     id,
                     contours: new_contours,
@@ -585,4 +655,54 @@ pub(crate) fn interact(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Largest distance from a vertex of `a` to the polyline `b`.
+    fn deviation(a: &[ModelVec2], b: &[ModelVec2]) -> f64 {
+        a.iter()
+            .map(|&p| {
+                b.windows(2)
+                    .map(|w| project_segment(p, w[0], w[1]).0.sqrt())
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn adding_a_node_keeps_the_outline() {
+        let shapes = [
+            Shape::ellipse(ModelVec2::new(0.0, 0.0), 30.0, 18.0),
+            Shape::heart(ModelVec2::new(0.0, 0.0), 25.0, 22.0),
+            Shape::rect(ModelVec2::new(-10.0, -5.0), ModelVec2::new(10.0, 5.0)),
+        ];
+        for shape in shapes {
+            let before = shape.outline(0.01).expect("outline");
+            for seg in 0..shape.nodes.len() {
+                let j = (seg + 1) % shape.nodes.len();
+                let target = shape.nodes[seg].pos.lerp(shape.nodes[j].pos, 0.37);
+                let nodes = split_nodes(&shape, seg, target).expect("split");
+                assert_eq!(nodes.len(), shape.nodes.len() + 1);
+                let after = Shape {
+                    nodes,
+                    closed: shape.closed,
+                }
+                .outline(0.01)
+                .expect("outline");
+                let d = deviation(&after, &before).max(deviation(&before, &after));
+                assert!(d < 0.02, "segment {seg}: the outline moved by {d} mm");
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_on_a_straight_side_is_a_corner() {
+        let shape = Shape::rect(ModelVec2::new(0.0, 0.0), ModelVec2::new(10.0, 4.0));
+        let nodes = split_nodes(&shape, 0, ModelVec2::new(0.0, 2.0)).expect("split");
+        assert!(nodes.iter().all(|n| n.kind == NodeKind::Corner));
+        assert!(nodes[1].pos.distance(ModelVec2::new(0.0, 2.0)) < 1e-9);
+    }
 }
