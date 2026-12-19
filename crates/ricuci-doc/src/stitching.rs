@@ -192,7 +192,8 @@ impl StitchCache {
                 let result = doc
                     .sewn_area(object.id)
                     .map_err(|error| match error {
-                        ricuci_geom::BooleanError::TooManyVertices => StitchError::TooLarge,
+                        ricuci_geom::BooleanError::TooManyVertices
+                        | ricuci_geom::BooleanError::TooComplex => StitchError::TooLarge,
                         _ => StitchError::NonFinite,
                     })
                     .and_then(|area| {
