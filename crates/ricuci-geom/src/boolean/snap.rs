@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Snap rounding with hot pixels, a bounding volume hierarchy and the work
-//! budget of one boolean operation (ADR 0016, point 2; P6 security review).
+//! Snap rounding with hot pixels and a bounding volume hierarchy (ADR 0016,
+//! point 2; P6 security review).
 //!
 //! # Method
 //!
@@ -31,53 +31,22 @@
 //!   that meets a pixel at a corner.
 //! - **Queries** go through a bounding volume hierarchy with median splits:
 //!   a segment visits the nodes whose box it meets.
-//! - **Budget**: every phase counts its work (nodes and items visited,
-//!   crossings, fragments, winding and tracing steps). Past
-//!   [`WORK_BUDGET`] units the operation stops with
-//!   [`BooleanError::TooComplex`].
+//! - **Budget**: every phase charges its work (nodes and items visited,
+//!   crossings) and its memory (hot pixels, fragments) to the [`Work`] of
+//!   the operation, before allocating (module `work`). When it runs out the
+//!   operation stops with [`BooleanError::TooComplex`].
 
 use std::{cell::Cell, cmp::Ordering};
 
-use super::{BooleanError, GridPoint, GridSegment, orientation};
+use super::work::{FRAGMENT_MEMORY, HOT_PIXEL_MEMORY};
+use super::{BooleanError, GridPoint, GridSegment, Work, orientation};
 
-/// Work units of one operation: about half a second in a release build on
-/// the worst inputs measured (`tests/boolean.rs`), 1 % of it for the shapes
-/// of the editor.
-const WORK_BUDGET: u64 = 100_000_000;
-
-/// Units charged for one proper crossing: it costs memory and later work.
+/// Units charged for one proper crossing: it costs later work; its memory
+/// is charged with the hot pixels and the fragments.
 const CROSSING_COST: usize = 16;
 
 /// Items in a leaf of the hierarchy.
 const LEAF_SIZE: usize = 8;
-
-/// The work left to one boolean operation.
-pub(super) struct Budget {
-    left: u64,
-}
-
-impl Budget {
-    pub(super) const fn new() -> Self {
-        Self { left: WORK_BUDGET }
-    }
-
-    /// Charge `units`; [`BooleanError::TooComplex`] when the budget runs out.
-    pub(super) fn spend(&mut self, units: usize) -> Result<(), BooleanError> {
-        let units = u64::try_from(units).unwrap_or(u64::MAX);
-        if let Some(left) = self.left.checked_sub(units) {
-            self.left = left;
-            Ok(())
-        } else {
-            self.left = 0;
-            Err(BooleanError::TooComplex)
-        }
-    }
-
-    /// Charge a sort, a tree or an index over `n` items: `n (1 + log₂ n)`.
-    pub(super) fn spend_sort(&mut self, n: usize) -> Result<(), BooleanError> {
-        self.spend(n.saturating_mul(1 + n.max(1).ilog2() as usize))
-    }
-}
 
 /// A closed axis-aligned box in doubled grid coordinates (half cells are
 /// integers). Coordinates stay below 2²⁴ in magnitude: every product below
@@ -490,13 +459,14 @@ fn proper_crossing(a: GridSegment, b: GridSegment) -> Option<GridPoint> {
 /// at an end.
 pub(super) fn snap_round(
     segments: &[GridSegment],
-    budget: &mut Budget,
+    budget: &mut Work,
 ) -> Result<Vec<GridSegment>, BooleanError> {
     budget.spend_sort(segments.len())?;
     let boxes: Vec<Bounds> = segments.iter().map(|&s| Bounds::of_segment(s)).collect();
     let tree = Bvh::new(&boxes);
 
     // Hot pixels: every end, then every proper crossing, once.
+    budget.spend_each(2 * segments.len(), HOT_PIXEL_MEMORY)?;
     let mut hot: Vec<GridPoint> = Vec::with_capacity(2 * segments.len());
     for segment in segments {
         hot.push(segment.start);
@@ -520,6 +490,7 @@ pub(super) fn snap_round(
             },
         );
         budget.spend(work + crossings * CROSSING_COST)?;
+        budget.spend_each(crossings, HOT_PIXEL_MEMORY)?;
     }
     // The sort, then the hierarchy of the hot pixels.
     budget.spend_sort(hot.len())?;
@@ -579,6 +550,7 @@ pub(super) fn snap_round(
         }
         work += centers.len() * (near.len() + 1);
         budget.spend(work)?;
+        budget.spend_each(centers.len().saturating_sub(1), FRAGMENT_MEMORY)?;
         for pair in centers.windows(2) {
             let (start, end, forward) = if pair[0] < pair[1] {
                 (pair[0], pair[1], segment.forward)
@@ -620,7 +592,7 @@ mod tests {
     fn snap(segments: &[GridSegment]) -> Vec<GridSegment> {
         let mut sorted = segments.to_vec();
         sorted.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
-        snap_round(&sorted, &mut Budget::new()).unwrap()
+        snap_round(&sorted, &mut Work::new(Work::DEFAULT_UNITS)).unwrap()
     }
 
     /// `p` lies on the closed segment.
@@ -788,13 +760,5 @@ mod tests {
                 .collect();
             assert_eq!(found, expected);
         }
-    }
-
-    #[test]
-    fn budget_runs_out() {
-        let mut budget = Budget::new();
-        assert!(budget.spend(1).is_ok());
-        assert_eq!(budget.spend(usize::MAX), Err(BooleanError::TooComplex));
-        assert_eq!(budget.spend(1), Err(BooleanError::TooComplex));
     }
 }
