@@ -63,6 +63,19 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
 }
 
+fn perimeter(area: &Area) -> f64 {
+    area.rings()
+        .map(|ring| {
+            (0..ring.len())
+                .map(|i| {
+                    let d = ring[(i + 1) % ring.len()] - ring[i];
+                    (d.x * d.x + d.y * d.y).sqrt()
+                })
+                .sum::<f64>()
+        })
+        .sum()
+}
+
 #[test]
 #[ignore = "P6 G"]
 fn shapes_touching_at_one_point_stay_two_pieces() {
@@ -240,11 +253,17 @@ fn areas_add_up_on_random_polygons() {
         let union = a.union(&b).unwrap();
         let inter = a.intersection(&b).unwrap();
         let diff = a.difference(&b).unwrap();
+        // Each intersection moves by at most half a grid cell on each axis.
+        // The resulting area error is bounded here by the input perimeters.
+        let tolerance = (perimeter(&a) + perimeter(&b)) * GRID_MM;
         assert!(
-            close(union.area(), a.area() + b.area() - inter.area()),
+            (union.area() - (a.area() + b.area() - inter.area())).abs() <= tolerance,
             "case {case}: union"
         );
-        assert!(close(diff.area(), a.area() - inter.area()), "case {case}");
+        assert!(
+            (diff.area() - (a.area() - inter.area())).abs() <= tolerance,
+            "case {case}"
+        );
         assert_eq!(union, b.union(&a).unwrap(), "case {case}: order");
         assert_eq!(inter, b.intersection(&a).unwrap(), "case {case}: order");
         assert_canonical(&union);
