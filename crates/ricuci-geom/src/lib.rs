@@ -28,9 +28,9 @@ mod trig;
 
 pub use boolean::{
     Area, BooleanError, FillRule, GRID_MM, MAX_BOOLEAN_COORDINATE_MM, MAX_BOOLEAN_VERTICES, Piece,
-    Ring, ring_from_path,
+    Ring, Work, ring_from_path,
 };
-pub use offset::{offset, stroke};
+pub use offset::{offset, offset_within, stroke, stroke_within};
 
 pub use polyline::{
     Vertex, bounds, divide_segment, flatten, horizontal_intersections, inset_polygon, is_convex,

@@ -39,19 +39,31 @@
 //!     winding changes by the count of an edge across it; one ray in the
 //!     hierarchy per connected component (`edge_windings`);
 //!   - O((n + k) log n) on the usual shapes, with k crossings; every phase
-//!     charges a work budget, so that dense input (crossings by the
-//!     million, thousands of segments through one vertex) returns
-//!     [`BooleanError::TooComplex`] within about half a second instead of
-//!     running for minutes. Shapes from the editor use about 1 % of it.
+//!     charges its work and its memory to a [`Work`] budget, so that dense
+//!     input (crossings by the million, thousands of segments through one
+//!     vertex) returns [`BooleanError::TooComplex`] within about half a
+//!     second and under about 160 MB instead of running for minutes
+//!     (module `work`).
+//!     Shapes from the editor use about 1 % of [`Work::DEFAULT_UNITS`].
+//!   - **Shared budget** (second round of the review): the `_within`
+//!     variants take a `&mut Work` that passes from one operation to the
+//!     next, so that a caller gives many operations one budget and reads
+//!     what they spent. The functions without `_within` use a new
+//!     [`Work::DEFAULT_UNITS`] budget each, with the same result. Invalid
+//!     input ([`BooleanError::TooManyVertices`],
+//!     [`BooleanError::OutOfRange`]) is refused before any unit is spent.
 //! - Only IEEE-exact arithmetic (ADR 0010): no `sin`, `cos`, `atan2`, …
 
-use std::{cmp::Ordering, collections::BTreeMap, fmt};
+use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, fmt};
 
 use crate::{Path, Region, Vec2, flatten};
 
 mod snap;
+mod work;
 
-use snap::{Bounds, Budget, Bvh, ray_left, snap_round};
+use snap::{Bounds, Bvh, ray_left, snap_round};
+pub use work::Work;
+use work::{RING_VERTEX_MEMORY, SEGMENT_MEMORY};
 
 /// Size of the grid cell of boolean operations, mm: 1/1024 mm.
 pub const GRID_MM: f64 = 1.0 / 1024.0;
@@ -104,9 +116,9 @@ pub enum BooleanError {
     /// A coordinate or a parameter is NaN, infinite or beyond
     /// [`MAX_BOOLEAN_COORDINATE_MM`].
     OutOfRange,
-    /// The input is within the limits but needs more work than the budget of
-    /// one operation (P6 security review): the caller treats the shape as
-    /// too complex.
+    /// The input is within the limits but needs more work or memory than
+    /// its budget, a [`Work`] (P6 security review): the caller treats the
+    /// shape as too complex.
     TooComplex,
 }
 
@@ -368,10 +380,10 @@ fn direction_order(a: (i64, i64), b: (i64, i64)) -> Ordering {
 #[allow(clippy::type_complexity)]
 fn edge_windings(
     segments: &[GridSegment],
-    budget: &mut Budget,
+    budget: &mut Work,
 ) -> Result<(Vec<Edge>, Vec<[i32; 2]>, Vec<[i32; 2]>), BooleanError> {
     budget.spend(segments.len())?;
-    let mut edges: Vec<Edge> = Vec::new();
+    let mut edges: Vec<Edge> = Vec::with_capacity(segments.len());
     for segment in segments {
         let sign = if segment.forward { 1 } else { -1 };
         let group = usize::from(segment.group);
@@ -392,6 +404,11 @@ fn edge_windings(
     }
     // Half-edge 2e goes from start to end of edge e, 2e + 1 back.
     let half_count = 2 * edges.len();
+    // Charged before the half-edges and the hierarchy are allocated: the
+    // sort of the half-edges, the walk of the faces, the hierarchy.
+    budget.spend_sort(half_count)?;
+    budget.spend(half_count)?;
+    budget.spend_sort(edges.len())?;
     let origin = |h: usize| {
         let edge = &edges[h / 2];
         if h.is_multiple_of(2) {
@@ -415,7 +432,6 @@ fn edge_windings(
             .cmp(&origin(b))
             .then_with(|| direction_order(direction(a), direction(b)))
     });
-    budget.spend_sort(half_count)?;
     // Blocks of equal origin in `order`: the vertices.
     let mut position = vec![0; half_count];
     let mut block = vec![0; half_count];
@@ -451,7 +467,6 @@ fn edge_windings(
             current = next(current);
         }
     }
-    budget.spend(half_count)?;
 
     let as_segments: Vec<GridSegment> = edges
         .iter()
@@ -463,7 +478,6 @@ fn edge_windings(
         })
         .collect();
     let boxes: Vec<Bounds> = as_segments.iter().map(|&s| Bounds::of_segment(s)).collect();
-    budget.spend_sort(edges.len())?;
     let tree = Bvh::new(&boxes);
     let mut winding: Vec<Option<[i32; 2]>> = vec![None; face_start.len()];
     let mut seen = vec![false; blocks.len()];
@@ -533,7 +547,7 @@ fn edge_windings(
 fn boundary_edges(
     segments: &[GridSegment],
     operation: Operation,
-    budget: &mut Budget,
+    budget: &mut Work,
 ) -> Result<Vec<(GridPoint, GridPoint)>, BooleanError> {
     let (edges, left, right) = edge_windings(segments, budget)?;
     let inside = |w: [i32; 2]| {
@@ -546,7 +560,12 @@ fn boundary_edges(
             Operation::Intersection => a != 0 && b != 0,
         }
     };
-    let mut result = Vec::new();
+    // The vertices of the result rings, before they are traced.
+    let count = (0..edges.len())
+        .filter(|&e| inside(left[e]) != inside(right[e]))
+        .count();
+    budget.spend_each(count, RING_VERTEX_MEMORY)?;
+    let mut result = Vec::with_capacity(count);
     for (e, edge) in edges.iter().enumerate() {
         match (inside(left[e]), inside(right[e])) {
             (true, false) => result.push((edge.start, edge.end)),
@@ -577,7 +596,7 @@ fn turn_order(previous: GridPoint, vertex: GridPoint, a: GridPoint, b: GridPoint
 
 fn trace_rings(
     edges: &[(GridPoint, GridPoint)],
-    budget: &mut Budget,
+    budget: &mut Work,
 ) -> Result<Vec<Vec<GridPoint>>, BooleanError> {
     budget.spend_sort(edges.len())?;
     let mut outgoing: BTreeMap<GridPoint, Vec<usize>> = BTreeMap::new();
@@ -661,7 +680,7 @@ fn clean_ring(mut ring: Vec<GridPoint>) -> Option<(i128, Ring)> {
     ))
 }
 
-fn canonical_area(rings: Vec<Vec<GridPoint>>, budget: &mut Budget) -> Result<Area, BooleanError> {
+fn canonical_area(rings: Vec<Vec<GridPoint>>, budget: &mut Work) -> Result<Area, BooleanError> {
     budget.spend_sort(rings.iter().map(Vec::len).sum())?;
     let mut pieces = Vec::new();
     let mut holes = Vec::new();
@@ -721,7 +740,12 @@ fn ring_bounds(ring: &[Vec2]) -> (Vec2, Vec2) {
     })
 }
 
-fn overlay(a: &[Ring], b: &[Ring], operation: Operation) -> Result<Area, BooleanError> {
+fn overlay(
+    a: &[Ring],
+    b: &[Ring],
+    operation: Operation,
+    work: &mut Work,
+) -> Result<Area, BooleanError> {
     let total = a
         .iter()
         .chain(b)
@@ -730,6 +754,8 @@ fn overlay(a: &[Ring], b: &[Ring], operation: Operation) -> Result<Area, Boolean
     if total > MAX_BOOLEAN_VERTICES {
         return Err(BooleanError::TooManyVertices);
     }
+    validate_rings(a.iter().chain(b))?;
+    work.spend_each(total, SEGMENT_MEMORY)?;
     let mut segments = grid_segments(a)?;
     let mut other = grid_segments(b)?;
     for segment in &mut other {
@@ -737,11 +763,19 @@ fn overlay(a: &[Ring], b: &[Ring], operation: Operation) -> Result<Area, Boolean
     }
     segments.extend(other);
     segments.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
-    let mut budget = Budget::new();
-    let segments = snap_round(&segments, &mut budget)?;
-    let edges = boundary_edges(&segments, operation, &mut budget)?;
-    let rings = trace_rings(&edges, &mut budget)?;
-    canonical_area(rings, &mut budget)
+    let segments = snap_round(&segments, work)?;
+    let edges = boundary_edges(&segments, operation, work)?;
+    let rings = trace_rings(&edges, work)?;
+    canonical_area(rings, work)
+}
+
+/// Every coordinate of `rings` is within the limits: checked before any
+/// unit is charged, so that invalid input spends nothing.
+fn validate_rings<'a>(rings: impl Iterator<Item = &'a Ring>) -> Result<(), BooleanError> {
+    for point in rings.flatten() {
+        grid_point(*point)?;
+    }
+    Ok(())
 }
 
 fn validate_areas(a: &Area, b: &Area) -> Result<(), BooleanError> {
@@ -754,18 +788,21 @@ fn validate_areas(a: &Area, b: &Area) -> Result<(), BooleanError> {
             return Err(BooleanError::TooManyVertices);
         }
     }
-    for point in a.rings().chain(b.rings()).flatten() {
-        grid_point(*point)?;
-    }
-    Ok(())
+    validate_rings(a.rings().chain(b.rings()))
 }
 
-fn overlay_areas(a: &Area, b: &Area, operation: Operation) -> Result<Area, BooleanError> {
+fn overlay_areas(
+    a: &Area,
+    b: &Area,
+    operation: Operation,
+    work: &mut Work,
+) -> Result<Area, BooleanError> {
     validate_areas(a, b)?;
     overlay(
         &a.rings().cloned().collect::<Vec<_>>(),
         &b.rings().cloned().collect::<Vec<_>>(),
         operation,
+        work,
     )
 }
 
@@ -885,7 +922,21 @@ impl Area {
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
     /// [`BooleanError::TooComplex`] when the work budget is exceeded.
     pub fn from_rings(rings: &[Ring], rule: FillRule) -> Result<Self, BooleanError> {
-        overlay(rings, &[], Operation::Fill(rule))
+        Self::from_rings_within(rings, rule, &mut Work::new(Work::DEFAULT_UNITS))
+    }
+
+    /// As [`Self::from_rings`], charging `work`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_rings`]; [`BooleanError::TooComplex`] when `work`
+    /// runs out, and then it stays spent.
+    pub fn from_rings_within(
+        rings: &[Ring],
+        rule: FillRule,
+        work: &mut Work,
+    ) -> Result<Self, BooleanError> {
+        overlay(rings, &[], Operation::Fill(rule), work)
     }
 
     /// Points in `self` or in `other`.
@@ -895,7 +946,17 @@ impl Area {
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
     /// [`BooleanError::TooComplex`] when the work budget is exceeded.
     pub fn union(&self, other: &Self) -> Result<Self, BooleanError> {
-        overlay_areas(self, other, Operation::Union)
+        self.union_within(other, &mut Work::new(Work::DEFAULT_UNITS))
+    }
+
+    /// As [`Self::union`], charging `work`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::union`]; [`BooleanError::TooComplex`] when `work` runs
+    /// out, and then it stays spent.
+    pub fn union_within(&self, other: &Self, work: &mut Work) -> Result<Self, BooleanError> {
+        overlay_areas(self, other, Operation::Union, work)
     }
 
     /// Points in `self` and not in `other`.
@@ -905,7 +966,17 @@ impl Area {
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
     /// [`BooleanError::TooComplex`] when the work budget is exceeded.
     pub fn difference(&self, other: &Self) -> Result<Self, BooleanError> {
-        overlay_areas(self, other, Operation::Difference)
+        self.difference_within(other, &mut Work::new(Work::DEFAULT_UNITS))
+    }
+
+    /// As [`Self::difference`], charging `work`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::difference`]; [`BooleanError::TooComplex`] when `work`
+    /// runs out, and then it stays spent.
+    pub fn difference_within(&self, other: &Self, work: &mut Work) -> Result<Self, BooleanError> {
+        overlay_areas(self, other, Operation::Difference, work)
     }
 
     /// Points in both `self` and `other`.
@@ -915,15 +986,39 @@ impl Area {
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
     /// [`BooleanError::TooComplex`] when the work budget is exceeded.
     pub fn intersection(&self, other: &Self) -> Result<Self, BooleanError> {
-        overlay_areas(self, other, Operation::Intersection)
+        self.intersection_within(other, &mut Work::new(Work::DEFAULT_UNITS))
+    }
+
+    /// As [`Self::intersection`], charging `work`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::intersection`]; [`BooleanError::TooComplex`] when `work`
+    /// runs out, and then it stays spent.
+    pub fn intersection_within(&self, other: &Self, work: &mut Work) -> Result<Self, BooleanError> {
+        overlay_areas(self, other, Operation::Intersection, work)
     }
 
     /// The union of every area in `areas`; empty for no area.
     ///
     /// # Errors
     ///
-    /// As [`Self::union`].
+    /// As [`Self::union`]; the unions share one budget of
+    /// [`Work::DEFAULT_UNITS`].
     pub fn union_all(areas: &[Self]) -> Result<Self, BooleanError> {
+        Self::union_all_within(areas, &mut Work::new(Work::DEFAULT_UNITS))
+    }
+
+    /// As [`Self::union_all`], charging `work`. The areas are united in
+    /// pairs, level by level (a balanced tree): every vertex takes part in
+    /// about log₂ n unions, not n. One area is made canonical, as its union
+    /// with the empty area.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::union`]; [`BooleanError::TooComplex`] when `work` runs
+    /// out, and then it stays spent.
+    pub fn union_all_within(areas: &[Self], work: &mut Work) -> Result<Self, BooleanError> {
         let mut count = 0_usize;
         for ring in areas.iter().flat_map(Self::rings) {
             count = count
@@ -933,14 +1028,24 @@ impl Area {
                 return Err(BooleanError::TooManyVertices);
             }
         }
-        for point in areas.iter().flat_map(Self::rings).flatten() {
-            grid_point(*point)?;
+        validate_rings(areas.iter().flat_map(Self::rings))?;
+        if let [only] = areas {
+            return Self::empty().union_within(only, work);
         }
-        let mut result = Self::empty();
-        for area in areas {
-            result = result.union(area)?;
+        let mut level: Vec<Cow<'_, Self>> = areas.iter().map(Cow::Borrowed).collect();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut items = level.into_iter();
+            while let Some(first) = items.next() {
+                next.push(match items.next() {
+                    Some(second) => Cow::Owned(first.union_within(&second, work)?),
+                    None => first,
+                });
+            }
+            level = next;
         }
-        Ok(result)
+        // With two areas or more the last one is the result of a union.
+        Ok(level.pop().map(Cow::into_owned).unwrap_or_default())
     }
 
     /// The two areas share at least one point on the grid: they overlap, share
@@ -951,25 +1056,39 @@ impl Area {
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`], or
     /// [`BooleanError::TooComplex`] when the contact work budget is exceeded.
     pub fn touches_or_overlaps(&self, other: &Self) -> Result<bool, BooleanError> {
+        self.touches_or_overlaps_within(other, &mut Work::new(Work::DEFAULT_UNITS))
+    }
+
+    /// As [`Self::touches_or_overlaps`], charging `work`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::touches_or_overlaps`]; [`BooleanError::TooComplex`] when
+    /// `work` runs out, and then it stays spent.
+    pub fn touches_or_overlaps_within(
+        &self,
+        other: &Self,
+        work: &mut Work,
+    ) -> Result<bool, BooleanError> {
         validate_areas(self, other)?;
+        work.spend_each(self.vertex_count() + other.vertex_count(), SEGMENT_MEMORY)?;
         let left = grid_segments(&self.rings().cloned().collect::<Vec<_>>())?;
         let right = grid_segments(&other.rings().cloned().collect::<Vec<_>>())?;
-        let mut budget = Budget::new();
-        budget.spend_sort(left.len() + right.len())?;
+        work.spend_sort(left.len() + right.len())?;
         // Boundary contact: each segment of `left` searches the hierarchy of
         // `right` for a segment it meets.
         let boxes: Vec<Bounds> = right.iter().map(|&s| Bounds::of_segment(s)).collect();
         let tree = Bvh::new(&boxes);
         for &segment in &left {
             let own = Bounds::of_segment(segment);
-            let mut work = 0;
+            let mut visited = 0;
             let found = tree.search(
                 |bounds| bounds.meets_segment(segment),
                 None,
-                &mut work,
+                &mut visited,
                 |item| boxes[item].overlaps(own) && segments_meet(segment, right[item]),
             );
-            budget.spend(work)?;
+            work.spend(visited)?;
             if found {
                 return Ok(true);
             }
@@ -977,17 +1096,18 @@ impl Area {
         // No boundary contact: each ring is wholly inside or outside the other
         // area, so one vertex per ring decides (non-zero rule).
         for (area, segments) in [(self, &right), (other, &left)] {
-            budget.spend_sort(segments.len())?;
+            work.spend_sort(segments.len())?;
             let index = WindingIndex::new(segments);
             for ring in area.rings() {
                 let Some(&first) = ring.first() else {
                     continue;
                 };
                 let point = grid_point(first)?;
-                let mut work = 1;
+                let mut visited = 1;
                 let inside =
-                    index.windings(i128::from(point.x), i128::from(point.y), 1, &mut work)[0] != 0;
-                budget.spend(work)?;
+                    index.windings(i128::from(point.x), i128::from(point.y), 1, &mut visited)[0]
+                        != 0;
+                work.spend(visited)?;
                 if inside {
                     return Ok(true);
                 }
@@ -1022,7 +1142,7 @@ mod tests {
     fn split_segments(segments: &[GridSegment]) -> Vec<GridSegment> {
         let mut sorted = segments.to_vec();
         sorted.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
-        snap_round(&sorted, &mut Budget::new()).unwrap()
+        snap_round(&sorted, &mut Work::new(Work::DEFAULT_UNITS)).unwrap()
     }
 
     fn square(x: f64, y: f64, side: f64) -> Ring {
@@ -1155,7 +1275,8 @@ mod tests {
     fn winding_on_each_side_respects_direction() {
         let windings = |ring: Ring| {
             let segments = split_segments(&grid_segments(&[ring]).unwrap());
-            let (edges, left, right) = edge_windings(&segments, &mut Budget::new()).unwrap();
+            let (edges, left, right) =
+                edge_windings(&segments, &mut Work::new(Work::DEFAULT_UNITS)).unwrap();
             let e = edges
                 .iter()
                 .position(|e| e.start.y == 0 && e.end.y == 0)
@@ -1171,7 +1292,8 @@ mod tests {
         let segments = split_segments(
             &grid_segments(&[square(0.0, 0.0, 4.0), square(1.0, 1.0, 1.0)]).unwrap(),
         );
-        let (edges, left, right) = edge_windings(&segments, &mut Budget::new()).unwrap();
+        let (edges, left, right) =
+            edge_windings(&segments, &mut Work::new(Work::DEFAULT_UNITS)).unwrap();
         let e = edges
             .iter()
             .position(|e| e.start.y == 1024 && e.end.y == 1024)
