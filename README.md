@@ -5,11 +5,11 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P4 «Telaio e anteprima» completata il 2026-12-18: l'app apre un
-> ricamo (dialogo, file picker o trascinamento), lo mostra nelle viste
-> Realistica, Punti e Contorni e lo salva in 10 formati, sul desktop e nel
-> browser. 50.000 punti scorrono a più di 1.000 fps sul desktop e al refresh
-> dello schermo nel browser. Prossima fase: P5, editor di base (vedi
+> **Stato:** P5 «Editor di base» completata il 2026-12-19: si disegnano
+> linee, colonne, riempimenti e forme, si modificano con selezione, nodi e
+> pannello Proprietà in Semplice ed Esperto, si salvano nel file `.ric` e si
+> esportano in 10 formati macchina, sul desktop e nel browser. Prossima fase:
+> P6, geometria booleana e controllo cucitura (vedi
 > [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
