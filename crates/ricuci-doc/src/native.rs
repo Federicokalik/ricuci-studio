@@ -53,8 +53,6 @@ pub enum NativeError {
     Malformed(String),
     /// The content breaks a limit or a range; the reason, in English.
     Invalid(String),
-    /// Not written yet (P5 contract skeleton).
-    NotImplemented,
 }
 
 impl fmt::Display for NativeError {
@@ -65,7 +63,6 @@ impl fmt::Display for NativeError {
             Self::UnsupportedVersion(v) => write!(f, "unsupported file version {v}"),
             Self::Malformed(m) => write!(f, "malformed file: {m}"),
             Self::Invalid(m) => write!(f, "invalid file: {m}"),
-            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }

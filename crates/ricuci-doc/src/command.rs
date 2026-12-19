@@ -561,8 +561,6 @@ pub enum CommandError {
     TooManyNodes,
     /// The command has no objects to work on.
     Empty,
-    /// Not written yet (P5 contract skeleton).
-    NotImplemented,
 }
 
 impl fmt::Display for CommandError {
@@ -586,7 +584,6 @@ impl fmt::Display for CommandError {
             Self::TooManyObjects => f.write_str("too many objects"),
             Self::TooManyNodes => f.write_str("too many nodes"),
             Self::Empty => f.write_str("the command has no objects"),
-            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }

@@ -108,8 +108,6 @@ pub enum BooleanError {
     /// one operation (P6 security review): the caller treats the shape as
     /// too complex.
     TooComplex,
-    /// Not written yet (P6 contract skeleton, removed at the close of P6).
-    NotImplemented,
 }
 
 impl fmt::Display for BooleanError {
@@ -118,7 +116,6 @@ impl fmt::Display for BooleanError {
             Self::TooManyVertices => f.write_str("too many vertices for a boolean operation"),
             Self::OutOfRange => f.write_str("a coordinate or a parameter is out of range"),
             Self::TooComplex => f.write_str("the shape is too complex for a boolean operation"),
-            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }

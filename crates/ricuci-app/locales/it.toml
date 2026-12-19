@@ -247,7 +247,6 @@ native_not_ricuci = "il file non è un disegno di Ricuci."
 native_unsupported_version = "il file è di una versione più recente di Ricuci ({version})."
 native_malformed = "il file è danneggiato."
 native_invalid = "il file contiene dati che Ricuci non accetta."
-native_not_ready = "il lettore dei file .ric non è ancora pronto."
 other = "errore sconosciuto."
 
 [object]

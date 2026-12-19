@@ -27,15 +27,17 @@ fn rows(poly: &[Vec2], spacing: f64, compensation: f64) -> Result<Vec<Row>, Stit
     let mut result = Vec::new();
     for k in 0..=count as usize {
         let y = min.y + k as f64 * spacing;
+        // The polygon is convex (concave ones go through the zones): a row
+        // through a vertex can list it twice, the row is still first to last.
         let xs = horizontal_intersections(poly, y);
-        if xs.len() > 2 {
-            return Err(StitchError::ConcaveRegion);
-        }
-        if xs.len() == 2 && xs[1] > xs[0] {
+        if let (Some(&left), Some(&right)) = (xs.first(), xs.last())
+            && xs.len() >= 2
+            && right > left
+        {
             result.push(Row {
                 y,
-                left: xs[0] - compensation,
-                right: xs[1] + compensation,
+                left: left - compensation,
+                right: right + compensation,
                 index: k,
             });
         }

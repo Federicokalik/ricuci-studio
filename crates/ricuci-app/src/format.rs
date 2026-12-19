@@ -12,7 +12,6 @@ use crate::i18n::tr;
 #[must_use]
 pub fn stitch_error_text(err: &StitchError) -> String {
     match err {
-        StitchError::ConcaveRegion => tr("props.error_generic").to_owned(),
         StitchError::TooLarge => tr("props.error_too_large").to_owned(),
         StitchError::EmptyGeometry => tr("props.error_empty").to_owned(),
         StitchError::InvalidParameter { .. } => tr("props.error_invalid").to_owned(),
@@ -139,13 +138,6 @@ mod tests {
         assert_eq!(count(9302), "9302");
         assert_eq!(count(50_000), "50.000");
         assert_eq!(count(1_234_567), "1.234.567");
-    }
-
-    #[test]
-    fn the_concave_error_no_longer_promises_a_future_fill() {
-        let text = stitch_error_text(&StitchError::ConcaveRegion);
-        assert_eq!(text, tr("props.error_generic"));
-        assert!(!text.contains("arriva presto"), "{text}");
     }
 
     #[test]

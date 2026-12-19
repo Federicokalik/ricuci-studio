@@ -1798,7 +1798,6 @@ fn native_error_text(err: &NativeError) -> String {
         ),
         NativeError::Malformed(_) => tr("error.native_malformed").to_owned(),
         NativeError::Invalid(_) => tr("error.native_invalid").to_owned(),
-        NativeError::NotImplemented => tr("error.native_not_ready").to_owned(),
         _ => tr("error.other").to_owned(),
     }
 }

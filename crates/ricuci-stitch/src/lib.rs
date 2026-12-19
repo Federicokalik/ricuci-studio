@@ -224,9 +224,6 @@ pub enum StitchError {
     NonFinite,
     /// A region's contour is not closed.
     OpenRegion,
-    /// A fill row crosses the contour more than twice. Concave regions are
-    /// split into zones in a later release (P6).
-    ConcaveRegion,
     /// The shape is larger than [`MAX_COORDINATE_MM`], or the shape with its
     /// parameters would give more than [`MAX_STITCHES`] stitches.
     TooLarge,
@@ -239,7 +236,6 @@ impl fmt::Display for StitchError {
             Self::EmptyGeometry => f.write_str("the shape has no length or no area"),
             Self::NonFinite => f.write_str("the shape has a non-finite coordinate"),
             Self::OpenRegion => f.write_str("the region's contour is not closed"),
-            Self::ConcaveRegion => f.write_str("concave regions are not supported yet"),
             Self::TooLarge => f.write_str("the shape would give too many stitches"),
         }
     }
