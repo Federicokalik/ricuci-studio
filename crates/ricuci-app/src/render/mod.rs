@@ -111,6 +111,34 @@ fn project_local(
     ]
 }
 
+/// What the canvas draws under the floating glass panels (ADR 0015, point 2):
+/// the stage, the hoop field and its grid, in the theme colours. The renderer
+/// draws them with the stitches into the texture it blurs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassBackdrop {
+    /// Width and height of the hoop field, mm, centred on the origin.
+    pub hoop_mm: [f32; 2],
+    /// Colour around the hoop.
+    pub stage: Color32,
+    /// Colour of the hoop field.
+    pub field: Color32,
+    /// Fine grid lines (every 2.5 mm).
+    pub line: Color32,
+    /// Coarse grid lines (every 10 mm).
+    pub line2: Color32,
+}
+
+/// Per-frame options of the stitch callback besides the view and the camera.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FrameOptions {
+    /// Draw the canvas also into the blurred texture of the glass panels.
+    /// `None` without floating panels: no extra work.
+    pub glass: Option<GlassBackdrop>,
+    /// The Trama playhead: instances from this index on are drawn faded.
+    /// `None` draws every instance sewn.
+    pub playhead: Option<u32>,
+}
+
 /// A paint callback that draws one design's mesh in the current view.
 pub struct StitchCallback {
     /// Generation of the design, to upload its mesh once.
@@ -121,13 +149,18 @@ pub struct StitchCallback {
     instances: u32,
     /// Uniform of the frame.
     uniforms: Uniforms,
+    /// Glass backdrop and playhead.
+    #[allow(dead_code)] // Read by the glass pass and the playhead (P5 slice R).
+    options: FrameOptions,
 }
 
 impl StitchCallback {
     /// The callback of `mesh` for one frame: `viewport` is the rectangle of
     /// the canvas in points, `camera` the view, `pixels_per_point` the scale
-    /// of the screen and `ink2` the theme colour of the dashed jumps.
+    /// of the screen, `ink2` the theme colour of the dashed jumps and
+    /// `options` the glass backdrop and the playhead.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         generation: u64,
         mesh: Arc<StitchMesh>,
@@ -136,6 +169,7 @@ impl StitchCallback {
         viewport: Rect,
         pixels_per_point: f32,
         ink2: Color32,
+        options: &FrameOptions,
     ) -> Self {
         let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
             pixels_per_point
@@ -165,6 +199,7 @@ impl StitchCallback {
             mesh,
             instances,
             uniforms,
+            options: *options,
         }
     }
 }

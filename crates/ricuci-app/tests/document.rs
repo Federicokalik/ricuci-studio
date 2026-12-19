@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use ricuci_app::document::{self, OpenError};
-use ricuci_app::mesh;
+use ricuci_app::editor::Editor;
 use ricuci_formats::{Format, TrimMode, WRITABLE, WriteOptions};
 
 /// A file of the public corpus of `ricuci-formats`.
@@ -31,12 +31,17 @@ const SAMPLES: [(&str, Format, usize); 3] = [
 fn pes_dst_and_jef_open_with_their_stitches() {
     for (name, format, stitches) in SAMPLES {
         let bytes = corpus(name);
-        let loaded = document::open(name, &bytes).unwrap();
-        assert_eq!(loaded.file_name, name);
-        assert_eq!(loaded.format, Some(format), "{name}");
-        assert_eq!(loaded.mesh.stats.stitches, stitches, "{name}");
-        let expected = mesh::build(&ricuci_formats::read(format, &bytes).unwrap());
-        assert_eq!(*loaded.mesh, expected, "{name}");
+        let opened = document::open(name, &bytes).unwrap();
+        assert_eq!(opened.file_name, name);
+        assert_eq!(opened.format, Some(format), "{name}");
+        let editor = Editor::from_document(opened.document, opened.file_name, opened.format);
+        assert_eq!(editor.mesh().stats.stitches, stitches, "{name}");
+        // One stitch block per colour block of the file.
+        assert_eq!(
+            editor.document().objects.len(),
+            editor.mesh().stats.colors,
+            "{name}"
+        );
     }
 }
 
@@ -66,14 +71,17 @@ fn bad_files_give_an_error() {
 }
 
 #[test]
-fn saving_gives_the_bytes_of_the_writer() {
-    let loaded = document::open("unicorn-6x10.jef", &corpus("unicorn-6x10.jef")).unwrap();
+fn exporting_an_opened_file_gives_the_bytes_of_the_writer() {
+    let bytes = corpus("unicorn-6x10.jef");
+    let read = ricuci_formats::read(Format::Jef, &bytes).unwrap();
+    let opened = document::open("unicorn-6x10.jef", &bytes).unwrap();
+    let editor = Editor::from_document(opened.document, opened.file_name, opened.format);
     let date = "20261218120000";
     for format in WRITABLE {
-        let saved = document::save(&loaded, format, "Unicorno", date);
+        let saved = document::export(editor.output(), format, "Unicorno", date);
         let expected = ricuci_formats::write(
             format,
-            &loaded.design,
+            &read,
             &WriteOptions {
                 label: Some("Unicorno".to_owned()),
                 date: Some(date.to_owned()),
@@ -119,7 +127,11 @@ fn a_far_design_is_centred_in_a_small_hoop() {
         ],
         ..MachineDesign::default()
     };
-    let loaded = document::LoadedDesign::from_design("far.dst", Some(Format::Dst), design);
-    assert_eq!(loaded.hoop_mm, [100.0, 100.0]);
-    assert_eq!(loaded.offset_mm, [-1_205.0, 0.0]);
+    let doc = ricuci_doc::Document::from_machine(&design, document::block_name).unwrap();
+    assert_eq!([doc.hoop.width_mm, doc.hoop.height_mm], [100.0, 100.0]);
+    // Moved by whole tenths so that its centre is at the origin (P5).
+    let bounds = Editor::from_document(doc, "far.dst".into(), Some(Format::Dst))
+        .mesh()
+        .bounds_mm;
+    assert_eq!(bounds, Some([-5.0, 0.0, 5.0, 0.0]));
 }

@@ -17,6 +17,10 @@
 //!   A block without a thread takes [`FALLBACK_PALETTE`].
 //! - **Order.** Instances follow the sewing order, so a later stitch covers an
 //!   earlier one, as on the fabric.
+//! - **Objects** (P5, ADR 0015). [`build_from`] also gives, for each object of
+//!   the document, the range of its instances ([`InstanceSpan`]), and marks the
+//!   instances of vector shapes: the Contorni view skips them and draws the
+//!   real outline instead.
 //!
 //! Byte layout of an instance ([`SegmentInstance::BYTES`], little-endian):
 //!
@@ -26,14 +30,14 @@
 //! | 8 | `b` | 2 × f32, mm | `Float32x2` |
 //! | 16 | `rgba` | 4 × u8 | `Unorm8x4` |
 //! | 20 | `kind` | u32 | `Uint32` |
+//!
+//! `kind`: bit 0 is the [`SegmentKind`] (0 stitch, 1 jump); bit 1 is set for
+//! the instances of a vector shape ([`SegmentInstance::vector`]).
 
 use ricuci_doc::machine::{Command, MachineDesign, Record};
+use ricuci_doc::{Document, MachineOutput, ObjectBody, ObjectId};
 
-/// Colours of the blocks whose thread the file does not give, as `0xRRGGBB`.
-/// Our own set: distinct on both themes, in this order.
-pub const FALLBACK_PALETTE: [u32; 8] = [
-    0x1F_4E_79, 0xC0_39_2B, 0x1A_7A_50, 0xC8_86_1F, 0x6C_3B_8E, 0x2E_86_AB, 0x8E_44_2D, 0x4A_4A_4A,
-];
+pub use ricuci_doc::FALLBACK_PALETTE;
 
 /// What a segment is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,6 +70,8 @@ pub struct SegmentInstance {
     pub rgba: [u8; 4],
     /// Stitch or jump.
     pub kind: SegmentKind,
+    /// The segment belongs to a vector shape, not to a stitch block.
+    pub vector: bool,
 }
 
 impl SegmentInstance {
@@ -78,7 +84,8 @@ impl SegmentInstance {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(&self.rgba);
-        out.extend_from_slice(&self.kind.as_u32().to_le_bytes());
+        let kind = self.kind.as_u32() | if self.vector { 2 } else { 0 };
+        out.extend_from_slice(&kind.to_le_bytes());
     }
 }
 
@@ -90,6 +97,17 @@ pub struct ColorBlock {
     /// Index of the first instance of the block.
     pub first: usize,
     /// Number of instances of the block.
+    pub count: usize,
+}
+
+/// The instances of one object of the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceSpan {
+    /// The object.
+    pub id: ObjectId,
+    /// Index of its first instance.
+    pub first: usize,
+    /// Number of its instances.
     pub count: usize,
 }
 
@@ -122,6 +140,9 @@ pub struct StitchMesh {
     pub bounds_mm: Option<[f32; 4]>,
     /// Figures of the design.
     pub stats: DesignStats,
+    /// The instances of each object, in sewing order; empty for a mesh built
+    /// from a machine design alone ([`build`]).
+    pub spans: Vec<InstanceSpan>,
 }
 
 impl StitchMesh {
@@ -159,7 +180,44 @@ fn rgba(rgb: u32) -> [u8; 4] {
 /// Builds the mesh of `design` with the rules of the module documentation.
 #[must_use]
 pub fn build(design: &MachineDesign) -> StitchMesh {
+    build_indexed(design).0
+}
+
+/// Builds the mesh of the export of `doc`: the mesh of `output.design`, with
+/// the instances of each object ([`StitchMesh::spans`]) and the vector shapes
+/// marked.
+#[must_use]
+pub fn build_from(output: &MachineOutput, doc: &Document) -> StitchMesh {
+    let (mut mesh, before) = build_indexed(&output.design);
+    for span in &output.spans {
+        let (Some(&first), Some(&end)) =
+            (before.get(span.records.start), before.get(span.records.end))
+        else {
+            continue;
+        };
+        let count = end.saturating_sub(first);
+        let vector = doc
+            .object(span.id)
+            .is_some_and(|o| matches!(o.body, ObjectBody::Shape { .. }));
+        if vector {
+            for instance in mesh.instances.iter_mut().skip(first).take(count) {
+                instance.vector = true;
+            }
+        }
+        mesh.spans.push(InstanceSpan {
+            id: span.id,
+            first,
+            count,
+        });
+    }
+    mesh
+}
+
+/// The mesh, and for each record index the number of instances before it
+/// (one more entry than records).
+fn build_indexed(design: &MachineDesign) -> (StitchMesh, Vec<usize>) {
     let mut mesh = StitchMesh::default();
+    let mut before = Vec::with_capacity(design.records.len() + 1);
     let mut block = 0usize;
     let block_rgb = |block: usize| {
         design.threads.get(block).map_or_else(
@@ -172,6 +230,7 @@ pub fn build(design: &MachineDesign) -> StitchMesh {
     let mut bounds: Option<[f64; 4]> = None;
 
     for (i, record) in design.records.iter().enumerate() {
+        before.push(mesh.instances.len());
         let here = to_mm(record);
         if record.command != Command::End {
             let b = bounds.get_or_insert([here[0], here[1], here[0], here[1]]);
@@ -231,7 +290,8 @@ pub fn build(design: &MachineDesign) -> StitchMesh {
         mesh.stats.height_mm = b[3] - b[1];
         mesh.bounds_mm = Some([b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32]);
     }
-    mesh
+    before.push(mesh.instances.len());
+    (mesh, before)
 }
 
 /// Appends one segment and counts it in the open block, if any. A jump before
@@ -249,6 +309,7 @@ fn push(
         b: to_f32(b),
         rgba: rgba(rgb),
         kind,
+        vector: false,
     });
     if let Some(block) = open.and_then(|i| mesh.blocks.get_mut(i)) {
         block.count += 1;
@@ -387,6 +448,7 @@ mod tests {
             b: [0.5, 0.0],
             rgba: [1, 2, 3, 255],
             kind: SegmentKind::Jump,
+            vector: false,
         };
         let bytes = to_bytes(&[instance]);
         assert_eq!(bytes.len(), SegmentInstance::BYTES);
@@ -395,6 +457,51 @@ mod tests {
         assert_eq!(&bytes[8..12], &0.5f32.to_le_bytes());
         assert_eq!(&bytes[16..20], &[1, 2, 3, 255]);
         assert_eq!(&bytes[20..24], &1u32.to_le_bytes());
+        let vector = to_bytes(&[SegmentInstance {
+            vector: true,
+            ..instance
+        }]);
+        assert_eq!(&vector[20..24], &3u32.to_le_bytes());
+    }
+
+    #[test]
+    fn objects_get_their_instances_and_shapes_are_marked() {
+        use ricuci_doc::{BlockKind, BlockPoint, Object, StitchCache, Vec2};
+        let block = |id: u64, xs: &[f64]| Object {
+            id: ObjectId(id),
+            name: String::new(),
+            thread: None,
+            body: ObjectBody::StitchBlock {
+                points: xs
+                    .iter()
+                    .map(|&x| BlockPoint {
+                        pos: Vec2::new(x, 0.0),
+                        kind: BlockKind::Stitch,
+                    })
+                    .collect(),
+                color_change_at: None,
+            },
+        };
+        let mut doc = Document::new();
+        doc.objects = vec![block(0, &[0.0, 1.0, 2.0]), block(1, &[3.0, 4.0])];
+        let output = doc.to_machine(&mut StitchCache::new());
+        let mesh = build_from(&output, &doc);
+        assert_eq!(
+            mesh.spans,
+            [
+                InstanceSpan {
+                    id: ObjectId(0),
+                    first: 0,
+                    count: 2
+                },
+                InstanceSpan {
+                    id: ObjectId(1),
+                    first: 2,
+                    count: 1
+                },
+            ]
+        );
+        assert!(mesh.instances.iter().all(|i| !i.vector));
     }
 
     #[test]

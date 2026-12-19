@@ -112,14 +112,16 @@ fn vs_main(
     out.color = color;
     out.seg_a = a_pt;
     out.seg_b = b_pt;
-    out.kind = kind;
+    // Bit 0: jump. Bit 1: the segment of a vector shape (mesh.rs).
+    let jump = kind & 1u;
+    out.kind = jump;
 
     var visible = true;
-    if kind == 1u && mode != 1u {
+    if jump == 1u && mode != 1u {
         // Jumps are hidden in the Realistica and Contorni views.
         visible = false;
     }
-    let dot_active = mode == 1u && kind == 0u && len > 4.0;
+    let dot_active = mode == 1u && jump == 0u && len > 4.0;
 
     var pos = a_pt;
     if mode == 0u {

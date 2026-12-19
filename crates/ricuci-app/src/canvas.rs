@@ -13,8 +13,9 @@
 //! the controls above them: the Vista switch at the top centre and, in
 //! development mode, the frame counter at the top right.
 //!
-//! [`RicuciApp`](crate::RicuciApp) owns the [`CanvasState`] and passes it with
-//! the [`Scene`] at every frame.
+//! [`RicuciApp`](crate::RicuciApp) owns the [`CanvasState`] and the
+//! [`Editor`] and passes them with the [`Scene`] at every frame. The tools of
+//! the editor (P5) work on the [`Editor`] here.
 
 use std::sync::Arc;
 
@@ -25,11 +26,11 @@ use eframe::egui::{
 
 use crate::bench::BenchRun;
 use crate::camera::Camera;
-use crate::document::LoadedDesign;
+use crate::editor::Editor;
 use crate::format;
 use crate::frame_stats::FrameStats;
 use crate::i18n::{tr, tr_args};
-use crate::render::{self, StitchCallback};
+use crate::render::{self, FrameOptions, GlassBackdrop, StitchCallback};
 use crate::theme::{self, Palette};
 use crate::view::ViewMode;
 
@@ -88,30 +89,19 @@ impl Default for CanvasState {
     }
 }
 
-/// What the canvas shows this frame.
-#[derive(Debug, Clone, Copy)]
-pub struct Scene<'a> {
-    /// Width and height of the hoop, in millimetres.
-    pub hoop_mm: [f64; 2],
-    /// The open design, if any.
-    pub design: Option<&'a LoadedDesign>,
+/// How the canvas draws this frame, besides the document.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Scene {
     /// Development mode: frame counter and continuous repaint.
     pub dev: bool,
     /// CPU time of the previous frame in seconds, from eframe, if known.
     pub cpu_s: Option<f32>,
-}
-
-impl Scene<'_> {
-    /// The scene of an empty hoop.
-    #[must_use]
-    pub fn empty() -> Self {
-        Scene {
-            hoop_mm: DEFAULT_HOOP_MM,
-            design: None,
-            dev: false,
-            cpu_s: None,
-        }
-    }
+    /// The floating panels need the blurred canvas behind them (ADR 0015,
+    /// point 2).
+    pub glass: bool,
+    /// The Trama playhead: instances before it are sewn, the others are drawn
+    /// faded. `None` draws every instance sewn.
+    pub playhead: Option<u32>,
 }
 
 /// The field of a hoop of `hoop_mm` in model millimetres.
@@ -187,16 +177,21 @@ pub struct CanvasOutput {
 /// When `state.fit_pending` is set, the hoop is framed in the viewport first;
 /// the application asks for it on the first frame, when a design opens and when
 /// the user presses «Adatta».
-pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> CanvasOutput {
+pub fn show(
+    ui: &mut egui::Ui,
+    state: &mut CanvasState,
+    editor: &mut Editor,
+    scene: &Scene,
+) -> CanvasOutput {
     let palette = theme::palette_of(ui);
+    let hoop_mm = editor.hoop_mm();
+    let mesh = Arc::clone(editor.mesh());
     let size = ui.available_size();
     let (viewport, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let time = ui.input(|i| i.time);
 
     if std::mem::take(&mut state.fit_pending) {
-        state
-            .camera
-            .fit(fit_rect(scene.hoop_mm), viewport, FIT_MARGIN_PT);
+        state.camera.fit(fit_rect(hoop_mm), viewport, FIT_MARGIN_PT);
     }
 
     // Before painting, so that the frame shows the view the input just asked for.
@@ -222,17 +217,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
 
     // Advance the automatic measurement, if any, before painting this frame.
     if let Some(bench) = state.bench.as_mut() {
-        let stitches = scene.design.map_or_else(
-            || bench.options().stitches,
-            |design| design.mesh.stats.stitches,
-        );
+        let stitches = if mesh.instances.is_empty() {
+            bench.options().stitches
+        } else {
+            mesh.stats.stitches
+        };
         let step = bench.advance(time, scene.cpu_s, stitches, render::backend_name());
         if state.view != step.view {
             state.frame_stats.clear();
         }
         state.view = step.view;
         state.show_counter = true;
-        apply_bench_camera(&mut state.camera, step.view_time, viewport, scene);
+        apply_bench_camera(&mut state.camera, step.view_time, viewport, hoop_mm);
         if !step.finished {
             ui.ctx().request_repaint();
         } else if !cfg!(target_arch = "wasm32") {
@@ -256,25 +252,27 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
 
     {
         let painter = ui.painter_at(viewport);
-        paint(&painter, &state.camera, viewport, scene.hoop_mm, &palette);
+        paint(&painter, &state.camera, viewport, hoop_mm, &palette);
 
-        if let Some(design) = scene.design
-            && !design.mesh.instances.is_empty()
-        {
-            // The design is shown centred in its hoop: moving the camera the
-            // other way moves the stitches by `offset_mm`.
-            let mut camera = state.camera;
-            camera.set_center(
-                camera.center() - Vec2::new(design.offset_mm[0] as f32, design.offset_mm[1] as f32),
-            );
+        if !mesh.instances.is_empty() || scene.glass {
             let callback = StitchCallback::new(
-                design.generation,
-                Arc::clone(&design.mesh),
+                editor.generation(),
+                Arc::clone(&mesh),
                 state.view,
-                &camera,
+                &state.camera,
                 viewport,
                 ui.ctx().pixels_per_point(),
                 palette.ink2,
+                &FrameOptions {
+                    glass: scene.glass.then(|| GlassBackdrop {
+                        hoop_mm: [hoop_mm[0] as f32, hoop_mm[1] as f32],
+                        stage: palette.stage,
+                        field: palette.panel_solid,
+                        line: palette.line,
+                        line2: palette.line2,
+                    }),
+                    playhead: scene.playhead,
+                },
             );
             painter.add(egui::Shape::Callback(
                 eframe::egui_wgpu::Callback::new_paint_callback(viewport, callback),
@@ -300,13 +298,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
                 .filter(|p| viewport.contains(*p))
         })
         .map(|pos| state.camera.to_model(pos, viewport))
-        .filter(|model| hoop_rect(scene.hoop_mm).contains(Pos2::new(model.x, model.y)));
+        .filter(|model| hoop_rect(hoop_mm).contains(Pos2::new(model.x, model.y)));
 
-    let label = match scene.design {
-        Some(design) => {
-            canvas_label_design(scene.hoop_mm, &design.file_name, design.mesh.stats.stitches)
-        }
-        None => canvas_label(scene.hoop_mm),
+    let label = if editor.document().objects.is_empty() {
+        canvas_label(hoop_mm)
+    } else {
+        canvas_label_design(hoop_mm, editor.file_name(), mesh.stats.stitches)
     };
     response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, label.clone()));
 
@@ -320,9 +317,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut CanvasState, scene: &Scene<'_>) -> Ca
 /// Moves the camera along the fixed benchmark path at `view_time` seconds
 /// since the start of the view: zoom between «Adatta» and four times «Adatta»,
 /// centre orbiting the centre of the design on a quarter of the hoop.
-fn apply_bench_camera(camera: &mut Camera, view_time: f64, viewport: Rect, scene: &Scene<'_>) {
+fn apply_bench_camera(camera: &mut Camera, view_time: f64, viewport: Rect, hoop_mm: [f64; 2]) {
     let mut fit = Camera::new();
-    fit.fit(fit_rect(scene.hoop_mm), viewport, FIT_MARGIN_PT);
+    fit.fit(fit_rect(hoop_mm), viewport, FIT_MARGIN_PT);
     let fit_zoom = fit.zoom();
 
     let t = if view_time.is_finite() {
@@ -335,8 +332,8 @@ fn apply_bench_camera(camera: &mut Camera, view_time: f64, viewport: Rect, scene
     let orbit = std::f64::consts::TAU * t / BENCH_ORBIT_PERIOD_S;
 
     // The design is centred in its hoop: the orbit goes round the origin.
-    let rx = (scene.hoop_mm[0] * 0.25) as f32;
-    let ry = (scene.hoop_mm[1] * 0.25) as f32;
+    let rx = (hoop_mm[0] * 0.25) as f32;
+    let ry = (hoop_mm[1] * 0.25) as f32;
     let center = Vec2::new(rx * orbit.cos() as f32, ry * orbit.sin() as f32);
 
     camera.set_zoom(fit_zoom * zoom_factor);

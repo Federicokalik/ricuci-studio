@@ -16,7 +16,8 @@ use crate::bench::{BenchOptions, BenchRun};
 use crate::bench_design;
 use crate::camera::ZOOM_STEP;
 use crate::canvas::{self, CanvasState, Scene};
-use crate::document::{self, LoadedDesign, OpenError};
+use crate::document::{self, OpenError};
+use crate::editor::Editor;
 use crate::files::{self, FileError, FileEvent, FileFailure, Files};
 use crate::fonts;
 use crate::format;
@@ -161,7 +162,7 @@ impl MessageState {
 pub struct RicuciApp {
     smoke_frames_left: Option<u32>,
     canvas: CanvasState,
-    design: Option<LoadedDesign>,
+    editor: Editor,
     dev: bool,
     /// CPU time of the previous frame, from eframe (`None` in the tests).
     cpu_s: Option<f32>,
@@ -206,22 +207,30 @@ impl RicuciApp {
         }
         let mut canvas = CanvasState::default();
         // The measurement draws the synthetic design unless a file is given.
-        let design = options.bench.as_ref().and_then(|bench| {
-            options.open_path.is_none().then(|| {
+        let editor = options
+            .bench
+            .as_ref()
+            .filter(|_| options.open_path.is_none())
+            .and_then(|bench| {
                 let count = format::count(bench.stitches);
-                LoadedDesign::from_design(
-                    &tr_args("dev.synthetic_name", &[("count", &count)]),
-                    None,
-                    bench_design::synthetic(bench.stitches),
-                )
+                let design = bench_design::synthetic(bench.stitches);
+                ricuci_doc::Document::from_machine(&design, document::block_name)
+                    .ok()
+                    .map(|doc| {
+                        Editor::from_document(
+                            doc,
+                            tr_args("dev.synthetic_name", &[("count", &count)]),
+                            None,
+                        )
+                    })
             })
-        });
+            .unwrap_or_default();
         canvas.bench = options.bench.clone().map(BenchRun::new);
         #[allow(unused_mut)]
         let mut app = Self {
             smoke_frames_left: options.smoke_frames,
             canvas,
-            design,
+            editor,
             dev: options.dev || cfg!(debug_assertions),
             cpu_s: None,
             document_name: tr("header.untitled").to_owned(),
@@ -247,10 +256,15 @@ impl RicuciApp {
         app
     }
 
-    /// The open design, if any.
+    /// The editor with the open document.
     #[must_use]
-    pub fn design(&self) -> Option<&LoadedDesign> {
-        self.design.as_ref()
+    pub fn editor(&self) -> &Editor {
+        &self.editor
+    }
+
+    /// The editor, to change the document from the tests.
+    pub fn editor_mut(&mut self) -> &mut Editor {
+        &mut self.editor
     }
 
     /// The view of the stitches.
@@ -259,19 +273,22 @@ impl RicuciApp {
         self.canvas.view
     }
 
-    /// Opens a machine file from its bytes, as the dialog and the drag and drop
-    /// do.
+    /// Opens a `.ric` or machine file from its bytes, as the dialog and the
+    /// drag and drop do.
     ///
     /// # Errors
     ///
     /// The [`OpenError`] of [`document::open`]; the open design stays.
     pub fn open_bytes(&mut self, file_name: &str, bytes: &[u8]) -> Result<(), OpenError> {
         match document::open(file_name, bytes) {
-            Ok(loaded) => {
-                let file = loaded.file_name.clone();
-                let stitches = format::count(loaded.mesh.stats.stitches);
-                let colors = loaded.mesh.stats.colors.to_string();
-                self.set_design(loaded);
+            Ok(opened) => {
+                let file = opened.file_name.clone();
+                let editor =
+                    Editor::from_document(opened.document, opened.file_name, opened.format);
+                let stats = editor.mesh().stats;
+                let stitches = format::count(stats.stitches);
+                let colors = stats.colors.to_string();
+                self.set_design(editor);
                 let text = tr_args(
                     "message.opened",
                     &[
@@ -300,28 +317,25 @@ impl RicuciApp {
         self.message = Some(MessageState::new(text, true, Vec::new()));
     }
 
-    /// Shows `loaded`: the document takes the name of the file without its
+    /// Shows `editor`: the document takes the name of the file without its
     /// extension, and the view frames the new hoop.
-    fn set_design(&mut self, loaded: LoadedDesign) {
-        let stem = loaded
-            .file_name
+    fn set_design(&mut self, editor: Editor) {
+        let file_name = editor.file_name();
+        let stem = file_name
             .rsplit_once('.')
-            .map_or(loaded.file_name.as_str(), |(stem, _)| stem);
+            .map_or(file_name, |(stem, _)| stem);
         if !stem.is_empty() {
             stem.clone_into(&mut self.document_name);
         }
         self.canvas.fit_pending = true;
         self.canvas.frame_stats.clear();
-        self.design = Some(loaded);
+        self.editor = editor;
     }
 
-    /// Width and height of the hoop in millimetres: the one of the open design,
-    /// or the default.
+    /// Width and height of the hoop in millimetres.
     #[must_use]
     pub fn hoop_mm(&self) -> [f64; 2] {
-        self.design
-            .as_ref()
-            .map_or(canvas::DEFAULT_HOOP_MM, |d| d.hoop_mm)
+        self.editor.hoop_mm()
     }
 
     /// The zoom in percent of the real size.
@@ -356,13 +370,13 @@ impl RicuciApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.stage))
             .show(ui, |ui| {
+                self.editor.refresh();
                 let scene = Scene {
-                    hoop_mm: self.hoop_mm(),
-                    design: self.design.as_ref(),
                     dev: self.dev,
                     cpu_s: self.cpu_s,
+                    ..Scene::default()
                 };
-                let output = canvas::show(ui, &mut self.canvas, &scene);
+                let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
                 self.viewport = output.viewport;
                 self.cursor_mm = output.cursor_mm;
                 self.handle_shortcuts(ui.ctx());
@@ -415,12 +429,12 @@ impl RicuciApp {
 
     /// Computes the bytes of `format` and starts the save dialog.
     fn start_save(&mut self, ctx: &egui::Context, format: Format) {
-        let Some(design) = self.design.as_ref() else {
+        if self.editor.document().objects.is_empty() {
             return;
-        };
+        }
         let label = self.document_name.clone();
         let date = files::now_stamp();
-        match document::save(design, format, &label, &date) {
+        match document::export(self.editor.output(), format, &label, &date) {
             Ok(written) => {
                 let warnings = written.warnings.into_iter().map(|w| w.code).collect();
                 let file_name = files::proposed_file_name(&self.document_name, format);
@@ -553,7 +567,8 @@ impl RicuciApp {
             }
 
             let mut chosen: Option<Format> = None;
-            ui.add_enabled_ui(self.design.is_some(), |ui| {
+            let has_objects = !self.editor.document().objects.is_empty();
+            ui.add_enabled_ui(has_objects, |ui| {
                 let (response, _) = egui::containers::menu::MenuButton::from_button(theme::button(
                     tr("file.save_as"),
                 ))
@@ -609,9 +624,10 @@ impl RicuciApp {
                     .font(mono.clone())
                     .color(p.ink2),
             );
-            if let Some(design) = &self.design {
-                let stitches = format::count(design.mesh.stats.stitches);
-                let colors = design.mesh.stats.colors.to_string();
+            if !self.editor.document().objects.is_empty() {
+                let stats = self.editor.mesh().stats;
+                let stitches = format::count(stats.stitches);
+                let colors = stats.colors.to_string();
                 let text = tr_args(
                     "status.design",
                     &[("stitches", &stitches), ("colors", &colors)],

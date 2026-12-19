@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Panels of the editor (ADR 0015): header, tool bar, properties (Proprietà
+//! and Sequenza), Trama slot and status bar, in the docked and in the floating
+//! layout.
+//!
+//! The P5 slice S writes the panels here; [`glass`] is the backdrop of the
+//! floating panels (slice R).
+
+pub mod glass;

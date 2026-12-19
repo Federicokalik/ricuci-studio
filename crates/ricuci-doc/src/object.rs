@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Objects of the document (ADR 0013): vector shapes with their stitch
+//! parameters, and stitch blocks imported from machine files.
+//!
+//! Units: millimetres, `f64`, y pointing **up** (ADR 0006).
+
+use ricuci_geom::Vec2;
+use ricuci_stitch::{FillParams, RunningParams, SatinParams};
+
+use crate::machine::Thread;
+
+/// Identifier of an object. Given by the document counter
+/// ([`crate::Document::next_id`]): never random, never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectId(pub u64);
+
+/// One object of the design: one idea of the user (ADR 0006).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Object {
+    /// Identifier, unique in the document.
+    pub id: ObjectId,
+    /// Name shown in the interface, for example `Riempimento 3`.
+    pub name: String,
+    /// Thread. `None` only for blocks imported from a file without colours
+    /// (DST, EXP): the preview gives them [`crate::FALLBACK_PALETTE`].
+    pub thread: Option<Thread>,
+    /// Geometry and stitches.
+    pub body: ObjectBody,
+}
+
+/// What an object is made of.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObjectBody {
+    /// A vector shape stitched with its parameters.
+    Shape {
+        /// Geometry.
+        shape: Shape,
+        /// Stitch type and parameters.
+        stitch: StitchSpec,
+    },
+    /// Stitches read from a machine file, one block per colour block.
+    StitchBlock {
+        /// The records of the block, in mm with y up, in sewing order.
+        points: Vec<BlockPoint>,
+        /// Position of the `ColorChange` record that came before this block in
+        /// the file, kept to write the file back unchanged. `None` for the
+        /// first block.
+        color_change_at: Option<Vec2>,
+    },
+}
+
+/// One record of a stitch block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockPoint {
+    /// Position, mm, y up.
+    pub pos: Vec2,
+    /// What the machine does there.
+    pub kind: BlockKind,
+}
+
+/// The machine commands a stitch block keeps. Colour changes separate the
+/// blocks; `End` is added on export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockKind {
+    /// Needle down.
+    Stitch,
+    /// Move without stitching.
+    Jump,
+    /// Cut the thread.
+    Trim,
+    /// Stop the machine, same thread.
+    Stop,
+}
+
+/// A vector path made of nodes (ADR 0013, point 3).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Shape {
+    /// Nodes, in drawing order.
+    pub nodes: Vec<Node>,
+    /// The last node joins the first.
+    pub closed: bool,
+}
+
+/// One node of a [`Shape`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Node {
+    /// Position, mm.
+    pub pos: Vec2,
+    /// How the path passes through the node.
+    pub kind: NodeKind,
+}
+
+impl Node {
+    /// A node of the given kind.
+    #[must_use]
+    pub const fn new(pos: Vec2, kind: NodeKind) -> Self {
+        Self { pos, kind }
+    }
+}
+
+/// How the path passes through a node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NodeKind {
+    /// Smooth curve with a computed tangent: (next − previous) / 6.
+    Auto,
+    /// Curve with the user's handles, relative to the node.
+    Curve {
+        /// Handle towards the previous node.
+        handle_in: Vec2,
+        /// Handle towards the next node.
+        handle_out: Vec2,
+    },
+    /// Sharp corner: straight towards the neighbours unless their handles
+    /// bend the segment.
+    Corner,
+}
+
+/// The stitch type of a shape with its parameters (ADR 0013, point 4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StitchSpec {
+    /// Running stitch along the path.
+    Running(RunningParams),
+    /// Satin column centred on the path.
+    Satin(SatinParams),
+    /// Row fill of the closed path.
+    Fill(FillParams),
+}
+
+/// The stitch type without parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StitchKind {
+    /// Running stitch.
+    Running,
+    /// Satin column.
+    Satin,
+    /// Row fill.
+    Fill,
+}
+
+impl StitchKind {
+    /// Every kind, in the order of the interface.
+    pub const ALL: [Self; 3] = [Self::Running, Self::Satin, Self::Fill];
+}
+
+/// Quality presets of the Simple mode (ADR 0015, point 4). Our own values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Quality {
+    /// Fewer stitches.
+    Light,
+    /// Fabric profile 0.
+    Standard,
+    /// More stitches.
+    Dense,
+}
+
+impl Quality {
+    /// Every preset, in the order of the interface.
+    pub const ALL: [Self; 3] = [Self::Light, Self::Standard, Self::Dense];
+
+    /// Satin and fill density of the preset, lines per mm.
+    #[must_use]
+    pub fn density(self) -> f64 {
+        let base = FillParams::default().density;
+        match self {
+            Self::Light => base * 0.85,
+            Self::Standard => base,
+            Self::Dense => base * 1.15,
+        }
+    }
+
+    /// Running stitch length of the preset, mm.
+    #[must_use]
+    pub const fn running_pitch(self) -> f64 {
+        match self {
+            Self::Light => 2.5,
+            Self::Standard => 2.0,
+            Self::Dense => 1.6,
+        }
+    }
+}
+
+impl StitchSpec {
+    /// The default parameters (fabric profile 0) of `kind`.
+    #[must_use]
+    pub fn default_for(kind: StitchKind) -> Self {
+        match kind {
+            StitchKind::Running => Self::Running(RunningParams::default()),
+            StitchKind::Satin => Self::Satin(SatinParams::default()),
+            StitchKind::Fill => Self::Fill(FillParams::default()),
+        }
+    }
+
+    /// The stitch type.
+    #[must_use]
+    pub const fn kind(&self) -> StitchKind {
+        match self {
+            Self::Running(_) => StitchKind::Running,
+            Self::Satin(_) => StitchKind::Satin,
+            Self::Fill(_) => StitchKind::Fill,
+        }
+    }
+
+    /// Whether the type suits a shape: a fill needs a closed shape.
+    #[must_use]
+    pub const fn allowed_on(&self, closed: bool) -> bool {
+        closed || !matches!(self, Self::Fill(_))
+    }
+
+    /// The parameters with the density (satin, fill) or the stitch length
+    /// (running) of `quality`; the other parameters are kept.
+    #[must_use]
+    pub fn with_quality(self, quality: Quality) -> Self {
+        match self {
+            Self::Running(p) => Self::Running(RunningParams {
+                pitch: quality.running_pitch(),
+                ..p
+            }),
+            Self::Satin(p) => Self::Satin(SatinParams {
+                density: quality.density(),
+                ..p
+            }),
+            Self::Fill(p) => Self::Fill(FillParams {
+                density: quality.density(),
+                ..p
+            }),
+        }
+    }
+
+    /// The preset whose value the parameters have exactly, or `None`
+    /// («Personalizzata»).
+    #[must_use]
+    pub fn quality(&self) -> Option<Quality> {
+        Quality::ALL.into_iter().find(|q| match self {
+            Self::Running(p) => p.pitch == q.running_pitch(),
+            Self::Satin(p) => p.density == q.density(),
+            Self::Fill(p) => p.density == q.density(),
+        })
+    }
+}
+
+/// Axis-aligned bounding box, mm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    /// Bottom-left corner.
+    pub min: Vec2,
+    /// Top-right corner.
+    pub max: Vec2,
+}
+
+impl Bounds {
+    /// The box of one point.
+    #[must_use]
+    pub const fn point(p: Vec2) -> Self {
+        Self { min: p, max: p }
+    }
+
+    /// The box grown to contain `p`.
+    #[must_use]
+    pub fn including(self, p: Vec2) -> Self {
+        Self {
+            min: Vec2::new(self.min.x.min(p.x), self.min.y.min(p.y)),
+            max: Vec2::new(self.max.x.max(p.x), self.max.y.max(p.y)),
+        }
+    }
+
+    /// The smallest box containing both.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        self.including(other.min).including(other.max)
+    }
+
+    /// Width, mm.
+    #[must_use]
+    pub fn width(&self) -> f64 {
+        self.max.x - self.min.x
+    }
+
+    /// Height, mm.
+    #[must_use]
+    pub fn height(&self) -> f64 {
+        self.max.y - self.min.y
+    }
+
+    /// Centre.
+    #[must_use]
+    pub fn center(&self) -> Vec2 {
+        Vec2::new(
+            (self.min.x + self.max.x) / 2.0,
+            (self.min.y + self.max.y) / 2.0,
+        )
+    }
+
+    /// `p` is inside or on the border.
+    #[must_use]
+    pub fn contains(&self, p: Vec2) -> bool {
+        p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y
+    }
+
+    /// `other` is entirely inside this box.
+    #[must_use]
+    pub fn contains_bounds(&self, other: &Self) -> bool {
+        self.contains(other.min) && self.contains(other.max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_presets_round_trip() {
+        for kind in StitchKind::ALL {
+            for q in Quality::ALL {
+                let spec = StitchSpec::default_for(kind).with_quality(q);
+                assert_eq!(spec.quality(), Some(q), "{kind:?} {q:?}");
+                assert_eq!(spec.kind(), kind);
+            }
+        }
+        // Profile 0 is the Standard preset.
+        for kind in StitchKind::ALL {
+            assert_eq!(
+                StitchSpec::default_for(kind).quality(),
+                Some(Quality::Standard)
+            );
+        }
+        let custom = StitchSpec::Fill(FillParams {
+            density: 5.0,
+            ..FillParams::default()
+        });
+        assert_eq!(custom.quality(), None);
+    }
+
+    #[test]
+    fn a_fill_needs_a_closed_shape() {
+        assert!(!StitchSpec::default_for(StitchKind::Fill).allowed_on(false));
+        assert!(StitchSpec::default_for(StitchKind::Fill).allowed_on(true));
+        assert!(StitchSpec::default_for(StitchKind::Running).allowed_on(false));
+        assert!(StitchSpec::default_for(StitchKind::Satin).allowed_on(false));
+    }
+
+    #[test]
+    fn bounds_grow_and_contain() {
+        let b = Bounds::point(Vec2::new(1.0, 2.0)).including(Vec2::new(-3.0, 5.0));
+        assert_eq!(b.min, Vec2::new(-3.0, 2.0));
+        assert_eq!(b.max, Vec2::new(1.0, 5.0));
+        assert_eq!((b.width(), b.height()), (4.0, 3.0));
+        assert_eq!(b.center(), Vec2::new(-1.0, 3.5));
+        assert!(b.contains(Vec2::new(0.0, 3.0)));
+        assert!(!b.contains(Vec2::new(2.0, 3.0)));
+        let inner = Bounds::point(Vec2::new(0.0, 3.0));
+        assert!(b.contains_bounds(&inner));
+        assert_eq!(b.union(inner), b);
+    }
+}

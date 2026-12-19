@@ -1,78 +1,44 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The open design: a machine file read with `ricuci-formats`, its mesh and its
-//! hoop (ADR 0011, ADR 0012).
+//! Opening and exporting (ADR 0012, ADR 0013, ADR 0014).
 //!
-//! Opening and saving work on bytes: the dialogs, the drag and drop and the
+//! A machine file becomes a document of stitch blocks
+//! (`Document::from_machine`); a `.ric` file is the document itself
+//! (`ricuci_doc::native`). Exporting writes the machine design of the editor
+//! with `ricuci-formats`.
+//!
+//! Opening and exporting work on bytes: the dialogs, the drag and drop and the
 //! download live in `files.rs`, which differs between desktop and browser.
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ricuci_doc::machine::{Command, MachineDesign};
+use ricuci_doc::native::{self, NativeError};
+use ricuci_doc::{Document, MachineOutput};
 use ricuci_formats::{
     Format, MAX_INPUT_LEN, READABLE, ReadError, TrimMode, WriteError, WriteOptions, Written,
 };
 
-use crate::mesh::{self, StitchMesh};
+use crate::i18n::tr_args;
+use crate::mesh;
 
-/// Smallest side of the hoop chosen for a design, in millimetres.
-pub const MIN_HOOP_MM: f64 = 100.0;
-/// Free border added around a design that does not fit the hoop of its file,
-/// in millimetres (half on each side), before rounding.
-pub const HOOP_MARGIN_MM: f64 = 10.0;
-/// The hoop sides are rounded up to a multiple of this, in millimetres.
-pub const HOOP_STEP_MM: f64 = 10.0;
+/// Extension of the native file (ADR 0014).
+pub const NATIVE_EXTENSION: &str = "ric";
+
 /// Largest side of a design the app opens, in millimetres (10 m). Real
 /// designs are under half a metre; the limit keeps the hoop, the grid and the
 /// GPU work bounded.
 pub const MAX_DESIGN_MM: f64 = 10_000.0;
 
-/// Source of the generation numbers: each new design gets the next one.
-static GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// A design ready to be shown and saved.
-#[derive(Debug, Clone)]
-pub struct LoadedDesign {
-    /// Name of the file it came from, with its extension.
+/// A file read into a document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    /// Name of the file, with its extension.
     pub file_name: String,
-    /// Format it was read from; `None` for a design made in the app (the
-    /// synthetic design of the measurement).
+    /// The machine format it was read from; `None` for a `.ric` file.
     pub format: Option<Format>,
-    /// The records as read.
-    pub design: MachineDesign,
-    /// The mesh for the GPU, shared with the paint callback.
-    pub mesh: Arc<StitchMesh>,
-    /// Width and height of the hoop, in millimetres, centred on the origin.
-    pub hoop_mm: [f64; 2],
-    /// Shift that puts the centre of the design at the centre of the hoop, in
-    /// model millimetres. Only the preview moves: the saved bytes keep the
-    /// coordinates of the file.
-    pub offset_mm: [f64; 2],
-    /// Changes with every design: the renderer uploads the mesh again when it
-    /// sees a new value.
-    pub generation: u64,
-}
-
-impl LoadedDesign {
-    /// Builds the mesh and chooses the hoop of `design`.
-    #[must_use]
-    pub fn from_design(file_name: &str, format: Option<Format>, design: MachineDesign) -> Self {
-        let mesh = Arc::new(mesh::build(&design));
-        let hoop_mm = hoop_for(&design);
-        let offset_mm =
-            bounds_mm(&design).map_or([0.0, 0.0], |b| [-(b[0] + b[2]) / 2.0, -(b[1] + b[3]) / 2.0]);
-        Self {
-            file_name: file_name.to_owned(),
-            format,
-            design,
-            mesh,
-            hoop_mm,
-            offset_mm,
-            generation: GENERATION.fetch_add(1, Ordering::Relaxed),
-        }
-    }
+    /// The document.
+    pub document: Document,
 }
 
 /// Why a file did not open.
@@ -83,11 +49,13 @@ pub enum OpenError {
     UnknownFormat,
     /// Larger than [`ricuci_formats::MAX_INPUT_LEN`].
     TooLarge,
-    /// More than [`ricuci_formats::MAX_RECORDS`] records, or a side longer
-    /// than [`MAX_DESIGN_MM`].
+    /// More than [`ricuci_formats::MAX_RECORDS`] records, a side longer than
+    /// [`MAX_DESIGN_MM`], or beyond the limits of the document.
     DesignTooLarge,
     /// The reader refused the content.
     Read(ReadError),
+    /// The `.ric` file could not be read.
+    Native(NativeError),
 }
 
 impl fmt::Display for OpenError {
@@ -97,28 +65,50 @@ impl fmt::Display for OpenError {
             Self::TooLarge => f.write_str("the file is too large"),
             Self::DesignTooLarge => f.write_str("the design is too large to show"),
             Self::Read(err) => write!(f, "{err}"),
+            Self::Native(err) => write!(f, "{err}"),
         }
     }
 }
 
 impl std::error::Error for OpenError {}
 
-/// Reads a machine file.
+/// The name of the `n`-th stitch block of an opened file, from 1.
+#[must_use]
+pub fn block_name(n: usize) -> String {
+    tr_args("object.block_name", &[("n", &n.to_string())])
+}
+
+/// Reads a `.ric` file or a machine file.
 ///
-/// The format comes from the extension of `file_name`, then from the content
-/// ([`ricuci_formats::detect`]).
+/// The `.ric` extension, or content that starts with `{`, opens the native
+/// file. Otherwise the format comes from the extension of `file_name`, then
+/// from the content ([`ricuci_formats::detect`]).
 ///
 /// # Errors
 ///
 /// [`OpenError`] when the format is unknown, the file is too large or the
 /// reader refuses it.
-pub fn open(file_name: &str, bytes: &[u8]) -> Result<LoadedDesign, OpenError> {
+pub fn open(file_name: &str, bytes: &[u8]) -> Result<Opened, OpenError> {
+    let extension = file_name.rsplit_once('.').map(|(_, ext)| ext);
+    let native = extension.is_some_and(|ext| ext.eq_ignore_ascii_case(NATIVE_EXTENSION))
+        || bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+    if native {
+        let document = native::load(bytes).map_err(|err| match err {
+            NativeError::TooLarge => OpenError::TooLarge,
+            other => OpenError::Native(other),
+        })?;
+        return Ok(Opened {
+            file_name: file_name.to_owned(),
+            format: None,
+            document,
+        });
+    }
+
     if bytes.len() > MAX_INPUT_LEN {
         return Err(OpenError::TooLarge);
     }
-    let from_extension = file_name
-        .rsplit_once('.')
-        .and_then(|(_, ext)| Format::from_name(ext))
+    let from_extension = extension
+        .and_then(Format::from_name)
         .filter(|format| READABLE.contains(format));
     let format = match from_extension.or_else(|| ricuci_formats::detect(bytes)) {
         Some(format) => format,
@@ -133,10 +123,16 @@ pub fn open(file_name: &str, bytes: &[u8]) -> Result<LoadedDesign, OpenError> {
     {
         return Err(OpenError::DesignTooLarge);
     }
-    Ok(LoadedDesign::from_design(file_name, Some(format), design))
+    let document =
+        Document::from_machine(&design, block_name).map_err(|_| OpenError::DesignTooLarge)?;
+    Ok(Opened {
+        file_name: file_name.to_owned(),
+        format: Some(format),
+        document,
+    })
 }
 
-/// Writes `design` in `format`.
+/// Writes the machine design of `output` in `format`.
 ///
 /// `name` is the label stored in the formats that have one; `date` is the UTC
 /// date `YYYYMMDDHHmmss` that JEF stores.
@@ -144,15 +140,15 @@ pub fn open(file_name: &str, bytes: &[u8]) -> Result<LoadedDesign, OpenError> {
 /// # Errors
 ///
 /// The [`WriteError`] of `ricuci_formats::write`.
-pub fn save(
-    design: &LoadedDesign,
+pub fn export(
+    output: &MachineOutput,
     format: Format,
     name: &str,
     date: &str,
 ) -> Result<Written, WriteError> {
     ricuci_formats::write(
         format,
-        &design.design,
+        &output.design,
         &WriteOptions {
             label: Some(name.to_owned()),
             date: Some(date.to_owned()),
@@ -178,92 +174,36 @@ pub fn bounds_mm(design: &MachineDesign) -> Option<[f64; 4]> {
     bounds
 }
 
-/// The hoop of a design, in millimetres (ADR 0012, point 5). The design is
-/// shown centred in it ([`LoadedDesign::offset_mm`]).
-///
-/// - The hoop of the file, when the design is not larger than it.
-/// - Otherwise, for each axis: the size of the design plus [`HOOP_MARGIN_MM`],
-///   rounded up to [`HOOP_STEP_MM`], at least [`MIN_HOOP_MM`].
-#[must_use]
-pub fn hoop_for(design: &MachineDesign) -> [f64; 2] {
-    let size = bounds_mm(design).map_or([0.0, 0.0], |b| [b[2] - b[0], b[3] - b[1]]);
-    if let Some(hoop) = &design.hoop {
-        let hoop = [f64::from(hoop.width) / 10.0, f64::from(hoop.height) / 10.0];
-        if hoop[0] > 0.0 && hoop[1] > 0.0 && size[0] <= hoop[0] && size[1] <= hoop[1] {
-            return hoop;
-        }
-    }
-    size.map(|side| {
-        let side = ((side + HOOP_MARGIN_MM) / HOOP_STEP_MM).ceil() * HOOP_STEP_MM;
-        side.max(MIN_HOOP_MM)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ricuci_doc::machine::{Hoop, Record};
+    use ricuci_doc::machine::Record;
 
-    fn stitches(points: &[(f64, f64)]) -> MachineDesign {
-        MachineDesign {
-            records: points
-                .iter()
-                .map(|&(x, y)| Record::new(x, y, Command::Stitch))
-                .collect(),
+    #[test]
+    fn bounds_are_in_millimetres_with_y_up() {
+        let design = MachineDesign {
+            records: vec![
+                Record::new(100.0, 200.0, Command::Stitch),
+                Record::new(500.0, 800.0, Command::Stitch),
+                Record::new(9_000.0, 9_000.0, Command::End),
+            ],
             ..MachineDesign::default()
-        }
-    }
-
-    #[test]
-    fn a_small_design_gets_the_smallest_hoop() {
-        assert_eq!(
-            hoop_for(&stitches(&[(-100.0, 50.0), (100.0, -50.0)])),
-            [100.0, 100.0]
-        );
-        assert_eq!(hoop_for(&MachineDesign::default()), [100.0, 100.0]);
-    }
-
-    #[test]
-    fn a_large_design_gets_a_rounded_hoop_with_a_margin() {
-        // 121 mm wide: 121 + 10 = 131, rounded up to 140.
-        // 40 mm high: 40 + 10 = 50, at least 100.
-        assert_eq!(
-            hoop_for(&stitches(&[(1210.0, 0.0), (0.0, -400.0)])),
-            [140.0, 100.0]
-        );
-    }
-
-    #[test]
-    fn the_design_is_shown_centred_in_its_hoop() {
-        // From (10, -20) to (50, -80) mm: centre (30, -50).
-        let loaded =
-            LoadedDesign::from_design("a.pes", None, stitches(&[(100.0, 200.0), (500.0, 800.0)]));
-        assert_eq!(loaded.offset_mm, [-30.0, 50.0]);
-        assert_eq!(loaded.hoop_mm, [100.0, 100.0]);
+        };
+        assert_eq!(bounds_mm(&design), Some([10.0, -80.0, 50.0, -20.0]));
         assert_eq!(bounds_mm(&MachineDesign::default()), None);
     }
 
     #[test]
-    fn the_hoop_of_the_file_wins_when_the_design_fits() {
-        let mut design = stitches(&[(600.0, 800.0)]);
-        design.hoop = Some(Hoop {
-            width: 1300,
-            height: 1800,
-            name: None,
-        });
-        assert_eq!(hoop_for(&design), [130.0, 180.0]);
-        design
-            .records
-            .push(Record::new(-1400.0, 0.0, Command::Stitch));
-        // 200 mm wide does not fit: 210 × 100 from the size of the design.
-        assert_eq!(hoop_for(&design), [210.0, 100.0]);
-    }
-
-    #[test]
-    fn every_design_gets_a_new_generation() {
-        let a = LoadedDesign::from_design("a.dst", Some(Format::Dst), stitches(&[(0.0, 0.0)]));
-        let b = LoadedDesign::from_design("a.dst", Some(Format::Dst), stitches(&[(0.0, 0.0)]));
-        assert_ne!(a.generation, b.generation);
-        assert_eq!(a.hoop_mm, [100.0, 100.0]);
+    fn the_native_file_is_recognised_by_name_or_content() {
+        // The reader of `.ric` arrives with the P5 slice D2: until then the
+        // error says so, and the content never reaches a machine reader.
+        assert!(matches!(
+            open("a.ric", b"not json"),
+            Err(OpenError::Native(_))
+        ));
+        assert!(matches!(
+            open("a.bin", b"  {\"format\":\"ricuci\"}"),
+            Err(OpenError::Native(_))
+        ));
     }
 }

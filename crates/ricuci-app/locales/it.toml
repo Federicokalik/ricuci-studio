@@ -97,3 +97,7 @@ non_finite = "il disegno ha coordinate non valide."
 disk_read = "non riesco a leggere il file dal disco."
 disk_write = "non riesco a scrivere il file sul disco."
 other = "errore sconosciuto."
+
+[object]
+# Name of the n-th stitch block of an opened machine file.
+block_name = "Blocco {n}"
