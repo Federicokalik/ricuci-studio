@@ -184,11 +184,13 @@ impl Issue {
 #[must_use]
 pub fn check(doc: &Document, output: &MachineOutput) -> Vec<Issue> {
     let mut issues = Vec::new();
+    layers(doc, &mut issues);
     wide_satin(doc, &mut issues);
+    jump_without_trim(doc, output, &mut issues);
+    color_changes_rule(doc, &mut issues);
+    separate_twins(doc, &mut issues);
     outside_hoop(doc, output, &mut issues);
     not_stitched(doc, output, &mut issues);
-    // Slice K of the P6: Layers, JumpWithoutTrim, ColorChanges,
-    // SeparateTwins.
     let position = |id: ObjectId| doc.index_of(id).unwrap_or(usize::MAX);
     issues.sort_by_key(|i| {
         (
@@ -206,9 +208,39 @@ pub fn check(doc: &Document, output: &MachineOutput) -> Vec<Issue> {
 pub fn fix_all(doc: &Document, issues: &[Issue]) -> Option<Command> {
     let mut scratch = doc.clone();
     let mut applied = Vec::new();
-    for fix in issues.iter().filter_map(|i| i.fix.as_ref()) {
-        if fix.apply(&mut scratch).is_ok() {
+    let reorder = issues
+        .iter()
+        .any(|i| matches!(i.fix, Some(Command::Reorder { .. })));
+    let mut cache = crate::stitching::StitchCache::new();
+    for issue in issues
+        .iter()
+        .filter(|i| i.fix.is_some() && i.rule() != Rule::ColorChanges)
+    {
+        let output = scratch.to_machine(&mut cache);
+        let current = check(&scratch, &output);
+        let fix = current
+            .iter()
+            .find(|candidate| {
+                candidate.rule() == issue.rule()
+                    && candidate.objects.first() == issue.objects.first()
+            })
+            .and_then(|candidate| candidate.fix.as_ref());
+        if let Some(fix) = fix
+            && fix.apply(&mut scratch).is_ok()
+        {
             applied.push(fix.clone());
+        }
+    }
+    if reorder {
+        let order = crate::order::optimal_order(&scratch);
+        let now: Vec<_> = scratch.objects.iter().map(|o| o.id).collect();
+        if crate::order::color_changes(&scratch, &order)
+            < crate::order::color_changes(&scratch, &now)
+        {
+            let command = Command::Reorder { order };
+            if command.apply(&mut scratch).is_ok() {
+                applied.push(command);
+            }
         }
     }
     (!applied.is_empty()).then_some(Command::Batch(applied))
@@ -300,5 +332,307 @@ fn not_stitched(doc: &Document, output: &MachineOutput, issues: &mut Vec<Issue>)
             fix: None,
             no_fix: Some(NoFix::EngineRefused),
         });
+    }
+}
+
+fn layers(doc: &Document, issues: &mut Vec<Issue>) {
+    let covers: Vec<_> = doc
+        .objects
+        .iter()
+        .map(|o| o.coverage().ok().flatten())
+        .collect();
+    let bounds: Vec<_> = doc.objects.iter().map(|o| o.bounds()).collect();
+    for (u, upper) in doc.objects.iter().enumerate() {
+        let Some(top) = &covers[u] else { continue };
+        let mut overlaps = Vec::new();
+        for (l, lower) in doc.objects[..u].iter().enumerate() {
+            let ObjectBody::Shape {
+                stitch: StitchSpec::Fill(_),
+                knockouts,
+                ..
+            } = &lower.body
+            else {
+                continue;
+            };
+            if knockouts.contains(&upper.id) || !crate::order::boxes_overlap(bounds[l], bounds[u]) {
+                continue;
+            }
+            let Some(base) = &covers[l] else { continue };
+            if let Ok(intersection) = base.intersection(top)
+                && intersection.area() > LAYER_MIN_AREA_MM2
+            {
+                overlaps.push((l, intersection));
+            }
+        }
+        let is_fill = matches!(
+            upper.body,
+            ObjectBody::Shape {
+                stitch: StitchSpec::Fill(_),
+                ..
+            }
+        );
+        if overlaps.is_empty() || (!is_fill && overlaps.len() == 1) {
+            continue;
+        }
+        let mut triple = false;
+        for a in 0..overlaps.len() {
+            for b in a + 1..overlaps.len() {
+                let lower = &doc.objects[overlaps[a].0];
+                let other = doc.objects[overlaps[b].0].id;
+                if matches!(&lower.body, ObjectBody::Shape { knockouts, .. } if knockouts.contains(&other))
+                {
+                    continue;
+                }
+                if overlaps[a]
+                    .1
+                    .intersection(&overlaps[b].1)
+                    .is_ok_and(|area| area.area() > 0.0)
+                {
+                    triple = true;
+                }
+            }
+        }
+        if !is_fill && !triple {
+            continue;
+        }
+        let mut ids = vec![upper.id];
+        let mut commands = Vec::new();
+        for (index, _) in &overlaps {
+            let lower = &doc.objects[*index];
+            if let ObjectBody::Shape { knockouts, .. } = &lower.body {
+                let mut next = knockouts.clone();
+                next.push(upper.id);
+                commands.push(Command::SetKnockouts {
+                    id: lower.id,
+                    knockouts: next,
+                });
+                ids.push(lower.id);
+            }
+        }
+        let area = &overlaps[0].1;
+        let at = area.bounds().map_or(Vec2::ZERO, |(a, b)| (a + b) * 0.5);
+        issues.push(Issue {
+            detail: Detail::Layers {
+                layers: if triple { 3 } else { 2 },
+                area_mm2: area.area(),
+            },
+            severity: if triple {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
+            objects: ids,
+            at,
+            fix: Some(Command::Batch(commands)),
+            no_fix: None,
+        });
+    }
+}
+
+fn color_changes_rule(doc: &Document, issues: &mut Vec<Issue>) {
+    let now_order: Vec<_> = doc.objects.iter().map(|o| o.id).collect();
+    let order = crate::order::optimal_order(doc);
+    let now = crate::order::color_changes(doc, &now_order);
+    let best = crate::order::color_changes(doc, &order);
+    if best < now {
+        let objects: Vec<_> = now_order
+            .iter()
+            .zip(&order)
+            .filter_map(|(a, b)| (a != b).then_some(*a))
+            .collect();
+        let at = objects.first().map_or(Vec2::ZERO, |id| center_of(doc, *id));
+        issues.push(Issue {
+            detail: Detail::ColorChanges { now, best },
+            severity: Severity::Warning,
+            objects,
+            at,
+            fix: Some(Command::Reorder { order }),
+            no_fix: None,
+        });
+    }
+}
+
+fn jump_without_trim(doc: &Document, output: &MachineOutput, issues: &mut Vec<Issue>) {
+    use crate::machine::Command as MachineCommand;
+    use crate::object::{BlockKind, BlockPoint};
+    let records = &output.design.records;
+    let mut i = 0;
+    let mut span_index = 0;
+    let mut last_stitched = None;
+    while i < records.len() {
+        if records[i].command != MachineCommand::Jump {
+            if records[i].command == MachineCommand::Stitch {
+                last_stitched = Some(records[i]);
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < records.len() && records[i].command == MachineCommand::Jump {
+            i += 1;
+        }
+        if start == 0
+            || matches!(
+                records[start - 1].command,
+                MachineCommand::Trim | MachineCommand::ColorChange
+            )
+        {
+            continue;
+        }
+        let before = records[start - 1];
+        let end = records[i - 1];
+        let dx = end.x - before.x;
+        let dy = end.y - before.y;
+        let length = (dx * dx + dy * dy).sqrt() / 10.0;
+        if length <= JUMP_WARN_MM {
+            continue;
+        }
+        while span_index < output.spans.len() && output.spans[span_index].records.end <= start {
+            span_index += 1;
+        }
+        let Some(span) = output
+            .spans
+            .get(span_index)
+            .filter(|s| s.records.contains(&start))
+        else {
+            continue;
+        };
+        let Some(object) = doc.object(span.id) else {
+            continue;
+        };
+        let at = Vec2::new(before.x / 10.0, -before.y / 10.0);
+        let fix = match &object.body {
+            ObjectBody::StitchBlock { points, .. } => {
+                let mut points = points.clone();
+                let trim_at = last_stitched.map_or(at, |r| Vec2::new(r.x / 10.0, -r.y / 10.0));
+                let offset = start - span.records.start;
+                if offset <= points.len() {
+                    points.insert(
+                        offset,
+                        BlockPoint {
+                            pos: trim_at,
+                            kind: BlockKind::Trim,
+                        },
+                    );
+                    Some(Command::SetBlockPoints {
+                        id: span.id,
+                        points,
+                    })
+                } else {
+                    None
+                }
+            }
+            ObjectBody::Shape { .. }
+                if doc.settings.trim_jump_mm
+                    > crate::document::DocSettings::default().trim_jump_mm =>
+            {
+                let mut settings = doc.settings;
+                settings.trim_jump_mm = crate::document::DocSettings::default().trim_jump_mm;
+                Some(Command::SetSettings { settings })
+            }
+            _ => None,
+        };
+        issues.push(Issue {
+            detail: Detail::JumpWithoutTrim { length_mm: length },
+            severity: Severity::Warning,
+            objects: vec![span.id],
+            at,
+            fix,
+            no_fix: None,
+        });
+    }
+}
+
+fn separate_twins(doc: &Document, issues: &mut Vec<Issue>) {
+    let bounds: Vec<_> = doc.objects.iter().map(|o| o.bounds()).collect();
+    let covers: Vec<_> = doc
+        .objects
+        .iter()
+        .map(|o| o.coverage().ok().flatten())
+        .collect();
+    let mut used = vec![false; doc.objects.len()];
+    for i in 0..doc.objects.len() {
+        if used[i] {
+            continue;
+        }
+        let ObjectBody::Shape {
+            stitch: StitchSpec::Fill(params),
+            ..
+        } = &doc.objects[i].body
+        else {
+            continue;
+        };
+        if doc.objects[i].thread.is_none() {
+            continue;
+        }
+        if covers[i].is_none() {
+            continue;
+        }
+        let mut group_indices = vec![i];
+        used[i] = true;
+        let mut cursor = 0;
+        while cursor < group_indices.len() {
+            let member = group_indices[cursor];
+            cursor += 1;
+            let Some(a) = &covers[member] else { continue };
+            for j in i + 1..doc.objects.len() {
+                if used[j] || !crate::order::boxes_overlap(bounds[member], bounds[j]) {
+                    continue;
+                }
+                let ObjectBody::Shape {
+                    stitch: StitchSpec::Fill(other),
+                    ..
+                } = &doc.objects[j].body
+                else {
+                    continue;
+                };
+                if params != other
+                    || format!("{params:?}") != format!("{other:?}")
+                    || doc.objects[i].thread != doc.objects[j].thread
+                {
+                    continue;
+                }
+                let Some(b) = &covers[j] else { continue };
+                if !a.touches_or_overlaps(b).unwrap_or(false) {
+                    continue;
+                }
+                let (lo, hi) = if member < j { (member, j) } else { (j, member) };
+                let blocked = (lo + 1..hi).any(|k| {
+                    if !crate::order::boxes_overlap(bounds[k], bounds[member])
+                        && !crate::order::boxes_overlap(bounds[k], bounds[j])
+                    {
+                        return false;
+                    }
+                    match &covers[k] {
+                        Some(c) => {
+                            c.intersection(a).is_ok_and(|x| x.area() > 0.0)
+                                || c.intersection(b).is_ok_and(|x| x.area() > 0.0)
+                        }
+                        None => true,
+                    }
+                });
+                if !blocked {
+                    used[j] = true;
+                    group_indices.push(j);
+                }
+            }
+        }
+        group_indices.sort_unstable();
+        let group: Vec<_> = group_indices
+            .iter()
+            .map(|&index| doc.objects[index].id)
+            .collect();
+        if group.len() > 1 {
+            issues.push(Issue {
+                detail: Detail::SeparateTwins {
+                    objects: group.len(),
+                },
+                severity: Severity::Info,
+                at: center_of(doc, group[0]),
+                fix: crate::auto::merge_command(doc, &group).ok(),
+                objects: group,
+                no_fix: None,
+            });
+        }
     }
 }
