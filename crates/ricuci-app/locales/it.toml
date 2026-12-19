@@ -101,6 +101,21 @@ other = "errore sconosciuto."
 [object]
 # Name of the n-th stitch block of an opened machine file.
 block_name = "Blocco {n}"
+# Names of the objects drawn by the tools (n = id + 1).
+line = "Linea {n}"
+column = "Colonna {n}"
+fill = "Riempimento {n}"
+rectangle = "Rettangolo {n}"
+ellipse = "Ellisse {n}"
+polygon = "Poligono {n}"
+# Counts of the accessible name of the canvas.
+count_one = "{count} oggetto"
+count_many = "{count} oggetti"
+selected_one = "{count} scelto"
+selected_many = "{count} scelti"
+canvas_label = "Telaio {width} × {height} mm, {stitches} punti · {objects}, {selected}"
+canvas_label_file = "{base} · {objects}, {selected}"
+
 
 [trama]
 # Visible title and accessible name of the Trama section (ADR 0015, point 7).
@@ -117,3 +132,24 @@ next_color = "Colore successivo"
 seek = "Sposta la riproduzione"
 # Time tick below the lane; minutes is a whole number.
 tick = "{minutes}'"
+
+[hint]
+select = "Clicca un oggetto per sceglierlo · trascina per spostarlo"
+pan = "Trascina per spostare la vista"
+nodes = "Quadrati: sposta i punti · cerchi: piega la curva"
+nodes_empty = "Seleziona un oggetto disegnato per vederne i nodi"
+line_idle = "Clicca per tracciare una linea a punto corsa"
+line_draw = "Continua la linea · Invio o doppio clic per finire"
+column_idle = "Disegna la linea centrale della colonna"
+column_draw = "Continua la linea centrale · Invio o doppio clic per finire"
+fill_idle = "Clicca per i punti del contorno, il primo punto chiude la forma"
+fill_draw = "{count} punti · clicca sul primo punto per chiudere"
+shapes = "Scegli la forma e clicca sul telaio"
+measure = "Trascina da A a B per misurare distanza e angolo"
+
+[measure]
+distance = "Distanza {value} mm"
+delta_x = "dx {value} mm"
+delta_y = "dy {value} mm"
+angle = "Angolo {value}°"
+summary = "{distance} · {dx} · {dy} · {angle}"

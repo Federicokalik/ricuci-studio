@@ -26,7 +26,7 @@ use eframe::egui::{
 
 use crate::bench::BenchRun;
 use crate::camera::Camera;
-use crate::editor::Editor;
+use crate::editor::{Editor, Tool, overlay, tools};
 use crate::format;
 use crate::frame_stats::FrameStats;
 use crate::i18n::{tr, tr_args};
@@ -74,6 +74,8 @@ pub struct CanvasState {
     pub show_counter: bool,
     /// The measurement in progress, if any.
     pub bench: Option<BenchRun>,
+    /// State of the canvas tools across frames.
+    pub(crate) tools: tools::ToolState,
 }
 
 impl Default for CanvasState {
@@ -85,6 +87,7 @@ impl Default for CanvasState {
             frame_stats: FrameStats::new(),
             show_counter: true,
             bench: None,
+            tools: tools::ToolState::default(),
         }
     }
 }
@@ -145,6 +148,47 @@ fn canvas_label_design(hoop_mm: [f64; 2], file_name: &str, stitches: usize) -> S
     )
 }
 
+/// The text of the accessible canvas name with the object counts.
+fn canvas_label_with_objects(editor: &Editor, hoop_mm: [f64; 2], stitches: usize) -> String {
+    let count = editor.document().objects.len().to_string();
+    let objects = if count == "1" {
+        tr_args("object.count_one", &[("count", &count)])
+    } else {
+        tr_args("object.count_many", &[("count", &count)])
+    };
+    let selected_count = editor.selection().len().to_string();
+    let selected = if selected_count == "1" {
+        tr_args("object.selected_one", &[("count", &selected_count)])
+    } else {
+        tr_args("object.selected_many", &[("count", &selected_count)])
+    };
+    if editor.file_name().is_empty() {
+        let width = format::length(hoop_mm[0]);
+        let height = format::length(hoop_mm[1]);
+        let points = format::count(stitches);
+        tr_args(
+            "object.canvas_label",
+            &[
+                ("width", &width),
+                ("height", &height),
+                ("stitches", &points),
+                ("objects", &objects),
+                ("selected", &selected),
+            ],
+        )
+    } else {
+        let base = canvas_label_design(hoop_mm, editor.file_name(), stitches);
+        tr_args(
+            "object.canvas_label_file",
+            &[
+                ("base", &base),
+                ("objects", &objects),
+                ("selected", &selected),
+            ],
+        )
+    }
+}
+
 /// The text of the frame counter: «60 fps · 16,7 ms · CPU 2,5 ms».
 fn frame_counter_text(stats: &FrameStats) -> String {
     let fps = stats
@@ -195,7 +239,15 @@ pub fn show(
     }
 
     // Before painting, so that the frame shows the view the input just asked for.
-    interact(ui, &mut state.camera, &response, viewport, smooth_zoom(ui));
+    let pan_tool = editor.tool == Tool::Pan;
+    interact(
+        ui,
+        &mut state.camera,
+        &response,
+        viewport,
+        smooth_zoom(ui),
+        pan_tool,
+    );
     // The smooth zoom of the wheel, the buttons and «Adatta».
     if state.camera.step(time) {
         ui.ctx().request_repaint();
@@ -250,6 +302,15 @@ pub fn show(
         }
     }
 
+    tools::interact(
+        ui,
+        editor,
+        &state.camera,
+        viewport,
+        &response,
+        &mut state.tools,
+    );
+
     {
         let painter = ui.painter_at(viewport);
         paint(&painter, &state.camera, viewport, hoop_mm, &palette);
@@ -278,6 +339,16 @@ pub fn show(
                 eframe::egui_wgpu::Callback::new_paint_callback(viewport, callback),
             ));
         }
+
+        overlay::paint(
+            &painter,
+            editor,
+            &state.camera,
+            viewport,
+            &state.tools,
+            &palette,
+            state.view,
+        );
     }
 
     // Controls above the stitches.
@@ -290,6 +361,14 @@ pub fn show(
     if counter_visible {
         frame_counter(ui.ctx(), &state.frame_stats, viewport, &palette);
     }
+    overlay::show_hud(
+        ui.ctx(),
+        editor,
+        &state.camera,
+        viewport,
+        &state.tools,
+        &palette,
+    );
 
     let cursor_mm = response
         .hover_pos()
@@ -303,7 +382,7 @@ pub fn show(
     let label = if editor.document().objects.is_empty() {
         canvas_label(hoop_mm)
     } else {
-        canvas_label_design(hoop_mm, editor.file_name(), mesh.stats.stitches)
+        canvas_label_with_objects(editor, hoop_mm, mesh.stats.stitches)
     };
     response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, label.clone()));
 
@@ -574,6 +653,7 @@ fn interact(
     response: &egui::Response,
     viewport: Rect,
     smooth: bool,
+    pan_tool: bool,
 ) {
     let (zoom_delta, scroll, space_down) = ui.input(|i| {
         (
@@ -597,7 +677,7 @@ fn interact(
     }
 
     let panning = response.dragged_by(PointerButton::Middle)
-        || (space_down && response.dragged_by(PointerButton::Primary));
+        || ((space_down || pan_tool) && response.dragged_by(PointerButton::Primary));
     if panning {
         camera.pan_by(response.drag_delta());
     }
