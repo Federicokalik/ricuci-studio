@@ -26,6 +26,7 @@
 //! [`DocSettings::trim_jump_mm`]: crate::DocSettings::trim_jump_mm
 //! [`FALLBACK_PALETTE`]: crate::FALLBACK_PALETTE
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use ricuci_stitch::{Kind, StitchError, StitchPoint};
@@ -68,6 +69,13 @@ pub struct MachineOutput {
 impl Document {
     /// The machine design of the document (see the module rules).
     pub fn to_machine(&self, cache: &mut StitchCache) -> MachineOutput {
+        // One map for every object: a knockout costs one lookup.
+        let positions: HashMap<ObjectId, usize> = self
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.id, i))
+            .collect();
         let mut out = MachineOutput::default();
         let mut threads: Vec<Option<Thread>> = Vec::new();
         let mut previous: Option<&Object> = None;
@@ -80,7 +88,7 @@ impl Document {
                 });
                 continue;
             }
-            let records = match object_records(self, object, cache) {
+            let records = match object_records(self, object, cache, &positions) {
                 Ok(records) => records,
                 Err(error) => {
                     out.skipped.push(SkippedObject {
@@ -161,10 +169,11 @@ fn object_records(
     doc: &Document,
     object: &Object,
     cache: &mut StitchCache,
+    positions: &HashMap<ObjectId, usize>,
 ) -> Result<Vec<Record>, StitchError> {
     match &object.body {
         ObjectBody::Shape { .. } => {
-            let points = cache.stitches(doc, object)?;
+            let points = cache.stitches_at(doc, object, |id| positions.get(&id).copied())?;
             Ok(points.iter().map(stitch_record).collect())
         }
         ObjectBody::StitchBlock { points, .. } => Ok(points

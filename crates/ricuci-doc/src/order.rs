@@ -1,72 +1,168 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The sewing order with the fewest colour changes (ADR 0017, point 7).
+//! The sewing order with the fewest colour changes (ADR 0017, point 7), and
+//! the overlap tests it shares with the check.
 //!
 //! # Contract
 //!
 //! - [`optimal_order`] returns every id of the document once.
 //! - Two objects whose covers (or, for running stitches and stitch blocks,
 //!   bounding boxes) overlap keep their relative order: what is on top stays
-//!   on top.
+//!   on top. An object whose cover fails (limits of the geometry) keeps its
+//!   order with every object whose bounding box touches its own.
 //! - Among the orders that respect that, one with the fewest colour changes,
 //!   found greedily: start from the colour of the first object; at each step
 //!   take every object of the current colour whose predecessors are placed,
 //!   in their original order; then switch to the colour of the earliest
 //!   object that can be placed. Deterministic; with no constraint it is the
-//!   stable grouping by first use of the colour of the P5 Sequence.
+//!   stable grouping by first use of the colour of the P5 Sequence. An order
+//!   where every colour is already in one run is returned as it is.
 //! - Two objects «have the same colour» when both have a thread and the
 //!   threads are equal, as in the export (ADR 0013, point 9).
+//! - Bounded work (P6 security review): the candidate pairs come from a grid
+//!   of the bounding boxes. With more than [`MAX_OVERLAP_PAIRS`] pairs of
+//!   touching boxes, or when the work budget runs out, the order of today
+//!   stays.
+//!
+//! # Work budget
+//!
+//! Every rule that compares covers (here and in the check) has its own
+//! budget of [`MAX_PAIR_WORK`] units, about a tenth of a second on a desktop.
+//! A test costs from the vertices of the covers it reads: a quick test (a
+//! point well inside every cover proves the overlap) a few units per vertex,
+//! a boolean operation about 1500. A rule whose budget runs out stops there,
+//! deterministically.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ricuci_geom::{Area, BooleanError, GRID_MM, Vec2};
 
 use crate::document::Document;
-use crate::object::ObjectId;
+use crate::machine::Thread;
+use crate::object::{Bounds, ObjectId};
+use crate::stitching::{Cover, Covered, StitchCache};
+
+/// Most pairs of objects whose bounding boxes touch: past it the overlap
+/// graph is not built and the order of today stays.
+pub const MAX_OVERLAP_PAIRS: usize = 200_000;
+
+/// Work budget of the overlap tests of one rule (see the module contract).
+pub const MAX_PAIR_WORK: usize = 100_000_000;
+
+/// Units of a quick test per vertex.
+const QUICK_WORK: usize = 4;
+
+/// Units of an intersection per vertex of its inputs.
+const BOOLEAN_WORK: usize = 1500;
+
+/// Units of `Area::touches_or_overlaps` per vertex of its inputs; it also
+/// compares every edge with every edge.
+const TOUCH_WORK: usize = 100;
+
+/// Units of any test.
+const TEST_WORK: usize = 16;
+
+/// Box comparisons of the grid allowed per pair.
+const GRID_WORK_PER_PAIR: usize = 8;
+
+/// Most grid cells of a small box: a larger box meets every other box.
+const SMALL_BOX_CELLS: usize = 16;
+
+/// Most grid cells per side.
+const MAX_GRID_SIDE: usize = 256;
+
+/// Distance from a sample point to the edges of every cover that proves the
+/// overlap: two cells of the boolean grid.
+const CLEARANCE_MM: f64 = 2.0 * GRID_MM;
 
 /// The order of `doc` with the fewest colour changes (see the module
 /// contract).
 #[must_use]
 pub fn optimal_order(doc: &Document) -> Vec<ObjectId> {
+    optimal_order_with(doc, &mut StitchCache::new())
+}
+
+/// As [`optimal_order`], with the covers kept in `cache`.
+#[must_use]
+pub fn optimal_order_with(doc: &Document, cache: &mut StitchCache) -> Vec<ObjectId> {
+    if grouped(&colour_classes(doc)) {
+        return doc.objects.iter().map(|o| o.id).collect();
+    }
+    let covers: Vec<Covered> = doc.objects.iter().map(|o| cache.coverage(o)).collect();
+    let bounds: Vec<Option<Bounds>> = doc.objects.iter().map(|o| cache.bounds(o)).collect();
+    order_of(doc, &covers, &BoxPairs::of(&bounds))
+}
+
+/// The order of the module contract, from the covers and the box pairs of
+/// the objects of `doc`.
+pub(crate) fn order_of(doc: &Document, covers: &[Covered], pairs: &BoxPairs) -> Vec<ObjectId> {
+    let now = || doc.objects.iter().map(|o| o.id).collect();
+    let classes = colour_classes(doc);
+    if grouped(&classes) || !pairs.complete {
+        return now();
+    }
     let n = doc.objects.len();
-    let bounds: Vec<_> = doc.objects.iter().map(|o| o.bounds()).collect();
-    let covers: Vec<_> = doc.objects.iter().map(|o| o.coverage()).collect();
-    let mut predecessors = vec![Vec::new(); n];
-    for upper in 0..n {
-        for lower in 0..upper {
-            if !boxes_overlap(bounds[lower], bounds[upper]) {
-                continue;
-            }
-            let overlap = match (&covers[lower], &covers[upper]) {
-                (Ok(Some(a)), Ok(Some(b))) => a.intersection(b).is_ok_and(|area| area.area() > 0.0),
-                (Ok(_), Ok(_)) => true,
-                _ => false,
-            };
-            if overlap {
-                predecessors[upper].push(lower);
+    let mut budget = Budget::new();
+    let mut successors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut waiting = vec![0usize; n];
+    for &(lower, upper) in &pairs.pairs {
+        let constrained = match (&covers[lower], &covers[upper]) {
+            (Ok(Some(a)), Ok(Some(b))) => match overlap(a, b, &mut budget) {
+                Ok(result) => result.unwrap_or(true),
+                Err(Spent) => return now(),
+            },
+            // No cover (running stitch, stitch block) or an error of the
+            // geometry: the boxes decide.
+            _ => true,
+        };
+        if constrained {
+            successors[lower].push(upper);
+            waiting[upper] += 1;
+        }
+    }
+    let class_count = classes.iter().flatten().max().map_or(0, |c| c + 1);
+    let mut ready = BTreeSet::new();
+    let mut ready_of: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); class_count];
+    for (i, class) in classes.iter().enumerate() {
+        if waiting[i] == 0 {
+            ready.insert(i);
+            if let Some(c) = class {
+                ready_of[*c].insert(i);
             }
         }
     }
-    let mut placed = vec![false; n];
-    let mut result = Vec::with_capacity(n);
-    let mut current = 0;
-    while result.len() < n {
-        let available =
-            |i: usize, placed: &[bool]| !placed[i] && predecessors[i].iter().all(|&p| placed[p]);
-        let same = (0..n).find(|&i| available(i, &placed) && matches!((&doc.objects[current].thread, &doc.objects[i].thread), (Some(a), Some(b)) if a == b));
-        let next = same.or_else(|| (0..n).find(|&i| available(i, &placed)));
-        let Some(i) = next else {
-            break;
-        };
-        placed[i] = true;
-        result.push(doc.objects[i].id);
-        current = i;
+    let mut order = Vec::with_capacity(n);
+    let mut current = classes.first().copied().flatten();
+    while let Some(i) = current
+        .and_then(|c| ready_of[c].first().copied())
+        .or_else(|| ready.first().copied())
+    {
+        ready.remove(&i);
+        if let Some(c) = classes[i] {
+            ready_of[c].remove(&i);
+        }
+        order.push(doc.objects[i].id);
+        current = classes[i];
+        for &next in &successors[i] {
+            waiting[next] = waiting[next].saturating_sub(1);
+            if waiting[next] == 0 {
+                ready.insert(next);
+                if let Some(c) = classes[next] {
+                    ready_of[c].insert(next);
+                }
+            }
+        }
     }
-    result
+    order
 }
 
 /// Colour changes of the order `ids` in `doc`, as the export counts them.
 #[must_use]
 pub fn color_changes(doc: &Document, ids: &[ObjectId]) -> usize {
+    let objects: std::collections::HashMap<_, _> = doc.objects.iter().map(|o| (o.id, o)).collect();
     let threads: Vec<_> = ids
         .iter()
-        .filter_map(|id| doc.object(*id))
+        .filter_map(|id| objects.get(id))
         .map(|o| o.thread.as_ref())
         .collect();
     threads
@@ -75,24 +171,339 @@ pub fn color_changes(doc: &Document, ids: &[ObjectId]) -> usize {
         .count()
 }
 
-pub(crate) fn boxes_overlap(
-    a: Option<crate::object::Bounds>,
-    b: Option<crate::object::Bounds>,
-) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => {
-            a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+/// The colour of every object as a class index, by first use; `None` for an
+/// object without a thread, which has the colour of no other object.
+fn colour_classes(doc: &Document) -> Vec<Option<usize>> {
+    type Key<'a> = (
+        u32,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    let mut classes: BTreeMap<Key<'_>, usize> = BTreeMap::new();
+    doc.objects
+        .iter()
+        .map(|o| {
+            // Every field: two threads are equal when all of them are.
+            let Thread {
+                rgb,
+                catalog,
+                description,
+                brand,
+                chart,
+            } = o.thread.as_ref()?;
+            let key = (
+                *rgb,
+                catalog.as_deref(),
+                description.as_deref(),
+                brand.as_deref(),
+                chart.as_deref(),
+            );
+            let next = classes.len();
+            Some(*classes.entry(key).or_insert(next))
+        })
+        .collect()
+}
+
+/// Every colour is in one run: no order has fewer colour changes.
+fn grouped(classes: &[Option<usize>]) -> bool {
+    let mut seen = vec![false; classes.iter().flatten().max().map_or(0, |c| c + 1)];
+    let mut previous = None;
+    for class in classes {
+        if let Some(c) = *class
+            && previous != Some(c)
+        {
+            if seen[c] {
+                return false;
+            }
+            seen[c] = true;
         }
-        _ => false,
+        previous = *class;
     }
+    true
+}
+
+/// The two boxes touch or overlap.
+fn touch(a: &Bounds, b: &Bounds) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+}
+
+/// Pairs of objects whose bounding boxes touch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BoxPairs {
+    /// `(lower, upper)` indices in the sewing order, `lower < upper`, sorted
+    /// by `upper`, then by `lower`.
+    pub(crate) pairs: Vec<(usize, usize)>,
+    /// Every pair is in `pairs`: false past [`MAX_OVERLAP_PAIRS`] pairs or
+    /// past the work of the grid.
+    pub(crate) complete: bool,
+}
+
+impl BoxPairs {
+    /// The pairs of the boxes `bounds`, from a grid whose rows and columns
+    /// split the centres of the boxes in equal parts. A box over more than
+    /// [`SMALL_BOX_CELLS`] cells meets every other box.
+    pub(crate) fn of(bounds: &[Option<Bounds>]) -> Self {
+        let items: Vec<(usize, Bounds)> = bounds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                b.filter(|b| b.min.is_finite() && b.max.is_finite())
+                    .map(|b| (i, b))
+            })
+            .collect();
+        let mut result = Self {
+            pairs: Vec::new(),
+            complete: true,
+        };
+        if items.len() < 2 {
+            return result;
+        }
+        let side = items.len().isqrt().clamp(1, MAX_GRID_SIDE);
+        let cuts = |axis: fn(&Bounds) -> f64| {
+            let mut centres: Vec<f64> = items.iter().map(|(_, b)| axis(b)).collect();
+            centres.sort_by(f64::total_cmp);
+            (1..side)
+                .map(|k| centres[k * centres.len() / side])
+                .collect::<Vec<f64>>()
+        };
+        let columns = cuts(|b| (b.min.x + b.max.x) / 2.0);
+        let rows = cuts(|b| (b.min.y + b.max.y) / 2.0);
+        let cell = |p: Vec2| {
+            (
+                columns.partition_point(|&c| c <= p.x),
+                rows.partition_point(|&r| r <= p.y),
+            )
+        };
+        let mut grid: Vec<Vec<usize>> = vec![Vec::new(); side * side];
+        let mut large = vec![false; items.len()];
+        let work_limit = MAX_OVERLAP_PAIRS.saturating_mul(GRID_WORK_PER_PAIR);
+        let mut work = 0usize;
+        'items: for (k, (i, b)) in items.iter().enumerate() {
+            let (c0, r0) = cell(b.min);
+            let (c1, r1) = cell(b.max);
+            if (c1 - c0 + 1).saturating_mul(r1 - r0 + 1) > SMALL_BOX_CELLS {
+                large[k] = true;
+                continue;
+            }
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    for &m in &grid[r * side + c] {
+                        work += 1;
+                        if work > work_limit {
+                            result.complete = false;
+                            break 'items;
+                        }
+                        let (j, o) = &items[m];
+                        // Each pair once: in the cell of the lower corner of
+                        // the common box.
+                        if touch(o, b)
+                            && cell(Vec2::new(o.min.x.max(b.min.x), o.min.y.max(b.min.y))) == (c, r)
+                        {
+                            result.pairs.push((*j, *i));
+                            if result.pairs.len() > MAX_OVERLAP_PAIRS {
+                                result.complete = false;
+                                break 'items;
+                            }
+                        }
+                    }
+                    grid[r * side + c].push(k);
+                }
+            }
+        }
+        if result.complete {
+            'large: for (k, (i, b)) in items.iter().enumerate() {
+                if !large[k] {
+                    continue;
+                }
+                for (m, (j, o)) in items.iter().enumerate() {
+                    if m == k || (large[m] && m < k) {
+                        continue;
+                    }
+                    work += 1;
+                    if work > work_limit {
+                        result.complete = false;
+                        break 'large;
+                    }
+                    if touch(o, b) {
+                        result.pairs.push(((*i).min(*j), (*i).max(*j)));
+                        if result.pairs.len() > MAX_OVERLAP_PAIRS {
+                            result.complete = false;
+                            break 'large;
+                        }
+                    }
+                }
+            }
+        }
+        result
+            .pairs
+            .sort_unstable_by_key(|&(lower, upper)| (upper, lower));
+        result
+    }
+
+    /// For every object, the objects whose boxes touch its own, in sewing
+    /// order.
+    pub(crate) fn neighbours(&self, count: usize) -> Vec<Vec<usize>> {
+        let mut neighbours = vec![Vec::new(); count];
+        for &(lower, upper) in &self.pairs {
+            neighbours[lower].push(upper);
+            neighbours[upper].push(lower);
+        }
+        for list in &mut neighbours {
+            list.sort_unstable();
+        }
+        neighbours
+    }
+}
+
+/// The work budget of a rule ran out: the rule stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Spent;
+
+/// Work budget of the overlap tests of one rule (see the module contract).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    left: usize,
+}
+
+impl Budget {
+    pub(crate) const fn new() -> Self {
+        Self {
+            left: MAX_PAIR_WORK,
+        }
+    }
+
+    /// Takes `units` of work, or stops for good.
+    pub(crate) fn spend(&mut self, units: usize) -> Result<(), Spent> {
+        if let Some(left) = self.left.checked_sub(units) {
+            self.left = left;
+            Ok(())
+        } else {
+            self.left = 0;
+            Err(Spent)
+        }
+    }
+}
+
+fn vertices(covers: &[&Cover]) -> usize {
+    covers
+        .iter()
+        .fold(0usize, |sum, c| sum.saturating_add(c.vertices))
+}
+
+/// The box common to every cover, with a positive area.
+pub(crate) fn common_box(covers: &[&Cover]) -> Option<(Vec2, Vec2)> {
+    let mut boxes = covers.iter().map(|c| c.bounds);
+    let (mut lo, mut hi) = boxes.next()??;
+    for bounds in boxes {
+        let (a, b) = bounds?;
+        lo = Vec2::new(lo.x.max(a.x), lo.y.max(a.y));
+        hi = Vec2::new(hi.x.min(b.x), hi.y.min(b.y));
+    }
+    (lo.x < hi.x && lo.y < hi.y).then_some((lo, hi))
+}
+
+/// Distance from `p` to the nearest edge of `area` when `p` is inside it.
+fn depth(area: &Area, p: Vec2) -> Option<f64> {
+    if !area.contains(p) {
+        return None;
+    }
+    let mut nearest = f64::INFINITY;
+    for ring in area.rings() {
+        let Some(&last) = ring.last() else {
+            continue;
+        };
+        let mut a = last;
+        for &b in ring {
+            let v = b - a;
+            let length = v.length_squared();
+            let t = if length > 0.0 {
+                ((p - a).dot(v) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            nearest = nearest.min((p - (a + v * t)).length_squared());
+            a = b;
+        }
+    }
+    Some(nearest.sqrt())
+}
+
+/// Radius of a disc inside every cover, around the centre of their common
+/// box: `Some` proves that the interiors of the covers overlap; `None` does
+/// not tell.
+pub(crate) fn common_disc(covers: &[&Cover], budget: &mut Budget) -> Result<Option<f64>, Spent> {
+    let Some((lo, hi)) = common_box(covers) else {
+        return Ok(None);
+    };
+    budget.spend(TEST_WORK.saturating_add(QUICK_WORK.saturating_mul(vertices(covers))))?;
+    let centre = (lo + hi) * 0.5;
+    let mut radius = f64::INFINITY;
+    for cover in covers {
+        let Some(d) = depth(&cover.area, centre) else {
+            return Ok(None);
+        };
+        radius = radius.min(d);
+    }
+    Ok((radius > CLEARANCE_MM).then_some(radius))
+}
+
+/// The interiors of `a` and `b` overlap: their intersection has a positive
+/// area. An error of the geometry comes back as it is.
+pub(crate) fn overlap(
+    a: &Cover,
+    b: &Cover,
+    budget: &mut Budget,
+) -> Result<Result<bool, BooleanError>, Spent> {
+    if common_box(&[a, b]).is_none() {
+        return Ok(Ok(false));
+    }
+    if common_disc(&[a, b], budget)?.is_some() {
+        return Ok(Ok(true));
+    }
+    let area = intersection(a, b, budget)?;
+    Ok(area.map(|area| area.area() > 0.0))
+}
+
+/// The intersection of `a` and `b`.
+pub(crate) fn intersection(
+    a: &Cover,
+    b: &Cover,
+    budget: &mut Budget,
+) -> Result<Result<Area, BooleanError>, Spent> {
+    budget.spend(TEST_WORK.saturating_add(BOOLEAN_WORK.saturating_mul(vertices(&[a, b]))))?;
+    Ok(a.area.intersection(&b.area))
+}
+
+/// `a` and `b` share a point (`Area::touches_or_overlaps`).
+pub(crate) fn touches(
+    a: &Cover,
+    b: &Cover,
+    budget: &mut Budget,
+) -> Result<Result<bool, BooleanError>, Spent> {
+    let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (a.bounds, b.bounds) else {
+        return Ok(Ok(false));
+    };
+    if !(a_lo.x <= b_hi.x && b_lo.x <= a_hi.x && a_lo.y <= b_hi.y && b_lo.y <= a_hi.y) {
+        return Ok(Ok(false));
+    }
+    if common_disc(&[a, b], budget)?.is_some() {
+        return Ok(Ok(true));
+    }
+    let edges = a.vertices.saturating_mul(b.vertices);
+    budget.spend(
+        TEST_WORK
+            .saturating_add(TOUCH_WORK.saturating_mul(vertices(&[a, b])))
+            .saturating_add(edges / 2),
+    )?;
+    Ok(a.area.touches_or_overlaps(&b.area))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::Thread;
     use crate::object::{Object, ObjectBody, Shape, StitchSpec};
-    use ricuci_geom::Vec2;
     use ricuci_stitch::FillParams;
 
     fn rect(id: u64, x: f64, color: u32) -> Object {
@@ -106,6 +517,7 @@ mod tests {
             ),
         }
     }
+
     #[test]
     fn groups_colors_but_preserves_overlapping_order() {
         let mut doc = Document::new();
@@ -119,5 +531,54 @@ mod tests {
             optimal_order(&doc),
             vec![ObjectId(0), ObjectId(1), ObjectId(2)]
         );
+    }
+
+    fn boxes(list: &[(f64, f64, f64, f64)]) -> Vec<Option<Bounds>> {
+        list.iter()
+            .map(|&(x0, y0, x1, y1)| {
+                Some(Bounds {
+                    min: Vec2::new(x0, y0),
+                    max: Vec2::new(x1, y1),
+                })
+            })
+            .collect()
+    }
+
+    /// The grid finds exactly the pairs of touching boxes, once each, also
+    /// with large boxes and boxes that only touch at an edge.
+    #[test]
+    fn box_pairs_match_every_pair() {
+        let mut list = Vec::new();
+        for i in 0..40 {
+            let x = f64::from(i % 8) * 7.0;
+            let y = f64::from(i / 8) * 7.0;
+            list.push((x, y, x + 7.0 + f64::from(i % 3), y + 5.0));
+        }
+        list.push((-100.0, -100.0, 100.0, 100.0));
+        list.push((1000.0, 1000.0, 1001.0, 1001.0));
+        list.push((10.0, 0.0, 300.0, 0.5));
+        list.push((7.0, 5.0, 7.0, 12.0));
+        let bounds = boxes(&list);
+        let found = BoxPairs::of(&bounds);
+        assert!(found.complete);
+        let mut expected = Vec::new();
+        for upper in 0..bounds.len() {
+            for lower in 0..upper {
+                if let (Some(a), Some(b)) = (bounds[lower], bounds[upper])
+                    && touch(&a, &b)
+                {
+                    expected.push((lower, upper));
+                }
+            }
+        }
+        assert_eq!(found.pairs, expected);
+    }
+
+    #[test]
+    fn too_many_pairs_are_not_complete() {
+        let bounds = boxes(&vec![(0.0, 0.0, 1.0, 1.0); 1000]);
+        let found = BoxPairs::of(&bounds);
+        assert!(!found.complete);
+        assert!(found.pairs.len() <= MAX_OVERLAP_PAIRS + 1);
     }
 }

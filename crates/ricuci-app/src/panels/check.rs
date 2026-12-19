@@ -122,7 +122,7 @@ pub fn detail_text(issue: &Issue) -> String {
             "check.detail_wide_satin",
             &[("width", &format::number(*width_mm, 1))],
         ),
-        Detail::JumpWithoutTrim { length_mm } => tr_args(
+        Detail::JumpWithoutTrim { length_mm, .. } => tr_args(
             "check.detail_jump",
             &[("length", &format::number(*length_mm, 1))],
         ),
