@@ -177,6 +177,19 @@ impl Cover {
 /// error of the geometry.
 pub(crate) type Covered = Result<Option<Arc<Cover>>, BooleanError>;
 
+/// Whether the cover `knockout` can reach an object inside `bounds`: their
+/// boxes meet. A cover in error counts as reaching (the sewn area then
+/// reports the error).
+fn reaches(bounds: Option<Bounds>, knockout: &Covered) -> bool {
+    match (bounds, knockout) {
+        (Some(b), Ok(Some(cover))) => cover.bounds.is_some_and(|(min, max)| {
+            b.min.x <= max.x && min.x <= b.max.x && b.min.y <= max.y && min.y <= b.max.y
+        }),
+        (_, Ok(None)) => false,
+        _ => true,
+    }
+}
+
 /// Cache of the stitches and of the covers of the shapes of one document.
 #[derive(Clone, Debug, Default)]
 pub struct StitchCache {
@@ -241,11 +254,17 @@ impl StitchCache {
                     );
                 }
                 let index = position(object.id);
-                // Knockouts that exist and are sewn after the object.
+                // Knockouts that exist, are sewn after the object and whose
+                // box meets the box of the object: one that cannot reach the
+                // cover changes nothing, and moving it far away keeps the
+                // stitches of the object in the cache (dragging a shape over
+                // many fills that it knocks out).
                 let mut live = false;
+                let own_bounds = self.bounds(object);
                 if let Some(index) = index {
                     for id in knockouts {
                         if let Some(above) = position(*id).filter(|&i| i > index)
+                            && reaches(own_bounds, &self.coverage(&doc.objects[above]))
                             && let ObjectBody::Shape {
                                 shape,
                                 stitch,

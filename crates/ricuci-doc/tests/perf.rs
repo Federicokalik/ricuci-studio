@@ -445,3 +445,51 @@ fn flattened_vertices_are_limited() {
     .apply(&mut doc);
     assert!(result.is_err());
 }
+
+/// Dragging a shape over 20 fills that all have it as a knockout (P6 plan,
+/// W4): every frame of the gesture moves it by 1 mm and runs `to_machine`
+/// and `check::check`, as `Editor::refresh` does.
+#[test]
+fn dragging_a_shape_over_twenty_holed_fills() {
+    let _serial = serial();
+    let top = ObjectId(20);
+    let mut objects: Vec<Object> = (0..20u64)
+        .map(|id| {
+            let center = Vec2::new((id % 5) as f64 * 22.0 - 44.0, (id / 5) as f64 * 22.0 - 33.0);
+            let mut object = shape_object(
+                id,
+                Shape::ellipse(center, 10.0, 10.0),
+                StitchSpec::Fill(FillParams::default()),
+                0x00d9_4f45,
+            );
+            if let ObjectBody::Shape { knockouts, .. } = &mut object.body {
+                knockouts.push(top);
+            }
+            object
+        })
+        .collect();
+    objects.push(square(20, Vec2::new(-60.0, -6.0), 12.0, 0x002e_4f8f));
+    let mut doc = doc_of(objects);
+    let mut cache = StitchCache::new();
+    let output = doc.to_machine(&mut cache);
+    let _ = check::check(&doc, &output, &mut cache);
+    let mut worst = Duration::ZERO;
+    for _ in 0..100 {
+        let start = Instant::now();
+        Command::Transform {
+            ids: vec![top],
+            op: ricuci_doc::TransformOp::Translate(Vec2::new(1.0, 0.0)),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let output = doc.to_machine(&mut cache);
+        let issues = check::check(&doc, &output, &mut cache);
+        std::hint::black_box(issues);
+        worst = worst.max(start.elapsed());
+    }
+    eprintln!(
+        "drag over 20 holed fills: worst frame {worst:?} (limit {:?})",
+        limit(8)
+    );
+    assert!(worst < limit(8), "worst frame {worst:?}");
+}

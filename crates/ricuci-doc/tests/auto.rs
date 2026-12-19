@@ -312,7 +312,7 @@ fn cache_tracks_linked_geometry_and_ignores_unrelated_objects() {
         base,
         fill(
             1,
-            Shape::rect(Vec2::new(20.0, 0.0), Vec2::new(25.0, 5.0)),
+            Shape::rect(Vec2::new(6.0, 2.0), Vec2::new(14.0, 6.0)),
             BLUE,
         ),
         fill(
@@ -323,16 +323,40 @@ fn cache_tracks_linked_geometry_and_ignores_unrelated_objects() {
     ];
     let mut cache = StitchCache::new();
     let a = cache.stitches(&doc, &doc.objects[0]).unwrap();
+    // An unrelated object moves: the cache holds.
     if let ObjectBody::Shape { shape, .. } = &mut doc.objects[2].body {
         shape.nodes[0].pos.x += 1.0;
     }
     let b = cache.stitches(&doc, &doc.objects[0]).unwrap();
     assert!(std::sync::Arc::ptr_eq(&a, &b));
+    // The linked shape above changes where it overlaps: new stitches.
     if let ObjectBody::Shape { shape, .. } = &mut doc.objects[1].body {
         shape.nodes[0].pos.x += 1.0;
     }
     let c = cache.stitches(&doc, &doc.objects[0]).unwrap();
     assert!(!std::sync::Arc::ptr_eq(&b, &c));
+    // The linked shape moves far away: no hole, the stitches of the cover,
+    // and moving it further keeps them in the cache.
+    if let ObjectBody::Shape { shape, .. } = &mut doc.objects[1].body {
+        for node in &mut shape.nodes {
+            node.pos.x += 40.0;
+        }
+    }
+    let d = cache.stitches(&doc, &doc.objects[0]).unwrap();
+    // Same as a knockout that does not exist: the stitches of the cover.
+    let mut plain = doc.clone();
+    if let ObjectBody::Shape { knockouts, .. } = &mut plain.objects[0].body {
+        *knockouts = vec![ObjectId(99)];
+    }
+    let without = StitchCache::new()
+        .stitches(&plain, &plain.objects[0])
+        .unwrap();
+    assert_eq!(*d, *without);
+    if let ObjectBody::Shape { shape, .. } = &mut doc.objects[1].body {
+        shape.nodes[0].pos.x += 1.0;
+    }
+    let e = cache.stitches(&doc, &doc.objects[0]).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&d, &e));
 }
 
 #[test]
