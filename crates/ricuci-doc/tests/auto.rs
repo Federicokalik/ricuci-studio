@@ -50,7 +50,6 @@ fn needles(out: &MachineOutput, id: ObjectId) -> Vec<Vec2> {
 }
 
 #[test]
-#[ignore = "P6 D"]
 fn a_shape_on_top_makes_a_hole_with_overlap() {
     let mut doc = Document::new();
     let mut history = History::new();
@@ -89,7 +88,6 @@ fn a_shape_on_top_makes_a_hole_with_overlap() {
 }
 
 #[test]
-#[ignore = "P6 D"]
 fn the_hole_follows_the_shape_above() {
     let mut doc = Document::new();
     let mut history = History::new();
