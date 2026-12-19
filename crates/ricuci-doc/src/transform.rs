@@ -19,7 +19,8 @@ use ricuci_geom::Vec2;
 
 use crate::command::CommandError;
 use crate::document::Document;
-use crate::object::{Bounds, Object, ObjectId};
+use crate::object::{Bounds, NodeKind, Object, ObjectBody, ObjectId, StitchSpec};
+use ricuci_geom::flatten;
 
 /// The line a mirror reflects across.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -66,15 +67,33 @@ impl TransformOp {
     /// The image of the point `p`.
     #[must_use]
     pub fn apply_point(&self, p: Vec2) -> Vec2 {
-        let _ = p;
-        Vec2::ZERO
+        match *self {
+            Self::Translate(v) => p + v,
+            Self::Scale { center, .. }
+            | Self::Rotate { center, .. }
+            | Self::Mirror { center, .. } => center + self.apply_vector(p - center),
+        }
     }
 
     /// The image of the vector `v` (linear part only: no translation).
     #[must_use]
     pub fn apply_vector(&self, v: Vec2) -> Vec2 {
-        let _ = v;
-        Vec2::ZERO
+        match *self {
+            Self::Translate(_) => v,
+            Self::Scale { sx, sy, .. } => Vec2::new(v.x * sx, v.y * sy),
+            Self::Rotate { deg, .. } => {
+                let (s, c) = ricuci_geom::sin_cos_deg(deg);
+                Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
+            }
+            Self::Mirror {
+                axis: MirrorAxis::Horizontal,
+                ..
+            } => Vec2::new(-v.x, v.y),
+            Self::Mirror {
+                axis: MirrorAxis::Vertical,
+                ..
+            } => Vec2::new(v.x, -v.y),
+        }
     }
 }
 
@@ -88,15 +107,83 @@ impl Object {
     /// not greater than zero, [`CommandError::OutOfRange`] for a result beyond
     /// [`ricuci_stitch::MAX_COORDINATE_MM`].
     pub fn transformed(&self, op: &TransformOp) -> Result<Self, CommandError> {
-        let _ = op;
-        Err(CommandError::NotImplemented)
+        let valid = match *op {
+            TransformOp::Translate(v) => v.is_finite(),
+            TransformOp::Scale { center, sx, sy } => {
+                center.is_finite() && sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0
+            }
+            TransformOp::Rotate { center, deg } => center.is_finite() && deg.is_finite(),
+            TransformOp::Mirror { center, .. } => center.is_finite(),
+        };
+        if !valid {
+            return Err(CommandError::InvalidParameter("transform"));
+        }
+        let mut result = self.clone();
+        match &mut result.body {
+            ObjectBody::Shape { shape, stitch } => {
+                for node in &mut shape.nodes {
+                    node.pos = op.apply_point(node.pos);
+                    if let NodeKind::Curve {
+                        handle_in,
+                        handle_out,
+                    } = &mut node.kind
+                    {
+                        *handle_in = op.apply_vector(*handle_in);
+                        *handle_out = op.apply_vector(*handle_out);
+                    }
+                }
+                if let StitchSpec::Fill(p) = stitch {
+                    p.angle_deg = match *op {
+                        TransformOp::Rotate { deg, .. } => {
+                            (p.angle_deg + deg.rem_euclid(180.0)).rem_euclid(180.0)
+                        }
+                        TransformOp::Mirror { .. } => (180.0 - p.angle_deg).rem_euclid(180.0),
+                        _ => p.angle_deg,
+                    };
+                }
+            }
+            ObjectBody::StitchBlock {
+                points,
+                color_change_at,
+            } => {
+                if matches!(op, TransformOp::Scale { .. }) {
+                    return Err(CommandError::ScaleStitchBlock(self.id));
+                }
+                for point in points {
+                    point.pos = op.apply_point(point.pos);
+                }
+                *color_change_at = color_change_at.map(|p| op.apply_point(p));
+            }
+        }
+        crate::validate::object(&result).map_err(|_| CommandError::OutOfRange)?;
+        Ok(result)
     }
 
     /// Bounding box of what the object sews: the curve of a shape (satin
     /// width included), the records of a block. `None` for an empty object.
     #[must_use]
     pub fn bounds(&self) -> Option<Bounds> {
-        None
+        let (points, width): (Vec<Vec2>, f64) = match &self.body {
+            ObjectBody::Shape { shape, stitch } => {
+                let path = shape.to_path()?;
+                let points = flatten(&path, 0.01)?.into_iter().map(|v| v.point).collect();
+                let width = match stitch {
+                    StitchSpec::Satin(p) => p.width / 2.0,
+                    _ => 0.0,
+                };
+                (points, width)
+            }
+            ObjectBody::StitchBlock { points, .. } => (points.iter().map(|p| p.pos).collect(), 0.0),
+        };
+        let mut bounds = Bounds::point(*points.first()?);
+        for p in points {
+            bounds = bounds.including(p);
+        }
+        let margin = Vec2::new(width, width);
+        Some(Bounds {
+            min: bounds.min - margin,
+            max: bounds.max + margin,
+        })
     }
 }
 
@@ -116,5 +203,30 @@ impl Document {
             .iter()
             .filter_map(Object::bounds)
             .reduce(Bounds::union)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quarter_turn_and_mirror_are_exact() {
+        let point = Vec2::new(2.0, 3.0);
+        assert_eq!(
+            TransformOp::Rotate {
+                center: Vec2::ZERO,
+                deg: 90.0
+            }
+            .apply_point(point),
+            Vec2::new(-3.0, 2.0)
+        );
+        assert_eq!(
+            TransformOp::Mirror {
+                axis: MirrorAxis::Horizontal,
+                center: Vec2::ZERO
+            }
+            .apply_point(point),
+            Vec2::new(-2.0, 3.0)
+        );
     }
 }
