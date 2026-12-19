@@ -9,6 +9,15 @@ use crate::object::{Object, ObjectBody, ObjectId};
 /// Most objects in a document.
 pub const MAX_OBJECTS: usize = 10_000;
 
+/// Most generated records across the document.
+pub const MAX_DOCUMENT_STITCHES: usize = 2_000_000;
+
+/// Most nodes in one shape.
+pub const MAX_OBJECT_NODES: usize = 5_000;
+
+/// Largest next object id.
+pub const MAX_NEXT_ID: u64 = 1 << 53;
+
 /// Most nodes in a document, every shape together.
 pub const MAX_NODES: usize = 200_000;
 
@@ -106,8 +115,10 @@ impl Document {
     /// [`Self::next_id`] past them.
     #[must_use]
     pub fn new_ids(&self, count: usize) -> Vec<ObjectId> {
-        (0..count as u64)
-            .map(|i| ObjectId(self.next_id + i))
+        (0..count)
+            .map_while(|i| self.next_id.checked_add(u64::try_from(i).ok()?))
+            .take_while(|id| *id < MAX_NEXT_ID)
+            .map(ObjectId)
             .collect()
     }
 

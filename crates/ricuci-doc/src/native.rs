@@ -73,8 +73,11 @@ impl fmt::Display for NativeError {
 impl std::error::Error for NativeError {}
 
 /// The bytes of the `.ric` file of `doc`.
-#[must_use]
-pub fn save(doc: &Document, meta: &SaveMeta) -> Vec<u8> {
+/// # Errors
+///
+/// Returns an error if the document is invalid or cannot be serialized or reopened.
+pub fn save(doc: &Document, meta: &SaveMeta) -> Result<Vec<u8>, NativeError> {
+    crate::validate::document(doc).map_err(|e| NativeError::Invalid(e.to_string()))?;
     let file = EnvelopeFile {
         format: "ricuci".into(),
         version: VERSION,
@@ -82,16 +85,12 @@ pub fn save(doc: &Document, meta: &SaveMeta) -> Vec<u8> {
         app: meta.app.clone(),
         document: doc.into(),
     };
-    match serde_json::to_vec(&file) {
-        Ok(mut bytes) => {
-            bytes.push(b'\n');
-            bytes
-        }
-        // A valid document always serialises (numbers are finite, keys are
-        // strings): an error would be a bug, and this crate does no I/O to
-        // report it. The empty file fails to load, so nothing is lost silently.
-        Err(_) => Vec::new(),
+    let mut bytes = serde_json::to_vec(&file).map_err(|e| NativeError::Malformed(e.to_string()))?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(NativeError::TooLarge);
     }
+    Ok(bytes)
 }
 
 /// The document of a `.ric` file.

@@ -128,19 +128,19 @@ fn node_bits(doc: &Document) -> Vec<u64> {
 #[test]
 fn save_then_open_gives_the_same_document() {
     let doc = sample();
-    let bytes = native::save(&doc, &meta());
+    let bytes = native::save(&doc, &meta()).unwrap();
     let back = native::load(&bytes).unwrap();
     assert_eq!(back, doc);
     assert_eq!(node_bits(&back), node_bits(&doc));
     // Saving again gives the same bytes.
-    assert_eq!(native::save(&back, &meta()), bytes);
+    assert_eq!(native::save(&back, &meta()).unwrap(), bytes);
     assert!(bytes.ends_with(b"\n"));
     assert!(std::str::from_utf8(&bytes).is_ok());
 }
 
 #[test]
 fn the_envelope_is_checked() {
-    let bytes = native::save(&sample(), &meta());
+    let bytes = native::save(&sample(), &meta()).unwrap();
     let text = String::from_utf8(bytes).unwrap();
     assert!(text.starts_with("{\"format\":\"ricuci\",\"version\":1,"));
 
@@ -162,7 +162,7 @@ fn the_envelope_is_checked() {
 
 #[test]
 fn untrusted_files_never_panic() {
-    let bytes = native::save(&sample(), &meta());
+    let bytes = native::save(&sample(), &meta()).unwrap();
     for end in 0..bytes.len() {
         let _ = native::load(&bytes[..end]);
     }
@@ -181,7 +181,7 @@ fn untrusted_files_never_panic() {
 
 #[test]
 fn limits_and_ranges_are_enforced() {
-    let text = String::from_utf8(native::save(&sample(), &meta())).unwrap();
+    let text = String::from_utf8(native::save(&sample(), &meta()).unwrap()).unwrap();
     // A coordinate far beyond the engine range.
     let far = text.replacen("20.0", "1e9", 1);
     assert!(matches!(
@@ -215,5 +215,8 @@ fn all_stitch_variants_round_trip() {
     }
     doc.objects.push(running);
     doc.next_id = 10;
-    assert_eq!(native::load(&native::save(&doc, &meta())).unwrap(), doc);
+    assert_eq!(
+        native::load(&native::save(&doc, &meta()).unwrap()).unwrap(),
+        doc
+    );
 }

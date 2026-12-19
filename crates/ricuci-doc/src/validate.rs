@@ -23,7 +23,9 @@ use ricuci_geom::Vec2;
 use ricuci_stitch::{MAX_COORDINATE_MM, MIN_STEP_MM, MIN_TOLERANCE_MM};
 
 use crate::command::CommandError;
-use crate::document::{Document, MAX_BLOCK_POINTS, MAX_NODES, MAX_OBJECTS};
+use crate::document::{
+    Document, MAX_BLOCK_POINTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
+};
 use crate::machine::{DesignInfo, Thread};
 use crate::object::{NodeKind, Object, ObjectBody, Shape, StitchSpec};
 
@@ -150,6 +152,9 @@ fn positive_at_most(name: &'static str, value: f64, max: f64) -> Result<(), Comm
 ///
 /// [`CommandError::TooFewNodes`], [`CommandError::OutOfRange`].
 pub fn shape(s: &Shape) -> Result<(), CommandError> {
+    if s.nodes.len() > MAX_OBJECT_NODES {
+        return Err(CommandError::TooManyNodes);
+    }
     let min = if s.closed {
         Shape::MIN_CLOSED_NODES
     } else {
@@ -198,7 +203,7 @@ pub fn object(o: &Object) -> Result<(), CommandError> {
             color_change_at,
         } => {
             if points.len() > MAX_BLOCK_POINTS {
-                return Err(CommandError::TooManyNodes);
+                return Err(CommandError::InvalidParameter("too many block points"));
             }
             for p in points {
                 point(p.pos)?;
@@ -229,7 +234,10 @@ pub fn document(doc: &Document) -> Result<(), CommandError> {
         return Err(CommandError::TooManyNodes);
     }
     if doc.block_point_count() > MAX_BLOCK_POINTS {
-        return Err(CommandError::TooManyNodes);
+        return Err(CommandError::InvalidParameter("too many block points"));
+    }
+    if doc.next_id > MAX_NEXT_ID {
+        return Err(CommandError::InvalidParameter("next_id"));
     }
     let mut ids = HashSet::with_capacity(doc.objects.len());
     for o in &doc.objects {

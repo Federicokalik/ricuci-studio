@@ -123,7 +123,7 @@ fn a_native_file_saves_and_opens_again() {
         saved_at: "2026-12-19T10:30:00Z".to_owned(),
         app: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    let bytes = save(&opened.document, &meta);
+    let bytes = save(&opened.document, &meta).unwrap();
     assert!(
         bytes.starts_with(b"{\"format\":\"ricuci\""),
         "a JSON envelope"

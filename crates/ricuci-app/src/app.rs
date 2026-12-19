@@ -512,6 +512,13 @@ impl RicuciApp {
                 app: env!("CARGO_PKG_VERSION").to_owned(),
             },
         );
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.show_save_native_failed(tr("error.native_invalid"));
+                return;
+            }
+        };
         let existing = if save_as {
             None
         } else {
