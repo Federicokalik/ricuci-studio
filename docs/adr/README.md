@@ -33,3 +33,6 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0010](0010-aritmetica-deterministica.md) | Aritmetica deterministica nel motore di punti | Accettato |
 | [0011](0011-formati-macchina.md) | Formati macchina: contratto, oracolo e attribuzioni | Accettato |
 | [0012](0012-anteprima-punti-e-file.md) | Anteprima dei punti con wgpu e file nell'app | Accettato |
+| [0013](0013-documento-e-comandi.md) | Modello del documento, comandi e Annulla | Accettato |
+| [0014](0014-formato-nativo-ric.md) | Formato nativo `.ric` | Accettato |
+| [0015](0015-interfaccia-editor.md) | Interfaccia dell'editor | Accettato |
