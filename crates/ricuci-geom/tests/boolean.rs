@@ -310,6 +310,7 @@ fn output_hash_is_fixed() {
 
 #[test]
 fn five_thousand_vertices_in_bounded_time() {
+    let _timed = timed();
     let a = area_of(&[circle(v(0.0, 0.0), 50.0, 5000)]);
     let b = area_of(&[circle(v(10.0, 0.0), 50.0, 5000)]);
     let start = Instant::now();
@@ -460,4 +461,319 @@ fn holes_touching_the_boundary_at_one_point() {
         three.area()
     );
     assert_canonical(&three);
+}
+
+#[test]
+fn contact_containment_respects_holes_and_multiple_pieces() {
+    let ring = area_of(&[square(0.0, 0.0, 10.0)])
+        .difference(&area_of(&[square(2.0, 2.0, 6.0)]))
+        .unwrap();
+    let inside_hole = area_of(&[square(3.0, 3.0, 1.0)]);
+    let inside_shell = area_of(&[square(0.5, 0.5, 1.0)]);
+    assert!(!ring.touches_or_overlaps(&inside_hole).unwrap());
+    assert!(ring.touches_or_overlaps(&inside_shell).unwrap());
+    assert!(inside_shell.touches_or_overlaps(&ring).unwrap());
+}
+
+// Measurable targets of the P6 security review (G2). Limits are for release
+// builds; debug builds get ten times as much. The times printed with
+// `--nocapture` go in the report. Timed tests take `TIMED` so that they do
+// not share the processor with each other.
+
+static TIMED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn timed() -> std::sync::MutexGuard<'static, ()> {
+    TIMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn assert_fast(label: &str, start: Instant, release_ms: f64) {
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("{label}: {elapsed:.1} ms");
+    let limit = if cfg!(debug_assertions) {
+        release_ms * 10.0
+    } else {
+        release_ms
+    };
+    assert!(
+        elapsed < limit,
+        "{label}: {elapsed:.1} ms, limit {limit} ms"
+    );
+}
+
+fn flat_points(path: &ricuci_geom::Path) -> Vec<Vec2> {
+    ricuci_geom::flatten(path, 0.01)
+        .unwrap()
+        .into_iter()
+        .map(|vertex| vertex.point)
+        .collect()
+}
+
+/// The heart of the editor (`ricuci-doc`, `Shape::heart`), half-sides 25 ×
+/// 22.5 mm: six curve nodes, closed.
+fn heart_path() -> ricuci_geom::Path {
+    use ricuci_geom::{Path, Seg};
+    // (node, handle in, handle out), handles relative to the node.
+    let nodes = [
+        (v(0.0, -22.0), v(10.0, 10.0), v(-10.0, 10.0)),
+        (v(-25.0, 10.0), v(0.0, -12.0), v(0.0, 10.0)),
+        (v(-8.0, 22.0), v(-7.0, 2.0), v(5.0, -1.0)),
+        (v(0.0, 14.0), v(0.0, 3.0), v(0.0, 3.0)),
+        (v(8.0, 22.0), v(-5.0, -1.0), v(7.0, 2.0)),
+        (v(25.0, 10.0), v(0.0, 10.0), v(0.0, -12.0)),
+    ];
+    let segs = (0..nodes.len())
+        .map(|i| {
+            let (a, _, out) = nodes[i];
+            let (b, inn, _) = nodes[(i + 1) % nodes.len()];
+            Seg::Cubic(a + out, b + inn, b)
+        })
+        .collect();
+    Path {
+        start: nodes[0].0,
+        segs,
+        closed: true,
+    }
+}
+
+#[test]
+fn satin_cover_of_an_ellipse_is_fast() {
+    let _timed = timed();
+    let points = flat_points(&ricuci_geom::Path::ellipse(v(0.0, 0.0), 30.0, 18.0));
+    for half_width in [1.0, 3.0] {
+        let start = Instant::now();
+        let cover = stroke(&points, true, half_width).unwrap();
+        assert_fast(&format!("ellipse stroke {half_width} mm"), start, 20.0);
+        assert_eq!(cover.pieces.len(), 1);
+        assert_eq!(cover.pieces[0].holes.len(), 1);
+        assert_canonical(&cover);
+        // The band of an ellipse of perimeter ~154.2 mm.
+        let expected = 154.2 * 2.0 * half_width;
+        assert!(
+            (cover.area() - expected).abs() < expected * 0.01,
+            "{}",
+            cover.area()
+        );
+    }
+}
+
+#[test]
+fn satin_cover_of_a_heart_and_its_shrink_are_fast() {
+    let _timed = timed();
+    let points = flat_points(&heart_path());
+    let start = Instant::now();
+    let cover = stroke(&points, true, 3.0).unwrap();
+    let shrunk = offset(&cover, -0.4, 2.0).unwrap();
+    assert_fast("heart stroke 3 mm and offset -0.4 mm", start, 50.0);
+    assert_eq!(cover.pieces.len(), 1);
+    assert_canonical(&cover);
+    assert_canonical(&shrunk);
+    assert!(shrunk.area() < cover.area());
+    assert!(shrunk.area() > cover.area() * 0.8);
+}
+
+fn star(center: Vec2, radius: f64, inner: f64, points: usize) -> Ring {
+    (0..2 * points)
+        .map(|i| {
+            let (s, c) = ricuci_geom::sin_cos_deg(180.0 * i as f64 / points as f64);
+            let r = if i % 2 == 0 { radius } else { radius * inner };
+            v(center.x + r * c, center.y + r * s)
+        })
+        .collect()
+}
+
+#[test]
+fn star_with_501_points_is_fast() {
+    let _timed = timed();
+    let ring = star(v(0.0, 0.0), 50.0, 0.4, 501);
+    let start = Instant::now();
+    let area = Area::from_rings(std::slice::from_ref(&ring), FillRule::NonZero).unwrap();
+    assert_fast("star with 501 points", start, 200.0);
+    assert_eq!(area.pieces.len(), 1);
+    assert_eq!(area.vertex_count(), 1002);
+    // Rounding to the grid moves each vertex by at most half a cell.
+    assert!((area.area() - ring_area(&ring)).abs() < perimeter(&area) * GRID_MM);
+    assert_canonical(&area);
+}
+
+/// A ring of `3 × wedges` nodes that returns to `center` between thin
+/// wedges.
+fn fan(center: Vec2, radius: f64, wedges: usize, turn: f64) -> Ring {
+    let mut ring = Vec::with_capacity(3 * wedges);
+    let step = 180.0 / wedges as f64;
+    for i in 0..wedges {
+        for k in [0.0, 0.5] {
+            let (s, c) = ricuci_geom::sin_cos_deg(turn + step * (2.0 * i as f64 + k));
+            if k == 0.0 {
+                ring.push(center);
+            }
+            ring.push(v(center.x + radius * c, center.y + radius * s));
+        }
+    }
+    ring
+}
+
+#[test]
+fn fan_of_thin_wedges_is_bounded() {
+    let _timed = timed();
+    let ring = fan(v(0.0, 0.0), 50.0, 1666, 0.0);
+    assert_eq!(ring.len(), 4998);
+    let start = Instant::now();
+    let result = Area::from_rings(&[ring], FillRule::NonZero);
+    assert_fast("fan of 4998 nodes", start, 500.0);
+    match result {
+        Ok(area) => {
+            assert_eq!(area.pieces.len(), 1666);
+            assert_canonical(&area);
+        }
+        Err(error) => assert_eq!(error, BooleanError::TooComplex),
+    }
+    // Six fans around the same center.
+    let rings: Vec<Ring> = (0..6)
+        .map(|i| fan(v(0.0, 0.0), 50.0, 1666, f64::from(i) * 0.01))
+        .collect();
+    let start = Instant::now();
+    let result = Area::from_rings(&rings, FillRule::NonZero);
+    assert_fast("six fans", start, 2000.0);
+    if let Err(error) = result {
+        assert_eq!(error, BooleanError::TooComplex);
+    }
+}
+
+#[test]
+fn five_thousand_random_nodes_in_a_small_square_are_bounded() {
+    let _timed = timed();
+    let mut rng = Lcg(0x498c);
+    let ring: Ring = (0..5_000)
+        .map(|_| v(rng.next() * 5.0, rng.next() * 5.0))
+        .collect();
+    let start = Instant::now();
+    let result = Area::from_rings(&[ring], FillRule::NonZero);
+    assert_fast("5000 random nodes", start, 2000.0);
+    match result {
+        Ok(area) => assert_canonical(&area),
+        Err(error) => assert_eq!(error, BooleanError::TooComplex),
+    }
+}
+
+#[test]
+fn zigzag_of_fifty_thousand_vertices_is_bounded() {
+    let _timed = timed();
+    let mut ring: Ring = (0..49_998)
+        .map(|i| v(f64::from(i) * 0.02, if i % 2 == 0 { 0.0 } else { 20.0 }))
+        .collect();
+    ring.extend([v(49_997.0 * 0.02, -5.0), v(0.0, -5.0)]);
+    let start = Instant::now();
+    let result = Area::from_rings(&[ring], FillRule::NonZero);
+    assert_fast("zigzag of 50000 vertices", start, 2000.0);
+    match result {
+        Ok(area) => {
+            assert_eq!(area.pieces.len(), 1);
+            assert_canonical(&area);
+        }
+        Err(error) => assert_eq!(error, BooleanError::TooComplex),
+    }
+}
+
+#[test]
+fn satin_spiral_converges() {
+    let _timed = timed();
+    // An Archimedean spiral whose band overlaps the next turn.
+    for scale in [1.0, 8.0] {
+        let points: Vec<Vec2> = (0..=400)
+            .map(|i| {
+                let t = f64::from(i);
+                let (s, c) = ricuci_geom::sin_cos_deg(t * 9.0);
+                let r = scale * (1.0 + t * 0.01);
+                v(r * c, r * s)
+            })
+            .collect();
+        let start = Instant::now();
+        let cover = stroke(&points, false, scale * 0.6).unwrap();
+        assert_fast(&format!("satin spiral ×{scale}"), start, 100.0);
+        assert_canonical(&cover);
+        assert!(!cover.is_empty());
+    }
+}
+
+#[test]
+fn large_nearby_boundaries_have_bounded_contact_time() {
+    let _timed = timed();
+    let make_area = |center| Area {
+        pieces: vec![Piece {
+            outer: circle(center, 50.0, 75_000),
+            holes: vec![],
+        }],
+    };
+    let a = make_area(v(0.0, 0.0));
+    // 0.1 mm apart at the closest point.
+    let b = make_area(v(100.1, 0.0));
+    let start = Instant::now();
+    assert!(!a.touches_or_overlaps(&b).unwrap());
+    assert_fast("contact of two rings of 75,000 vertices", start, 1000.0);
+    let c = make_area(v(99.9, 0.0));
+    assert!(a.touches_or_overlaps(&c).unwrap());
+}
+
+/// Layouts with many components, long rays, deep nesting or many long
+/// segments on one line: a result or `TooComplex`, within the time.
+#[test]
+fn pathological_layouts_are_bounded() {
+    let _timed = timed();
+    let mut cases: Vec<(&str, Vec<Ring>, Option<usize>)> = Vec::new();
+    // A row of 25,000 small squares: one component each.
+    let row = (0..25_000)
+        .map(|i| square(f64::from(i) * 0.1, 0.0, 0.05))
+        .collect();
+    cases.push(("row of squares", row, Some(25_000)));
+    // 25,000 stacked stripes, 100 mm long.
+    let stripes = (0..25_000)
+        .map(|i| {
+            let y = f64::from(i) * 0.02;
+            rect(0.0, y, 100.0 + f64::from(i % 7) * 0.01, y + 0.01)
+        })
+        .collect();
+    cases.push(("stripes", stripes, Some(25_000)));
+    // 12,500 concentric squares of alternating orientation.
+    let concentric = (0..12_500)
+        .map(|i| {
+            let d = f64::from(i) * 0.01;
+            let mut ring = rect(-200.0 + d, -200.0 + d, 200.0 - d, 200.0 - d);
+            if i % 2 == 1 {
+                ring.reverse();
+            }
+            ring
+        })
+        .collect();
+    cases.push(("concentric squares", concentric, Some(6_250)));
+    // A comb: 20,000 thin teeth crossing one bar.
+    let mut comb: Vec<Ring> = (0..20_000)
+        .map(|i| {
+            let x = f64::from(i) * 0.01;
+            rect(x, 0.0, x + 0.005, 100.0)
+        })
+        .collect();
+    comb.push(rect(-1.0, 50.0, 250.0, 50.5));
+    cases.push(("comb", comb, Some(1)));
+    for (label, rings, pieces) in cases {
+        let start = Instant::now();
+        let result = Area::from_rings(&rings, FillRule::NonZero);
+        assert_fast(label, start, 1000.0);
+        match result {
+            Ok(area) => assert_eq!(Some(area.pieces.len()), pieces, "{label}"),
+            Err(error) => assert_eq!(error, BooleanError::TooComplex, "{label}"),
+        }
+    }
+    // The union of two rings of 99,000 vertices each.
+    let big = |x| Area {
+        pieces: vec![Piece {
+            outer: circle(v(x, 0.0), 100.0, 99_000),
+            holes: vec![],
+        }],
+    };
+    let start = Instant::now();
+    let union = big(0.0).union(&big(30.0)).unwrap();
+    assert_fast("union of two rings of 99,000 vertices", start, 1000.0);
+    assert_eq!(union.pieces.len(), 1);
 }
