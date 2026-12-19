@@ -250,7 +250,6 @@ fn color_changes() {
 }
 
 #[test]
-#[ignore = "P6 D"]
 fn separate_twins() {
     assert_rule(Rule::SeparateTwins);
 }
