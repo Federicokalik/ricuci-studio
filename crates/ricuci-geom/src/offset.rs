@@ -1,44 +1,157 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Offsets of areas and strokes of paths (ADR 0016, point 5).
-//!
-//! # Contract
-//!
-//! - Same grid, limits and canonical output as the boolean operations
-//!   ([`crate::boolean`]).
-//! - Joins are mitres; a mitre longer than `miter_limit × |delta|` is cut
-//!   square at that length (bevel). No trigonometry (ADR 0010).
-//! - A shrink that makes a piece vanish removes it; a shrink can split a
-//!   piece in two. A grow can merge pieces and close holes.
-//! - `delta == 0` returns the area made canonical.
 
 use crate::Vec2;
-use crate::boolean::{Area, BooleanError};
+use crate::boolean::{
+    Area, BooleanError, FillRule, MAX_BOOLEAN_COORDINATE_MM, MAX_BOOLEAN_VERTICES, Ring,
+};
 
-/// `area` grown by `delta` mm (`delta > 0`) or shrunk by `−delta` mm
-/// (`delta < 0`), with mitre joins limited to `miter_limit × |delta|`.
-///
-/// # Errors
-///
-/// [`BooleanError::OutOfRange`] for a non-finite `delta`, a `miter_limit`
-/// below 1 or a result beyond the coordinate limit;
-/// [`BooleanError::TooManyVertices`].
-pub fn offset(area: &Area, delta: f64, miter_limit: f64) -> Result<Area, BooleanError> {
-    let _ = (area, delta, miter_limit);
-    Err(BooleanError::NotImplemented)
+fn valid_point(point: Vec2) -> bool {
+    point.x.is_finite()
+        && point.y.is_finite()
+        && point.x.abs() <= MAX_BOOLEAN_COORDINATE_MM
+        && point.y.abs() <= MAX_BOOLEAN_COORDINATE_MM
 }
 
-/// The area covered by a band of `half_width` mm on each side of the
-/// polyline `points` (closed when `closed`): the cover of a satin column.
-/// Joins as in [`offset`] with a mitre limit of 2; open ends are square,
-/// cut at the end points.
+fn push_ring(rings: &mut Vec<Ring>, mut ring: Ring) -> Result<(), BooleanError> {
+    if ring.iter().any(|&p| !valid_point(p)) {
+        return Err(BooleanError::OutOfRange);
+    }
+    let area: f64 = (0..ring.len())
+        .map(|i| ring[i].cross(ring[(i + 1) % ring.len()]))
+        .sum();
+    if area < 0.0 {
+        ring.reverse();
+    }
+    if area != 0.0 {
+        rings.push(ring);
+    }
+    Ok(())
+}
+
+fn band_rings(
+    points: &[Vec2],
+    closed: bool,
+    width: f64,
+    limit: f64,
+) -> Result<Vec<Ring>, BooleanError> {
+    if points.len() > MAX_BOOLEAN_VERTICES {
+        return Err(BooleanError::TooManyVertices);
+    }
+    if points.iter().any(|&p| !valid_point(p)) {
+        return Err(BooleanError::OutOfRange);
+    }
+    let mut points = points.to_vec();
+    points.dedup();
+    if closed && points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    if points.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let count = if closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    let mut directions = Vec::with_capacity(count);
+    let mut rings = Vec::new();
+    for i in 0..count {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        let Some(direction) = (b - a).normalized() else {
+            continue;
+        };
+        let normal = Vec2::new(-direction.y, direction.x) * width;
+        push_ring(
+            &mut rings,
+            vec![a + normal, a - normal, b - normal, b + normal],
+        )?;
+        directions.push(direction);
+    }
+    if directions.len() != count {
+        return Ok(rings);
+    }
+    let first = usize::from(!closed);
+    let end = if closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    for i in first..end {
+        let previous = directions[(i + count - 1) % count];
+        let next = directions[i % count];
+        let denominator = previous.cross(next);
+        if denominator == 0.0 {
+            continue;
+        }
+        for side in [-1.0, 1.0] {
+            let n1 = Vec2::new(-previous.y, previous.x) * (width * side);
+            let n2 = Vec2::new(-next.y, next.x) * (width * side);
+            let offset = n1 + previous * ((n2 - n1).cross(next) / denominator);
+            let p = points[i];
+            if offset.length_squared() <= (limit * width) * (limit * width) {
+                push_ring(&mut rings, vec![p, p + n1, p + offset, p + n2])?;
+            } else {
+                push_ring(&mut rings, vec![p, p + n1, p + n2])?;
+            }
+        }
+    }
+    Ok(rings)
+}
+
+/// Grow or shrink an area using mitred boundary bands.
 ///
 /// # Errors
+/// Returns a boolean input or parameter limit error.
+pub fn offset(area: &Area, delta: f64, miter_limit: f64) -> Result<Area, BooleanError> {
+    if !delta.is_finite()
+        || !miter_limit.is_finite()
+        || miter_limit < 1.0
+        || delta.abs() > MAX_BOOLEAN_COORDINATE_MM
+    {
+        return Err(BooleanError::OutOfRange);
+    }
+    let count = area
+        .rings()
+        .try_fold(0_usize, |n, ring| n.checked_add(ring.len()))
+        .ok_or(BooleanError::TooManyVertices)?;
+    if count > MAX_BOOLEAN_VERTICES {
+        return Err(BooleanError::TooManyVertices);
+    }
+    if area.rings().flatten().any(|&point| !valid_point(point)) {
+        return Err(BooleanError::OutOfRange);
+    }
+    let original = Area::from_rings(
+        &area.rings().cloned().collect::<Vec<_>>(),
+        FillRule::NonZero,
+    )?;
+    if delta == 0.0 || original.is_empty() {
+        return Ok(original);
+    }
+    let mut bands = Vec::new();
+    for ring in original.rings() {
+        bands.extend(band_rings(ring, true, delta.abs(), miter_limit)?);
+    }
+    let band = Area::from_rings(&bands, FillRule::NonZero)?;
+    if delta > 0.0 {
+        original.union(&band)
+    } else {
+        original.difference(&band)
+    }
+}
+
+/// Area of a mitred band, cut at the ends of an open path.
 ///
-/// [`BooleanError::OutOfRange`] for a `half_width` that is not finite and
-/// greater than zero, or for coordinates beyond the limit;
-/// [`BooleanError::TooManyVertices`].
+/// # Errors
+/// Returns a boolean input or parameter limit error.
 pub fn stroke(points: &[Vec2], closed: bool, half_width: f64) -> Result<Area, BooleanError> {
-    let _ = (points, closed, half_width);
-    Err(BooleanError::NotImplemented)
+    if !half_width.is_finite() || half_width <= 0.0 || half_width > MAX_BOOLEAN_COORDINATE_MM {
+        return Err(BooleanError::OutOfRange);
+    }
+    Area::from_rings(
+        &band_rings(points, closed, half_width, 2.0)?,
+        FillRule::NonZero,
+    )
 }

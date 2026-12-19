@@ -293,10 +293,9 @@ fn hash(area: &Area) -> u64 {
 
 /// Slice G replaces 0 with the value of its first green run, after checking
 /// the result by hand.
-const EXPECTED_HASH: u64 = 0;
+const EXPECTED_HASH: u64 = 0xa76b_b7b9_1ca7_381c;
 
 #[test]
-#[ignore = "P6 G"]
 fn output_hash_is_fixed() {
     let a = area_of(&[circle(v(0.0, 0.0), 20.0, 360)]);
     let b = area_of(&[rect(-5.0, -30.0, 5.0, 30.0), square(10.0, 10.0, 15.0)]);
@@ -310,7 +309,6 @@ fn output_hash_is_fixed() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn five_thousand_vertices_in_bounded_time() {
     let a = area_of(&[circle(v(0.0, 0.0), 50.0, 5000)]);
     let b = area_of(&[circle(v(10.0, 0.0), 50.0, 5000)]);
@@ -323,7 +321,6 @@ fn five_thousand_vertices_in_bounded_time() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn limits_are_errors() {
     let nan = vec![v(0.0, 0.0), v(f64::NAN, 0.0), v(0.0, 1.0)];
     assert_eq!(
@@ -350,7 +347,6 @@ fn limits_are_errors() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn offset_shrinks_and_grows() {
     let a = area_of(&[square(0.0, 0.0, 10.0)]);
     assert_eq!(
@@ -384,7 +380,6 @@ fn offset_shrinks_and_grows() {
 }
 
 #[test]
-#[ignore = "P6 G"]
 fn stroke_of_a_satin_path() {
     let line = stroke(&[v(0.0, 0.0), v(10.0, 0.0)], false, 1.0).unwrap();
     assert_eq!(line, area_of(&[rect(0.0, -1.0, 10.0, 1.0)]));
@@ -396,4 +391,50 @@ fn stroke_of_a_satin_path() {
     let closed = stroke(&square(0.0, 0.0, 10.0), true, 1.0).unwrap();
     assert_eq!(closed.pieces[0].holes.len(), 1);
     assert!(close(closed.area(), 144.0 - 64.0));
+}
+
+#[test]
+fn fifty_holes_remain_distinct() {
+    let mut rings = vec![rect(0.0, 0.0, 40.0, 25.0)];
+    for row in 0..5 {
+        for col in 0..10 {
+            let mut hole = square(2.0 + f64::from(col) * 3.0, 2.0 + f64::from(row) * 4.0, 1.0);
+            hole.reverse();
+            rings.push(hole);
+        }
+    }
+    let result = area_of(&rings);
+    assert_eq!(result.pieces.len(), 1);
+    assert_eq!(result.pieces[0].holes.len(), 50);
+    assert_eq!(result.area(), 950.0);
+}
+
+#[test]
+fn opposite_identical_rings_cancel() {
+    let ring = square(0.0, 0.0, 4.0);
+    let mut reversed = ring.clone();
+    reversed.reverse();
+    assert!(area_of(&[ring, reversed]).is_empty());
+}
+
+#[test]
+fn shrinking_a_narrow_c_splits_it() {
+    let ring = vec![
+        v(0.0, 0.0),
+        v(5.0, 0.0),
+        v(5.0, 2.0),
+        v(1.0, 2.0),
+        v(1.0, 8.0),
+        v(5.0, 8.0),
+        v(5.0, 10.0),
+        v(0.0, 10.0),
+    ];
+    let result = offset(&area_of(&[ring]), -0.6, 2.0).unwrap();
+    assert_eq!(result.pieces.len(), 2);
+}
+
+#[test]
+fn stroke_can_retrace_a_path() {
+    let result = stroke(&[v(0.0, 0.0), v(5.0, 0.0), v(0.0, 0.0)], false, 1.0).unwrap();
+    assert_eq!(result, area_of(&[rect(0.0, -1.0, 5.0, 1.0)]));
 }
