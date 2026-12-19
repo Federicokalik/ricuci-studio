@@ -116,6 +116,7 @@ struct GridSegment {
     start: GridPoint,
     end: GridPoint,
     forward: bool,
+    group: u8,
 }
 
 fn grid_point(point: Vec2) -> Result<GridPoint, BooleanError> {
@@ -166,10 +167,11 @@ fn grid_segments(rings: &[Ring]) -> Result<Vec<GridSegment>, BooleanError> {
                 start,
                 end,
                 forward,
+                group: 0,
             });
         }
     }
-    segments.sort_unstable_by_key(|s| (s.start, s.end, s.forward));
+    segments.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
     Ok(segments)
 }
 
@@ -281,11 +283,48 @@ fn split_segments(segments: &[GridSegment]) -> Vec<GridSegment> {
                 start: pair[0],
                 end: pair[1],
                 forward: segment.forward,
+                group: segment.group,
             });
         }
     }
-    result.sort_unstable_by_key(|s| (s.start, s.end, s.forward));
+    result.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
     result
+}
+
+/// Winding at a point represented as an exact rational with shared scale.
+fn winding(segments: &[GridSegment], x: i128, y: i128, scale: i128, group: u8) -> i32 {
+    let mut result = 0;
+    for segment in segments.iter().filter(|segment| segment.group == group) {
+        let (a, b) = if segment.forward {
+            (segment.start, segment.end)
+        } else {
+            (segment.end, segment.start)
+        };
+        let ay = i128::from(a.y) * scale;
+        let by = i128::from(b.y) * scale;
+        let side = i128::from(b.x - a.x) * (y - ay)
+            - i128::from(b.y - a.y) * (x - i128::from(a.x) * scale);
+        if ay <= y && y < by && side > 0 {
+            result += 1;
+        } else if by <= y && y < ay && side < 0 {
+            result -= 1;
+        }
+    }
+    result
+}
+
+/// Winding on both sides of a directed segment, using an infinitesimal offset.
+fn side_windings(segments: &[GridSegment], edge: GridSegment, group: u8) -> (i32, i32) {
+    const HALF_SCALE: i128 = 1_i128 << 55;
+    let x = i128::from(edge.start.x + edge.end.x) * HALF_SCALE;
+    let y = i128::from(edge.start.y + edge.end.y) * HALF_SCALE;
+    let nx = i128::from(edge.start.y - edge.end.y);
+    let ny = i128::from(edge.end.x - edge.start.x);
+    let scale = 2 * HALF_SCALE;
+    (
+        winding(segments, x + nx, y + ny, scale, group),
+        winding(segments, x - nx, y - ny, scale, group),
+    )
 }
 
 /// Twice the signed area of a ring (shoelace), positive when
@@ -403,7 +442,11 @@ impl Area {
     ///
     /// [`BooleanError::TooManyVertices`], [`BooleanError::OutOfRange`].
     pub fn from_rings(rings: &[Ring], rule: FillRule) -> Result<Self, BooleanError> {
-        let _ = (split_segments(&grid_segments(rings)?), rule);
+        let segments = split_segments(&grid_segments(rings)?);
+        if let Some(&segment) = segments.first() {
+            let _ = side_windings(&segments, segment, 0);
+        }
+        let _ = rule;
         Err(BooleanError::NotImplemented)
     }
 
@@ -524,6 +567,7 @@ mod tests {
             start: a,
             end: b,
             forward: true,
+            group: 0,
         };
         let point = |x, y| GridPoint { x, y };
         let horizontal = segment(point(0, 0), point(4, 0));
@@ -540,6 +584,24 @@ mod tests {
                 .iter()
                 .any(|s| s.start == point(0, 0) && s.end == point(2, 0))
         );
+    }
+
+    #[test]
+    fn winding_on_each_side_respects_direction() {
+        let segments = split_segments(&grid_segments(&[square(0.0, 0.0, 1.0)]).unwrap());
+        let edge = segments
+            .iter()
+            .find(|s| s.start.y == 0 && s.end.y == 0)
+            .unwrap();
+        assert_eq!(side_windings(&segments, *edge, 0), (1, 0));
+        let mut reversed = square(0.0, 0.0, 1.0);
+        reversed.reverse();
+        let segments = split_segments(&grid_segments(&[reversed]).unwrap());
+        let edge = segments
+            .iter()
+            .find(|s| s.start.y == 0 && s.end.y == 0)
+            .unwrap();
+        assert_eq!(side_windings(&segments, *edge, 0), (-1, 0));
     }
 
     #[test]
