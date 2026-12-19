@@ -20,7 +20,7 @@ use crate::document::{Document, HoopSize};
 use crate::machine::Thread;
 use crate::object::{Node, Object, ObjectBody, ObjectId, Shape, StitchSpec};
 use crate::transform::TransformOp;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// One change of the document.
 #[derive(Clone, Debug, PartialEq)]
@@ -173,94 +173,63 @@ impl Command {
             if ids.is_empty() {
                 return Err(E::Empty);
             }
+            let lookup: HashMap<_, _> = doc
+                .objects
+                .iter()
+                .enumerate()
+                .map(|(i, o)| (o.id, i))
+                .collect();
             let mut seen = HashSet::new();
             ids.iter()
                 .map(|id| {
                     if !seen.insert(*id) {
                         return Err(E::DuplicateId(*id));
                     }
-                    doc.index_of(*id).ok_or(E::UnknownObject(*id))
+                    lookup.get(id).copied().ok_or(E::UnknownObject(*id))
                 })
                 .collect()
         }
-        if let Self::Batch(commands) = self {
-            if commands.is_empty() {
-                return Err(E::Empty);
+        fn sizes(object: &Object) -> (usize, usize) {
+            match &object.body {
+                ObjectBody::Shape { shape, .. } => (shape.nodes.len(), 0),
+                ObjectBody::StitchBlock { points, .. } => (0, points.len()),
             }
-            let mut inverses = Vec::new();
-            for command in commands {
-                match command.apply(doc) {
-                    Ok(inverse) => inverses.push(inverse),
-                    Err(error) => {
-                        for inverse in inverses.iter().rev() {
-                            inverse.apply(doc)?;
+        }
+        fn check_sizes(nodes: usize, points: usize) -> Result<(), E> {
+            if nodes > crate::document::MAX_NODES || points > crate::document::MAX_BLOCK_POINTS {
+                Err(E::TooManyNodes)
+            } else {
+                Ok(())
+            }
+        }
+        fn replace(doc: &mut Document, positions: Vec<usize>, objects: Vec<Object>) -> Command {
+            let old = positions
+                .into_iter()
+                .zip(objects)
+                .map(|(i, object)| std::mem::replace(&mut doc.objects[i], object))
+                .collect();
+            Command::ReplaceObjects { objects: old }
+        }
+        match self {
+            Self::Batch(commands) => {
+                if commands.is_empty() {
+                    return Err(E::Empty);
+                }
+                let mut inverses = Vec::new();
+                for command in commands {
+                    match command.apply(doc) {
+                        Ok(inverse) => inverses.push(inverse),
+                        Err(error) => {
+                            for inverse in inverses.iter().rev() {
+                                inverse.apply(doc)?;
+                            }
+                            return Err(error);
                         }
-                        return Err(error);
                     }
                 }
+                inverses.reverse();
+                Ok(Self::Batch(inverses))
             }
-            inverses.reverse();
-            return Ok(Self::Batch(inverses));
-        }
-        crate::validate::document(doc)?;
-        let sizes = |object: &Object| match &object.body {
-            ObjectBody::Shape { shape, .. } => (shape.nodes.len(), 0),
-            ObjectBody::StitchBlock { points, .. } => (0, points.len()),
-        };
-        let (mut nodes, mut points) = (doc.node_count(), doc.block_point_count());
-        match self {
-            Self::AddObjects { objects, .. } => {
-                if objects.len() > crate::document::MAX_OBJECTS.saturating_sub(doc.objects.len()) {
-                    return Err(E::TooManyObjects);
-                }
-                for object in objects {
-                    let (n, p) = sizes(object);
-                    nodes = nodes.saturating_add(n);
-                    points = points.saturating_add(p);
-                }
-            }
-            Self::ReplaceObjects { objects } => {
-                if objects.len() > crate::document::MAX_OBJECTS {
-                    return Err(E::TooManyObjects);
-                }
-                let ids: Vec<_> = objects.iter().map(|o| o.id).collect();
-                let positions = indices(doc, &ids)?;
-                for (i, object) in positions.into_iter().zip(objects) {
-                    let (old_n, old_p) = sizes(&doc.objects[i]);
-                    let (n, p) = sizes(object);
-                    nodes = nodes.saturating_sub(old_n).saturating_add(n);
-                    points = points.saturating_sub(old_p).saturating_add(p);
-                }
-            }
-            Self::SetNodes {
-                id,
-                nodes: new_nodes,
-                ..
-            } => {
-                if let Some(object) = doc.object(*id) {
-                    let (old, _) = sizes(object);
-                    nodes = nodes.saturating_sub(old).saturating_add(new_nodes.len());
-                }
-            }
-            Self::Rename { name, .. } if name.len() > crate::validate::MAX_TEXT_BYTES => {
-                return Err(E::InvalidParameter("text"));
-            }
-            Self::SetThread { thread, .. } => crate::validate::thread(thread)?,
-            Self::SetHoop { hoop }
-                if hoop
-                    .name
-                    .as_ref()
-                    .is_some_and(|s| s.len() > crate::validate::MAX_TEXT_BYTES) =>
-            {
-                return Err(E::InvalidParameter("text"));
-            }
-            _ => {}
-        }
-        if nodes > crate::document::MAX_NODES || points > crate::document::MAX_BLOCK_POINTS {
-            return Err(E::TooManyNodes);
-        }
-        let mut next = doc.clone();
-        let inverse = match self {
             Self::AddObjects { index, objects } => {
                 if objects.is_empty() {
                     return Err(E::Empty);
@@ -272,104 +241,123 @@ impl Command {
                     return Err(E::TooManyObjects);
                 }
                 let mut seen: HashSet<_> = doc.objects.iter().map(|o| o.id).collect();
-                let mut max = doc.next_id;
-                for o in objects {
-                    if !seen.insert(o.id) {
-                        return Err(E::DuplicateId(o.id));
+                let (mut nodes, mut points) = (doc.node_count(), doc.block_point_count());
+                let mut next_id = doc.next_id;
+                for object in objects {
+                    if !seen.insert(object.id) {
+                        return Err(E::DuplicateId(object.id));
                     }
-                    crate::validate::object(o)?;
-                    max = max.max(
-                        o.id.0
+                    let (n, p) = sizes(object);
+                    nodes = nodes.saturating_add(n);
+                    points = points.saturating_add(p);
+                    check_sizes(nodes, points)?;
+                    crate::validate::object(object)?;
+                    next_id = next_id.max(
+                        object
+                            .id
+                            .0
                             .checked_add(1)
                             .ok_or(E::InvalidParameter("next_id"))?,
                     );
                 }
-                next.objects.splice(*index..*index, objects.iter().cloned());
-                next.next_id = max;
-                Self::Batch(vec![
+                let inverse = Self::Batch(vec![
                     Self::RemoveObjects {
                         ids: objects.iter().map(|o| o.id).collect(),
                     },
                     Self::SetNextId(doc.next_id),
-                ])
+                ]);
+                let additions: Vec<_> = objects.to_vec();
+                doc.objects.splice(*index..*index, additions);
+                doc.next_id = next_id;
+                Ok(inverse)
             }
             Self::RemoveObjects { ids } => {
                 let mut positions = indices(doc, ids)?;
                 positions.sort_unstable();
-                let inverse = positions
-                    .iter()
-                    .map(|&i| Self::AddObjects {
-                        index: i,
-                        objects: vec![doc.objects[i].clone()],
-                    })
-                    .collect();
-                for i in positions.into_iter().rev() {
-                    next.objects.remove(i);
+                let mut selected = positions.into_iter().peekable();
+                let mut kept = Vec::with_capacity(doc.objects.len() - ids.len());
+                let mut removed = Vec::with_capacity(ids.len());
+                for (index, object) in std::mem::take(&mut doc.objects).into_iter().enumerate() {
+                    if selected.peek() == Some(&index) {
+                        selected.next();
+                        removed.push(Self::AddObjects {
+                            index,
+                            objects: vec![object],
+                        });
+                    } else {
+                        kept.push(object);
+                    }
                 }
-                Self::Batch(inverse)
+                doc.objects = kept;
+                Ok(Self::Batch(removed))
             }
             Self::Transform { ids, op } => {
                 let positions = indices(doc, ids)?;
-                let mut old = Vec::new();
-                for i in positions {
-                    old.push(doc.objects[i].clone());
-                    next.objects[i] = doc.objects[i].transformed(op)?;
-                }
-                Self::ReplaceObjects { objects: old }
+                let objects = positions
+                    .iter()
+                    .map(|&i| doc.objects[i].transformed(op))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(replace(doc, positions, objects))
             }
             Self::SetNodes { id, nodes, closed } => {
-                let i = indices(doc, &[*id])?[0];
-                if nodes.len() > crate::document::MAX_NODES {
-                    return Err(E::TooManyNodes);
-                }
-                let ObjectBody::Shape { shape, .. } = &mut next.objects[i].body else {
+                let positions = indices(doc, &[*id])?;
+                let i = positions[0];
+                let ObjectBody::Shape { shape, .. } = &doc.objects[i].body else {
                     return Err(E::NotAShape(*id));
                 };
-                *shape = Shape {
-                    nodes: nodes.clone(),
-                    closed: *closed,
-                };
-                crate::validate::object(&next.objects[i])?;
-                Self::ReplaceObjects {
-                    objects: vec![doc.objects[i].clone()],
+                check_sizes(
+                    doc.node_count()
+                        .saturating_sub(shape.nodes.len())
+                        .saturating_add(nodes.len()),
+                    doc.block_point_count(),
+                )?;
+                let mut object = doc.objects[i].clone();
+                if let ObjectBody::Shape { shape, .. } = &mut object.body {
+                    *shape = Shape {
+                        nodes: nodes.clone(),
+                        closed: *closed,
+                    };
                 }
+                crate::validate::object(&object)?;
+                Ok(replace(doc, positions, vec![object]))
             }
             Self::SetStitch { ids, stitch } => {
                 let positions = indices(doc, ids)?;
                 crate::validate::stitch(stitch)?;
-                let mut old = Vec::new();
-                for i in positions {
+                let mut objects = Vec::with_capacity(positions.len());
+                for &i in &positions {
+                    let mut object = doc.objects[i].clone();
                     let ObjectBody::Shape {
                         stitch: current, ..
-                    } = &mut next.objects[i].body
+                    } = &mut object.body
                     else {
-                        return Err(E::NotAShape(doc.objects[i].id));
+                        return Err(E::NotAShape(object.id));
                     };
                     *current = *stitch;
-                    crate::validate::object(&next.objects[i])?;
-                    old.push(doc.objects[i].clone());
+                    crate::validate::object(&object)?;
+                    objects.push(object);
                 }
-                Self::ReplaceObjects { objects: old }
+                Ok(replace(doc, positions, objects))
             }
             Self::SetThread { ids, thread } => {
                 let positions = indices(doc, ids)?;
                 crate::validate::thread(thread)?;
-                let mut old = Vec::new();
-                for i in positions {
-                    old.push(doc.objects[i].clone());
-                    next.objects[i].thread = Some(thread.clone());
-                    crate::validate::object(&next.objects[i])?;
+                let mut objects = Vec::with_capacity(positions.len());
+                for &i in &positions {
+                    let mut object = doc.objects[i].clone();
+                    object.thread = Some(thread.clone());
+                    crate::validate::object(&object)?;
+                    objects.push(object);
                 }
-                Self::ReplaceObjects { objects: old }
+                Ok(replace(doc, positions, objects))
             }
             Self::Rename { id, name } => {
                 let i = indices(doc, &[*id])?[0];
-                next.objects[i].name.clone_from(name);
-                crate::validate::object(&next.objects[i])?;
-                Self::Rename {
-                    id: *id,
-                    name: doc.objects[i].name.clone(),
+                if name.len() > crate::validate::MAX_TEXT_BYTES {
+                    return Err(E::InvalidParameter("text"));
                 }
+                let old = std::mem::replace(&mut doc.objects[i].name, name.clone());
+                Ok(Self::Rename { id: *id, name: old })
             }
             Self::Reorder { order } => {
                 if order.is_empty() {
@@ -380,38 +368,68 @@ impl Command {
                 }
                 let positions = indices(doc, order).map_err(|_| E::InvalidOrder)?;
                 let old = doc.objects.iter().map(|o| o.id).collect();
-                next.objects = positions
-                    .into_iter()
-                    .map(|i| doc.objects[i].clone())
-                    .collect();
-                Self::Reorder { order: old }
+                let mut at_position: Vec<usize> = (0..positions.len()).collect();
+                let mut position_of = at_position.clone();
+                for (target, &original) in positions.iter().enumerate() {
+                    let current = position_of[original];
+                    let displaced = at_position[target];
+                    doc.objects.swap(target, current);
+                    at_position.swap(target, current);
+                    position_of[original] = target;
+                    position_of[displaced] = current;
+                }
+                Ok(Self::Reorder { order: old })
             }
             Self::SetHoop { hoop } => {
-                next.hoop = hoop.clone();
-                Self::SetHoop {
-                    hoop: doc.hoop.clone(),
+                let max = 2.0 * ricuci_stitch::MAX_COORDINATE_MM;
+                if !hoop.width_mm.is_finite()
+                    || !hoop.height_mm.is_finite()
+                    || hoop.width_mm < f64::MIN_POSITIVE
+                    || hoop.height_mm < f64::MIN_POSITIVE
+                    || hoop.width_mm > max
+                    || hoop.height_mm > max
+                {
+                    return Err(E::InvalidParameter("hoop"));
                 }
+                if hoop
+                    .name
+                    .as_ref()
+                    .is_some_and(|s| s.len() > crate::validate::MAX_TEXT_BYTES)
+                {
+                    return Err(E::InvalidParameter("text"));
+                }
+                let old = std::mem::replace(&mut doc.hoop, hoop.clone());
+                Ok(Self::SetHoop { hoop: old })
             }
             Self::ReplaceObjects { objects } => {
+                if objects.len() > crate::document::MAX_OBJECTS {
+                    return Err(E::TooManyObjects);
+                }
                 let ids: Vec<_> = objects.iter().map(|o| o.id).collect();
                 let positions = indices(doc, &ids)?;
-                let mut old = Vec::new();
-                for (i, object) in positions.into_iter().zip(objects) {
-                    crate::validate::object(object)?;
-                    old.push(doc.objects[i].clone());
-                    next.objects[i] = object.clone();
+                let (mut nodes, mut points) = (doc.node_count(), doc.block_point_count());
+                for &i in &positions {
+                    let (n, p) = sizes(&doc.objects[i]);
+                    nodes -= n;
+                    points -= p;
                 }
-                Self::ReplaceObjects { objects: old }
+                for object in objects {
+                    let (n, p) = sizes(object);
+                    nodes = nodes.saturating_add(n);
+                    points = points.saturating_add(p);
+                    check_sizes(nodes, points)?;
+                    crate::validate::object(object)?;
+                }
+                Ok(replace(doc, positions, objects.clone()))
             }
             Self::SetNextId(value) => {
-                next.next_id = *value;
-                Self::SetNextId(doc.next_id)
+                if doc.objects.iter().any(|o| o.id.0 >= *value) {
+                    return Err(E::InvalidParameter("next_id"));
+                }
+                let old = std::mem::replace(&mut doc.next_id, *value);
+                Ok(Self::SetNextId(old))
             }
-            Self::Batch(_) => return Err(E::Empty),
-        };
-        crate::validate::document(&next)?;
-        *doc = next;
-        Ok(inverse)
+        }
     }
 }
 
