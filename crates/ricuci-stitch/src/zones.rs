@@ -16,15 +16,39 @@ use ricuci_geom::{bounds, sin_cos_deg};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
-/// Work allowed to the travel of one fill: nodes taken from the heap and
-/// links examined by the searches, portals visited by the funnels, rings and
-/// zones visited by the reach checks. Beyond it the fill fails with
+/// Work allowed to one fill, in units of about one elementary step of a
+/// few nanoseconds: a vertex of a polygon checked against an edge, a row end
+/// in a window, a vertex of a hull. Steps that cost more count more units:
+/// [`STEP`], [`POP`], [`ALLOCATION`]. Beyond the budget the fill fails with
 /// [`StitchError::TooLarge`]: inside a connected piece there is never a jump
-/// (ADR 0017, point 5). The shapes of `tests/zones.rs` use at most a fifth
-/// of it.
-pub(crate) const TRAVEL_BUDGET: usize = 20_000_000;
+/// (ADR 0017, point 5). The units depend only on the shape and the
+/// parameters, never on the time (ADR 0006, ADR 0018), and the budget runs
+/// out in half a second at most (release builds, 2026). The heaviest shape
+/// of the tests, a comb of 1249 teeth thinner than the rows, uses 55 % of it
+/// in 0.24 s; the other shapes less than 2 %.
+pub(crate) const WORK_BUDGET: usize = 100_000_000;
 
-/// Work left to the travel of one fill. Past it, [`StitchError::TooLarge`].
+/// Units of a step with a division or a few comparisons: a portal, a step
+/// of a funnel, a link of a search, a vertex of a ring.
+pub(crate) const STEP: usize = 4;
+
+/// Units of a crossing of a scanline: its division, its place in the sorted
+/// crossings, its row.
+const CROSSING: usize = 2 * STEP;
+
+/// Units of a node taken from the heap of a search.
+const POP: usize = 16;
+
+/// Units of a step that allocates: a scanline, a portal with ring vertices
+/// between its rows, a zone in the plan or in the underlay, a row of a
+/// simple fill.
+pub(crate) const ALLOCATION: usize = 64;
+
+/// Units of a zone in the travel graph: its corners, its links to the zones
+/// next to it and their paths.
+const GRAPH_ZONE: usize = 8 * ALLOCATION;
+
+/// Work left to one fill. Past it, [`StitchError::TooLarge`].
 pub(crate) struct Budget {
     left: usize,
 }
@@ -34,6 +58,7 @@ impl Budget {
         Self { left: work }
     }
 
+    /// Spend `work` units.
     pub(crate) fn spend(&mut self, work: usize) -> Result<(), StitchError> {
         if work > self.left {
             self.left = 0;
@@ -42,6 +67,16 @@ impl Budget {
             self.left -= work;
             Ok(())
         }
+    }
+
+    /// Spend `count` steps of `units` units each.
+    pub(crate) fn spend_each(&mut self, count: usize, units: usize) -> Result<(), StitchError> {
+        self.spend(count.saturating_mul(units))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> usize {
+        self.left
     }
 }
 
@@ -134,12 +169,14 @@ pub(crate) fn adjacency(zones: &[Vec<Row>]) -> Vec<Vec<usize>> {
 ///
 /// The crossings of every scanline come from the edges that span it, kept in
 /// a sweep: each edge enters and leaves the sweep once. The value of a
-/// crossing is the one of `ricuci_geom::horizontal_intersections`.
+/// crossing is the one of `ricuci_geom::horizontal_intersections`. The work
+/// is the edges plus, on every scanline, the edges that span it.
 pub(crate) fn decompose(
     outer: &[Vec2],
     holes: &[Vec<Vec2>],
     spacing: f64,
     compensation: f64,
+    budget: &mut Budget,
 ) -> Result<Vec<Vec<Row>>, StitchError> {
     let (min, max) = bounds(outer).ok_or(StitchError::EmptyGeometry)?;
     let count = ((max.y - min.y) / spacing).floor();
@@ -172,15 +209,20 @@ pub(crate) fn decompose(
             }
         }
     }
+    budget.spend_each(1 + edges.len(), STEP)?;
     edges.sort_by(|p, q| {
         p.low
             .total_cmp(&q.low)
             .then(p.at.ring.cmp(&q.at.ring))
             .then(p.at.edge.cmp(&q.at.edge))
     });
+    // The active edges stay in the order of their crossings on the previous
+    // scanline: edges of a region do not cross, so the sort below finds them
+    // almost sorted. The order of the crossings is total, so the result does
+    // not depend on it.
     let mut active: Vec<usize> = Vec::new();
     let mut entering = 0;
-    let mut crossings: Vec<(f64, Anchor)> = Vec::new();
+    let mut crossings: Vec<(f64, Anchor, usize)> = Vec::new();
     let mut zones: Vec<Vec<Row>> = Vec::new();
     let mut previous: Vec<(Row, usize)> = Vec::new();
     let mut total_rows = 0usize;
@@ -190,6 +232,9 @@ pub(crate) fn decompose(
             active.push(entering);
             entering += 1;
         }
+        budget.spend(
+            ALLOCATION.saturating_add(CROSSING.saturating_mul(active.len() + previous.len())),
+        )?;
         active.retain(|&i| y < edges[i].high);
         crossings.clear();
         crossings.extend(active.iter().map(|&i| {
@@ -197,6 +242,7 @@ pub(crate) fn decompose(
             (
                 e.a.x + (y - e.a.y) * (e.b.x - e.a.x) / (e.b.y - e.a.y),
                 e.at,
+                i,
             )
         }));
         crossings.sort_by(|p, q| {
@@ -204,6 +250,8 @@ pub(crate) fn decompose(
                 .then(p.1.ring.cmp(&q.1.ring))
                 .then(p.1.edge.cmp(&q.1.edge))
         });
+        active.clear();
+        active.extend(crossings.iter().map(|crossing| crossing.2));
         let current: Vec<Row> = crossings
             .as_chunks::<2>()
             .0
@@ -348,6 +396,11 @@ fn portals(
         if b.y <= low {
             continue;
         }
+        // Both sides on the edges of the row ends: no ring vertex between.
+        if a.left_at == b.left_at && a.right_at == b.right_at {
+            budget.spend(STEP)?;
+            continue;
+        }
         let left = side(
             rings,
             a.left_at,
@@ -365,7 +418,11 @@ fn portals(
         let inner = |chain: &[Vec2]| chain.len().saturating_sub(1).max(1);
         let (lv, rv) = (&left[1..inner(&left)], &right[1..inner(&right)]);
         // Each inner vertex looks up the other side: usually none or one.
-        budget.spend(1 + lv.len() * right.len() + rv.len() * left.len())?;
+        let lookups = lv
+            .len()
+            .saturating_mul(right.len())
+            .saturating_add(rv.len().saturating_mul(left.len()));
+        budget.spend(ALLOCATION.saturating_add(STEP.saturating_mul(lookups)))?;
         let (mut i, mut j) = (0, 0);
         while i < lv.len() || j < rv.len() {
             let take_left = j >= rv.len() || (i < lv.len() && lv[i].y <= rv[j].y);
@@ -428,6 +485,17 @@ pub(crate) fn funnel(
         return Ok(path);
     }
     let rows = portals(rings, zone, from.y, to.y, budget)?;
+    funnel_through(&rows, from, to, budget)
+}
+
+/// The funnel of [`funnel`] through `rows`, the portals strictly between
+/// the heights of `from` and `to`, with `from` not above `to`.
+fn funnel_through(
+    rows: &[(f64, f64, f64)],
+    from: Vec2,
+    to: Vec2,
+    budget: &mut Budget,
+) -> Result<Vec<Vec2>, StitchError> {
     // Walking up, the left side of a portal is its smaller x.
     let portal = |i: usize| match i.checked_sub(1).and_then(|k| rows.get(k)) {
         Some(&(left, right, y)) => (Vec2::new(left, y), Vec2::new(right, y)),
@@ -442,7 +510,7 @@ pub(crate) fn funnel(
     let (mut left_at, mut right_at) = (0, 0);
     let mut i = 1;
     while i < count {
-        budget.spend(1)?;
+        budget.spend(STEP)?;
         let (l, r) = portal(i);
         if turn(apex, right, r) >= 0.0 {
             if apex == right || turn(apex, left, r) < 0.0 {
@@ -665,6 +733,9 @@ impl Graph {
         entry_edge: usize,
         budget: &mut Budget,
     ) -> Result<Self, StitchError> {
+        let ring_vertices = rings.iter().map(|ring| ring.points.len()).sum::<usize>();
+        budget.spend_each(ring_vertices, STEP)?;
+        budget.spend_each(zones.len(), GRAPH_ZONE)?;
         let mut graph = Self::default();
         let mut vertices = Vec::with_capacity(rings.len());
         for ring in rings {
@@ -742,10 +813,15 @@ impl Graph {
         for (zone_id, zone) in zones.iter().enumerate() {
             let [fl, fr, ll, lr] = graph.corners[zone_id];
             graph.link(fl, fr, Via::Row(zone_id), Vec::new());
-            if zone.len() > 1 {
+            if let (Some(first), Some(last)) = (zone.first(), zone.last())
+                && zone.len() > 1
+            {
                 graph.link(ll, lr, Via::Row(zone_id), Vec::new());
+                // The four paths cross the same portals, from the first row
+                // to the last one.
+                let corridor = portals(rings, zone, first.y, last.y, budget)?;
                 for (a, b) in [(fl, ll), (fl, lr), (fr, ll), (fr, lr)] {
-                    let path = funnel(rings, zone, graph.points[a], graph.points[b], budget)?;
+                    let path = funnel_through(&corridor, graph.points[a], graph.points[b], budget)?;
                     let inner = path
                         .get(1..path.len().saturating_sub(1))
                         .unwrap_or(&[])
@@ -848,6 +924,7 @@ impl Search {
         budget: &mut Budget,
         mut target: impl FnMut(usize) -> bool,
     ) -> Result<Option<usize>, StitchError> {
+        budget.spend_each(1 + self.touched.len(), STEP)?;
         for &node in &self.touched {
             self.cost[node] = f64::INFINITY;
             self.back[node] = (usize::MAX, 0);
@@ -864,7 +941,7 @@ impl Search {
             if cost > self.cost[node] {
                 continue;
             }
-            budget.spend(1)?;
+            budget.spend(POP)?;
             if target(node) {
                 return Ok(Some(node));
             }
@@ -875,7 +952,7 @@ impl Search {
                     Via::Row(_) if fallback => link.length * SEWN_ROW_PENALTY,
                     _ => continue,
                 };
-                budget.spend(1)?;
+                budget.spend(STEP)?;
                 let next = cost + length;
                 if next < self.cost[link.to] {
                     if self.cost[link.to] == f64::INFINITY {
@@ -957,6 +1034,7 @@ pub(crate) fn plan(
     let mut exit: Option<(usize, usize)> = None;
     let mut steps = Vec::with_capacity(zones.len());
     for _ in 0..zones.len() {
+        budget.spend(ALLOCATION)?;
         let mut targets = Vec::new();
         if let Some((zone, corner)) = exit {
             let at_last = corner >= 2;
@@ -1173,9 +1251,6 @@ pub(crate) struct Layout {
     /// Direction of the outer edge at the entry, in the frame of the region.
     pub(crate) entry_direction: Vec2,
     pub(crate) steps: Vec<Step>,
-    /// What the plan left of the travel budget, for the travel inside the
-    /// zones.
-    pub(crate) budget: Budget,
 }
 
 /// Zones of the region `outer` minus `holes` for rows at `angle_deg`,
@@ -1185,9 +1260,14 @@ pub(crate) fn layout(
     holes: &[Vec<Vec2>],
     angle_deg: f64,
     spacing: f64,
-    budget: usize,
+    budget: &mut Budget,
 ) -> Result<Layout, StitchError> {
     let (sin, cos) = sin_cos_deg(angle_deg);
+    let vertices = holes
+        .iter()
+        .map(Vec::len)
+        .fold(outer.len(), usize::saturating_add);
+    budget.spend_each(1usize.saturating_add(vertices), STEP)?;
     let outer = closed(outer);
     let (edge, entry) = ties::entry(&outer).ok_or(StitchError::EmptyGeometry)?;
     let entry_direction = outer
@@ -1204,13 +1284,12 @@ pub(crate) fn layout(
         .chain(holes.iter().map(Vec::as_slice))
         .map(rotate)
         .collect();
-    let zones = decompose(&points[0], &points[1..], spacing, 0.0)?;
+    let zones = decompose(&points[0], &points[1..], spacing, 0.0, budget)?;
     if zones.is_empty() {
         return Err(StitchError::EmptyGeometry);
     }
     let rings: Vec<Ring> = points.into_iter().map(Ring::new).collect();
-    let mut budget = Budget::new(budget);
-    let steps = plan(&rings, &zones, entry.rotated(-sin, cos), edge, &mut budget)?;
+    let steps = plan(&rings, &zones, entry.rotated(-sin, cos), edge, budget)?;
     Ok(Layout {
         sin,
         cos,
@@ -1219,7 +1298,6 @@ pub(crate) fn layout(
         entry,
         entry_direction,
         steps,
-        budget,
     })
 }
 
@@ -1247,10 +1325,15 @@ mod tests {
             (2., 6.),
             (0., 6.),
         ]);
-        assert_eq!(decompose(&u, &[], 0.5, 0.0).unwrap().len(), 3);
+        assert_eq!(
+            decompose(&u, &[], 0.5, 0.0, &mut Budget::new(WORK_BUDGET))
+                .unwrap()
+                .len(),
+            3
+        );
         let outer = ring(&[(0., 0.), (6., 0.), (6., 6.), (0., 6.)]);
         let hole = ring(&[(2., 2.), (4., 2.), (4., 4.), (2., 4.)]);
-        let zones = decompose(&outer, &[hole], 0.5, 0.0).unwrap();
+        let zones = decompose(&outer, &[hole], 0.5, 0.0, &mut Budget::new(WORK_BUDGET)).unwrap();
         assert_eq!(zones.len(), 4);
         assert_eq!(
             adjacency(&zones),
@@ -1270,9 +1353,19 @@ mod tests {
             (6., 5.),
             (0., 5.),
         ]);
-        assert_eq!(decompose(&e, &[], 0.5, 0.0).unwrap().len(), 1);
+        assert_eq!(
+            decompose(&e, &[], 0.5, 0.0, &mut Budget::new(WORK_BUDGET))
+                .unwrap()
+                .len(),
+            1
+        );
         let rotated: Vec<_> = e.iter().map(|p| p.rotated(-1.0, 0.0)).collect();
-        assert_eq!(decompose(&rotated, &[], 0.5, 0.0).unwrap().len(), 4);
+        assert_eq!(
+            decompose(&rotated, &[], 0.5, 0.0, &mut Budget::new(WORK_BUDGET))
+                .unwrap()
+                .len(),
+            4
+        );
     }
 
     #[test]
@@ -1280,7 +1373,7 @@ mod tests {
         let outer = ring(&[(0., 0.), (10., 1.), (9., 9.), (1., 10.)]);
         let hole = ring(&[(3., 3.), (6., 4.), (5., 6.)]);
         let rings = [outer.clone(), hole.clone()];
-        for zone in decompose(&outer, &[hole], 0.3, 0.0).unwrap() {
+        for zone in decompose(&outer, &[hole], 0.3, 0.0, &mut Budget::new(WORK_BUDGET)).unwrap() {
             for row in zone {
                 for (x, at) in [(row.left, row.left_at), (row.right, row.right_at)] {
                     let (a, b) = (rings[at.ring][at.edge], rings[at.ring][at.edge + 1]);
@@ -1333,7 +1426,7 @@ mod tests {
             .collect();
         let from = Vec2::new(0.5, 0.0);
         let to = Vec2::new(0.5, 20.0);
-        let path = funnel(&[], &zone, from, to, &mut Budget::new(TRAVEL_BUDGET)).unwrap();
+        let path = funnel(&[], &zone, from, to, &mut Budget::new(WORK_BUDGET)).unwrap();
         assert_eq!(path.first(), Some(&from));
         assert_eq!(path.last(), Some(&to));
         assert!(path.len() > 2, "the path bends: {path:?}");
@@ -1344,7 +1437,7 @@ mod tests {
             }
         }
         assert_eq!(
-            funnel(&[], &zone, to, from, &mut Budget::new(TRAVEL_BUDGET)).unwrap(),
+            funnel(&[], &zone, to, from, &mut Budget::new(WORK_BUDGET)).unwrap(),
             path.iter().rev().copied().collect::<Vec<_>>()
         );
         // A straight line when it fits.
@@ -1353,7 +1446,7 @@ mod tests {
             &zone,
             Vec2::new(1.0, 0.0),
             Vec2::new(10.5, 10.0),
-            &mut Budget::new(TRAVEL_BUDGET),
+            &mut Budget::new(WORK_BUDGET),
         )
         .unwrap();
         assert_eq!(path.len(), 2);
@@ -1420,7 +1513,14 @@ mod tests {
     /// sewn after it.
     fn assert_hidden(name: &str, region: &Region, angle: f64) {
         let (outer, holes) = rings_of(region);
-        let layout = layout(&outer, &holes, angle, 1.0 / 4.5, TRAVEL_BUDGET).unwrap();
+        let layout = layout(
+            &outer,
+            &holes,
+            angle,
+            1.0 / 4.5,
+            &mut Budget::new(WORK_BUDGET),
+        )
+        .unwrap();
         assert_eq!(layout.steps.len(), layout.zones.len(), "{name}: every zone");
         let mut current = layout.entry.rotated(-layout.sin, layout.cos);
         for (i, step) in layout.steps.iter().enumerate() {
@@ -1580,7 +1680,7 @@ mod tests {
         // A square with a square hole: bottom, one side, top, other side.
         let outer = ring(&[(0., 0.), (6., 0.), (6., 6.), (0., 6.)]);
         let hole = ring(&[(2., 2.), (4., 2.), (4., 4.), (2., 4.)]);
-        let layout = layout(&outer, &[hole], 0.0, 0.5, TRAVEL_BUDGET).unwrap();
+        let layout = layout(&outer, &[hole], 0.0, 0.5, &mut Budget::new(WORK_BUDGET)).unwrap();
         let order: Vec<usize> = layout.steps.iter().map(|s| s.zone).collect();
         let adjacent = adjacency(&layout.zones);
         for w in order.windows(2).take(2) {
@@ -1592,9 +1692,18 @@ mod tests {
     fn the_budget_gives_an_error() {
         let (outer, holes) = rings_of(&donut());
         assert_eq!(
-            layout(&outer, &holes, 45.0, 1.0 / 4.5, 50).err(),
+            layout(&outer, &holes, 45.0, 1.0 / 4.5, &mut Budget::new(50)).err(),
             Some(StitchError::TooLarge)
         );
-        assert!(layout(&outer, &holes, 45.0, 1.0 / 4.5, TRAVEL_BUDGET).is_ok());
+        assert!(
+            layout(
+                &outer,
+                &holes,
+                45.0,
+                1.0 / 4.5,
+                &mut Budget::new(WORK_BUDGET)
+            )
+            .is_ok()
+        );
     }
 }
