@@ -102,13 +102,13 @@ fn an_opened_file_shows_the_opened_message() {
         .open_bytes("lobster.pes", &corpus("lobster.pes"))
         .unwrap();
     harness.run();
-    let colors = harness.state().editor().mesh().stats.colors.to_string();
+    let colors = harness.state().editor().mesh().stats.colors;
     let text = ricuci_app::i18n::tr_args(
         "message.opened",
         &[
             ("file", "lobster.pes"),
-            ("stitches", "9302"),
-            ("colors", &colors),
+            ("stitches", "9302 punti"),
+            ("colors", &format!("{colors} colori")),
         ],
     );
     harness.get_by_label(&text);

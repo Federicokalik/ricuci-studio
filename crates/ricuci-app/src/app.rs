@@ -386,8 +386,8 @@ impl RicuciApp {
                     Editor::from_document(opened.document, opened.file_name, opened.format);
                 editor.new_thread = threads::thread(0);
                 let stats = editor.mesh().stats;
-                let stitches = format::count(stats.stitches);
-                let colors = stats.colors.to_string();
+                let stitches = format::counted(stats.stitches, format::Counted::Stitches);
+                let colors = format::counted(stats.colors, format::Counted::Colors);
                 self.file_path = if native { path } else { None };
                 self.set_design(editor);
                 let text = tr_args(
@@ -420,7 +420,14 @@ impl RicuciApp {
 
     /// Shows `editor`: the document takes the name of the file without its
     /// extension, and the view frames the new hoop.
-    fn set_design(&mut self, editor: Editor) {
+    fn set_design(&mut self, mut editor: Editor) {
+        // The choices of the interface stay with the user, not with the file.
+        editor.mode = self.editor.mode;
+        editor.panels = self.editor.panels;
+        editor.shape_kind = self.editor.shape_kind;
+        editor.polygon_sides = self.editor.polygon_sides;
+        editor.smooth_curves = self.editor.smooth_curves;
+        editor.new_thread = self.editor.new_thread.clone();
         let file_name = editor.file_name();
         let stem = file_name
             .rsplit_once('.')

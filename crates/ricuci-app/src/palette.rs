@@ -126,6 +126,11 @@ fn step(visible: &[&Entry], current: usize, delta: isize) -> usize {
     index
 }
 
+/// Height of a row of the command list, in points (button and margins).
+const PALETTE_ROW_PT: f32 = 40.0;
+/// Largest height of the command list before it scrolls, in points.
+const PALETTE_LIST_MAX_PT: f32 = 400.0;
+
 /// Shows the palette when it is open and returns the chosen action.
 pub fn show(ctx: &egui::Context, state: &mut PaletteState, entries: &[Entry]) -> Option<Action> {
     if !state.open {
@@ -191,8 +196,13 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, entries: &[Entry]) ->
             ui.set_width(width);
             search_row(ui, &p, state, search_id, width);
             ui.separator();
+            // The modal measures itself in a sizing pass, where a scroll area
+            // falls back to its minimum height (64 points): without a minimum
+            // of its own the list showed a single row.
+            let rows_height = visible.len().max(1) as f32 * PALETTE_ROW_PT + 16.0;
             ScrollArea::vertical()
-                .max_height(400.0)
+                .max_height(PALETTE_LIST_MAX_PT)
+                .min_scrolled_height(rows_height.min(PALETTE_LIST_MAX_PT))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if visible.is_empty() {

@@ -628,10 +628,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
                     }
                     let x = bar.left() + bar.width() * fraction;
                     let label = tick_text((f64::from(fraction) * seconds as f64).round() as u64);
-                    let x = x.min(lane_rect.right() - 18.0).max(lane_rect.left());
+                    // The first tick starts at the left end of the bar, the last
+                    // one ends at its right end, the others are centred.
+                    let align = if fraction <= 0.0 {
+                        Align2::LEFT_TOP
+                    } else if fraction >= 1.0 {
+                        Align2::RIGHT_TOP
+                    } else {
+                        Align2::CENTER_TOP
+                    };
                     painter.text(
                         Pos2::new(x, bar.bottom() + 3.0),
-                        Align2::LEFT_TOP,
+                        align,
                         label,
                         FontId::new(9.5, FontFamily::Monospace),
                         palette.ink2,

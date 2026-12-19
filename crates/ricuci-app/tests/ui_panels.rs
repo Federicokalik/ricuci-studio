@@ -294,3 +294,16 @@ fn discarding_the_changes_starts_a_new_document() {
     assert!(harness.state().editor().document().objects.is_empty());
     assert!(!harness.state().editor().is_dirty());
 }
+
+#[test]
+fn opening_a_file_keeps_the_mode_and_the_panels() {
+    let mut harness = harness();
+    harness.get_by_label(tr("header.mode_expert")).click();
+    harness.run();
+    harness
+        .state_mut()
+        .open_bytes("lobster.pes", &corpus("lobster.pes"))
+        .unwrap();
+    harness.run();
+    assert_eq!(harness.state().editor().mode, Mode::Expert);
+}

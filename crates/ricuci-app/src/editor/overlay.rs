@@ -138,9 +138,11 @@ pub fn paint(
         }
     }
 
-    // Selection box, scale handles and rotation handle.
+    // Selection box, scale handles and rotation handle; not with Nodes, where
+    // the squares are the nodes and the box handles would not respond.
     let selection = editor.selection();
     if !selection.is_empty()
+        && editor.tool != Tool::Nodes
         && let Some(bounds) = selection_bounds(editor)
     {
         let rect = bounds_screen_rect(camera, viewport, bounds);
@@ -180,27 +182,26 @@ pub fn paint(
         }
     }
 
-    // Nodes and curve handles of the single selected shape.
-    if matches!(editor.tool, Tool::Select | Tool::Nodes)
+    // Nodes and curve handles of the single selected shape, with Nodes only:
+    // with Seleziona the squares are the scale handles.
+    if editor.tool == Tool::Nodes
         && let Some(id) = single_shape(editor)
         && let Some(object) = editor.document().object(id)
         && let ObjectBody::Shape { shape, .. } = &object.body
     {
         let selected_node = editor.selected_node();
-        if editor.tool == Tool::Nodes {
-            for (index, node) in shape.nodes.iter().enumerate() {
-                let Some((handle_in, handle_out)) = shape.handles(index) else {
+        for (index, node) in shape.nodes.iter().enumerate() {
+            let Some((handle_in, handle_out)) = shape.handles(index) else {
+                continue;
+            };
+            let origin = to_screen(camera, viewport, node.pos);
+            for handle in [handle_in, handle_out] {
+                if handle == ModelVec2::ZERO {
                     continue;
-                };
-                let origin = to_screen(camera, viewport, node.pos);
-                for handle in [handle_in, handle_out] {
-                    if handle == ModelVec2::ZERO {
-                        continue;
-                    }
-                    let tip = to_screen(camera, viewport, node.pos + handle);
-                    painter.line_segment([origin, tip], Stroke::new(1.0, p.acc));
-                    painter.circle(tip, HANDLE_DOT_PT, p.panel_solid, Stroke::new(1.4, p.acc));
                 }
+                let tip = to_screen(camera, viewport, node.pos + handle);
+                painter.line_segment([origin, tip], Stroke::new(1.0, p.acc));
+                painter.circle(tip, HANDLE_DOT_PT, p.panel_solid, Stroke::new(1.4, p.acc));
             }
         }
         for (index, node) in shape.nodes.iter().enumerate() {

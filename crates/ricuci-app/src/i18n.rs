@@ -172,12 +172,12 @@ mod tests {
             "message.opened",
             &[
                 ("file", "{stitches}.pes"),
-                ("stitches", "12"),
-                ("colors", "1"),
+                ("stitches", "12 punti"),
+                ("colors", "1 colore"),
             ],
         );
         assert!(text.contains("{stitches}.pes"), "{text}");
-        assert!(text.ends_with("12 punti, 1 colori."), "{text}");
+        assert!(text.ends_with("12 punti, 1 colore."), "{text}");
     }
 
     #[test]
