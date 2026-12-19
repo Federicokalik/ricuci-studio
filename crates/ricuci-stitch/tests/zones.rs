@@ -283,11 +283,13 @@ fn last_row_at_90_degrees_reaches_the_edge() {
     assert_eq!(max - min, 300, "width in 0.1 mm");
 }
 
+// G2: the zone insets come from the booleans with snap rounding (at most
+// 0.0015 mm from the values before).
 const EXPECTED: [(&str, u64); 4] = [
     ("C", 0xa2c3_cb08_1618_3ce2),
-    ("donut", 0x9eb1_77d8_1924_5b88),
-    ("star", 0x0c85_e9fc_348f_13b1),
-    ("heart", 0x61c2_9f9e_d0cb_a2eb),
+    ("donut", 0xfe45_2f98_109e_f323),
+    ("star", 0x6646_fcba_8f13_e756),
+    ("heart", 0xe8eb_c7ec_0616_1d30),
 ];
 
 #[test]
