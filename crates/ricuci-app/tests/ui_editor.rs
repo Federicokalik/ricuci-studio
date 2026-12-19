@@ -563,7 +563,7 @@ fn fill_closes_on_first_node_backspace_removes_and_esc_cancels() {
 }
 
 #[test]
-fn concave_fill_stays_with_its_stitch_error() {
+fn concave_fill_is_stitched() {
     let mut harness = harness();
     let viewport = canvas_rect(&harness);
     set_tool(&mut harness, Tool::Fill);
@@ -583,7 +583,8 @@ fn concave_fill_stays_with_its_stitch_error() {
     let editor = harness.state().editor();
     assert_eq!(editor.document().objects.len(), 1);
     let id = editor.document().objects[0].id;
-    assert!(editor.stitch_error(id).is_some());
+    assert!(editor.stitch_error(id).is_none());
+    assert!(editor.stitch_count(id) > 0);
 }
 
 #[test]

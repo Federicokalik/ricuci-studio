@@ -83,6 +83,44 @@ fn case_12_fill_direction_90() {
 }
 
 #[test]
+fn invalid_holes_are_rejected_before_stitch_generation() {
+    use ricuci_stitch::{Path, Region, StitchError, Vec2};
+    let outer = Path::rect(Vec2::ZERO, Vec2::new(20.0, 20.0));
+    let open = Region {
+        outer: outer.clone(),
+        holes: vec![Path::polyline(&[Vec2::new(1.0, 1.0), Vec2::new(2.0, 2.0)])],
+    };
+    assert_eq!(
+        fill(&open, &FillParams::default()),
+        Err(StitchError::OpenRegion)
+    );
+    let non_finite = Region {
+        outer: outer.clone(),
+        holes: vec![Path::polygon(&[Vec2::ZERO, Vec2::new(f64::NAN, 1.0)])],
+    };
+    assert_eq!(
+        fill(&non_finite, &FillParams::default()),
+        Err(StitchError::NonFinite)
+    );
+    let too_large = Region {
+        outer,
+        holes: vec![Path::rect(Vec2::ZERO, Vec2::new(2001.0, 1.0))],
+    };
+    assert_eq!(
+        fill(&too_large, &FillParams::default()),
+        Err(StitchError::TooLarge)
+    );
+    let many_holes = Region {
+        outer: Path::rect(Vec2::ZERO, Vec2::new(20.0, 20.0)),
+        holes: vec![Path::rect(Vec2::new(1.0, 1.0), Vec2::new(1.1, 1.1)); 10_000],
+    };
+    assert_eq!(
+        fill(&many_holes, &FillParams::default()),
+        Err(StitchError::TooLarge)
+    );
+}
+
+#[test]
 fn case_13_fill_no_underlay() {
     let params = FillParams {
         underlay: false,
