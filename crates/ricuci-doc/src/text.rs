@@ -38,7 +38,7 @@ use ricuci_geom::{
     Area, BooleanError, FillRule, Path, Ring, Seg, Vec2, Vertex, Work, flatten, reduce_vertices,
     ring_from_path, signed_area, sin_cos_deg,
 };
-use ricuci_stitch::{FillParams, SatinFillParams, StitchError, StitchPoint};
+use ricuci_stitch::{FillParams, SatinFillParams, StitchError};
 use ricuci_text::{Font, LayoutSpec, TextError, TextLayout, layout, layout_with_work};
 
 use crate::area::{AREA_TOLERANCE_MM, TASK_UNITS};
@@ -49,7 +49,7 @@ use crate::object::{
     TextObject, TextStitch,
 };
 use crate::pick::segment_distance_squared;
-use crate::stitching::{Budget, Cover, StitchCache, chain_pieces};
+use crate::stitching::{Budget, Cover, StitchCache, Stitched, chain_pieces};
 
 /// Why a text has no stitches when its font is not in the library: the
 /// check reads it (`Rule::MissingFont`).
@@ -466,14 +466,42 @@ fn reduced(ring: &Ring, tolerance: f64) -> Path {
     }
 }
 
+/// Units of a stitch of a running text: made without a budget of its own.
+const RUNNING_WORK: u64 = 40;
+
 /// The stitches of `text`, from its outline and its cover (module
-/// contract).
+/// contract), within `units` of work, with the units they took:
+/// [`BooleanError::TooComplex`] when they ran out.
 pub(crate) fn stitches(
     text: &TextObject,
     outline: &Outline,
     cover: &Cover,
     trim_jump_mm: f64,
-) -> Result<Arc<[StitchPoint]>, StitchError> {
+    units: u64,
+) -> (Result<Stitched, BooleanError>, u64) {
+    let mut left = units;
+    let result = sewn(text, outline, cover, trim_jump_mm, &mut left);
+    if left == 0 && result == Err(StitchError::TooLarge) {
+        (Err(BooleanError::TooComplex), units)
+    } else {
+        (Ok(result), units - left)
+    }
+}
+
+/// Takes `spent` from `left`; past it nothing is left.
+fn charge(left: &mut u64, spent: u64) -> Result<(), StitchError> {
+    let rest = left.checked_sub(spent);
+    *left = rest.unwrap_or(0);
+    rest.map(|_| ()).ok_or(StitchError::TooLarge)
+}
+
+fn sewn(
+    text: &TextObject,
+    outline: &Outline,
+    cover: &Cover,
+    trim_jump_mm: f64,
+    left: &mut u64,
+) -> Stitched {
     let turn = text.placement.angle_deg;
     let trim = text.spec.tie_letters.then_some(trim_jump_mm);
     let mut points = Vec::new();
@@ -487,22 +515,38 @@ pub(crate) fn stitches(
                 };
                 pieces
                     .iter()
-                    .map(|piece| ricuci_stitch::satin_fill(&piece.to_region(), &params))
+                    .map(|piece| {
+                        let (run, spent) =
+                            ricuci_stitch::satin_fill_within(&piece.to_region(), &params, *left);
+                        charge(left, spent)?;
+                        run
+                    })
                     .collect::<Result<Vec<_>, _>>()?
             }
             TextStitch::Fill(p) => {
                 let params = turned_fill(p, turn);
                 pieces
                     .iter()
-                    .map(|piece| ricuci_stitch::fill(&piece.to_region(), &params))
+                    .map(|piece| {
+                        let (run, spent) =
+                            ricuci_stitch::fill_within(&piece.to_region(), &params, *left);
+                        charge(left, spent)?;
+                        run
+                    })
                     .collect::<Result<Vec<_>, _>>()?
             }
             TextStitch::Running(p) => outline
                 .paths(&cover.area, group, p.curve_tolerance)
                 .iter()
-                .map(|path| ricuci_stitch::running(path, p))
+                .map(|path| {
+                    let run = ricuci_stitch::running(path, p)?;
+                    charge(left, RUNNING_WORK * run.len() as u64)?;
+                    Ok(run)
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         };
+        // The nearest piece next: every piece is compared with the others.
+        charge(left, (runs.len() as u64).saturating_pow(2))?;
         chain_pieces(&mut points, runs, trim)?;
     }
     if points.is_empty() {

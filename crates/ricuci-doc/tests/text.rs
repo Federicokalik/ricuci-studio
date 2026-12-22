@@ -555,3 +555,78 @@ fn a_text_without_letters_is_refused_not_a_panic() {
     let output = doc.to_machine(&mut StitchCache::new());
     assert_eq!(output.skipped[0].error, ricuci_doc::StitchError::TooLarge);
 }
+
+/// At most 1000 texts and 40 000 characters, from a file or a command; undo
+/// always works.
+#[test]
+fn a_document_has_a_limit_of_texts() {
+    use ricuci_doc::{MAX_TEXT_CHARACTERS, MAX_TEXTS, validate};
+    let many = |count: usize, characters: usize| {
+        let words = "a".repeat(characters);
+        doc_of(
+            (0..count as u64)
+                .map(|id| text(id, &words, BuiltinFont::Pacifico, 10.0, satin()))
+                .collect(),
+        )
+    };
+    let refused = Err(ricuci_doc::CommandError::InvalidParameter("too many texts"));
+    assert_eq!(validate::document(&many(MAX_TEXTS + 1, 1)), refused);
+    assert_eq!(
+        validate::document(&many(MAX_TEXT_CHARACTERS / 200 + 1, 200)),
+        refused
+    );
+    for full in [many(MAX_TEXTS, 1), many(MAX_TEXT_CHARACTERS / 200, 200)] {
+        assert_eq!(validate::document(&full), Ok(()));
+        let mut doc = full.clone();
+        let one = text(doc.next_id, "a", BuiltinFont::Pacifico, 10.0, satin());
+        let add = Command::AddObjects {
+            index: 0,
+            objects: vec![one],
+        };
+        assert_eq!(add.apply(&mut doc).map(|_| ()), refused);
+        assert_eq!(doc, full, "a refused command changes nothing");
+        let undo = Command::RemoveObjects {
+            ids: vec![ObjectId(0), ObjectId(1)],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        undo.apply(&mut doc).unwrap();
+        assert_eq!(doc.objects, full.objects);
+    }
+    // A longer text in the place of a short one.
+    let mut objects = many(MAX_TEXT_CHARACTERS / 200, 200).objects;
+    spec_of(&mut objects[0]).spec.text = "a".into();
+    let mut doc = doc_of(objects);
+    let grown = |characters: usize| {
+        let mut object = doc.objects[0].clone();
+        spec_of(&mut object).spec.text = "a".repeat(characters);
+        object
+    };
+    let extra = text(
+        doc.next_id,
+        &"a".repeat(199),
+        BuiltinFont::Pacifico,
+        10.0,
+        satin(),
+    );
+    let (short, long) = (grown(1), grown(2));
+    Command::AddObjects {
+        index: 0,
+        objects: vec![extra],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let replace = |object: &Object| Command::ReplaceObjects {
+        objects: vec![object.clone()],
+    };
+    assert!(replace(&short).apply(&mut doc).is_ok());
+    assert_eq!(replace(&long).apply(&mut doc).map(|_| ()), refused);
+    let mut long = long;
+    let text = spec_of(&mut long);
+    let set = Command::SetText {
+        id: ObjectId(0),
+        spec: text.spec.clone(),
+        stitch: text.stitch,
+    };
+    assert_eq!(set.apply(&mut doc).map(|_| ()), refused);
+}
