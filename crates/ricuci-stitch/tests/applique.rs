@@ -10,8 +10,8 @@ mod common;
 use common::metrics::fnv1a;
 use ricuci_geom::{Path, Region, Vec2};
 use ricuci_stitch::{
-    APPLIQUE_WORK, AppliqueBorder, AppliqueMethod, AppliqueParams, BlanketParams, Kind,
-    StitchError, StitchPoint, applique, applique_within, blanket,
+    AppliqueBorder, AppliqueMethod, AppliqueParams, BlanketParams, Kind, REGION_WORK, StitchError,
+    StitchPoint, applique, applique_within, blanket,
 };
 
 fn square() -> Region {
@@ -141,7 +141,7 @@ fn star(outer: f64, inner: f64, nodes: u32) -> Region {
 fn an_applique_takes_the_same_work_every_time() {
     let params = AppliqueParams::default();
     for region in [star(20.0, 15.0, 12), star(20.0, 19.0, 400)] {
-        let (full, work) = applique_within(&region, &params, APPLIQUE_WORK);
+        let (full, work) = applique_within(&region, &params, REGION_WORK);
         assert!(full.is_ok() && work > 0);
         assert_eq!(applique(&region, &params), full);
         assert_eq!(
@@ -157,13 +157,13 @@ fn a_detailed_contour_is_bounded() {
     let params = AppliqueParams::default();
     for inner in [80.0, 79.0, 60.0] {
         let start = std::time::Instant::now();
-        let (result, work) = applique_within(&star(80.0, inner, 5000), &params, APPLIQUE_WORK);
+        let (result, work) = applique_within(&star(80.0, inner, 5000), &params, REGION_WORK);
         let elapsed = start.elapsed();
         eprintln!(
             "{inner}: {elapsed:?}, {work} units, {:?}",
             result.map(|p| p.len())
         );
-        assert!(work < APPLIQUE_WORK / 5, "{inner}: {work}");
+        assert!(work < REGION_WORK / 5, "{inner}: {work}");
     }
 }
 

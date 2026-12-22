@@ -61,8 +61,10 @@ pub const MAX_COORDINATE_MM: f64 = 2_000.0;
 /// satin column of a document.
 pub const MAX_BORDER_WIDTH_MM: f64 = 50.0;
 
-/// Most work of one appliqué ([`applique_within`]).
-pub const APPLIQUE_WORK: u64 = zones::WORK_BUDGET as u64;
+/// Most work of one appliqué, one fill or one satin of a region, in units of
+/// a few nanoseconds: about half a second ([`applique_within`],
+/// [`fill_within`], [`satin_fill_within`]).
+pub const REGION_WORK: u64 = zones::WORK_BUDGET as u64;
 
 /// Most stitches one object may give. The generators estimate the count from
 /// the shape and the parameters before they allocate anything.
@@ -412,6 +414,38 @@ pub fn satin_line(path: &Path, params: &SatinParams) -> Result<Vec<StitchPoint>,
 /// [`StitchError`] for an open, empty, non-finite or concave region, or an
 /// invalid parameter.
 pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, StitchError> {
+    check_fill(region, params)?;
+    check_result(fill::generate(region, params)?)
+}
+
+/// As [`fill`], within `units` of work, with the units it took: see
+/// [`applique_within`].
+pub fn fill_within(
+    region: &Region,
+    params: &FillParams,
+    units: u64,
+) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
+    match check_fill(region, params) {
+        Ok(()) => counted(units, |budget| {
+            fill::generate_within(region, params, budget)
+        }),
+        Err(error) => (Err(error), 0),
+    }
+}
+
+/// Runs `generate` on a budget of `units`, up to [`REGION_WORK`].
+fn counted(
+    units: u64,
+    generate: impl FnOnce(&mut zones::Budget) -> Result<Vec<StitchPoint>, StitchError>,
+) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
+    let units = units.min(REGION_WORK) as usize;
+    let mut budget = zones::Budget::new(units);
+    let result = generate(&mut budget).and_then(check_result);
+    (result, (units - budget.left()) as u64)
+}
+
+/// The parameters and the size of a fill.
+fn check_fill(region: &Region, params: &FillParams) -> Result<(), StitchError> {
     check_path(&region.outer)?;
     let mut hole_vertices = 0usize;
     for hole in &region.holes {
@@ -442,8 +476,7 @@ pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, St
     let zone_overhead = (region.holes.len() as f64) * (diagonal * params.density + 1.0) * 2.0;
     within_budget(
         cover + underlay + 4.0 * diagonal + vertices + hole_vertices as f64 + zone_overhead,
-    )?;
-    check_result(fill::generate(region, params)?)
+    )
 }
 
 /// Satin of a region with a direction chosen per zone (ADR 0019, point 8):
@@ -462,6 +495,27 @@ pub fn satin_fill(
     region: &Region,
     params: &SatinFillParams,
 ) -> Result<Vec<StitchPoint>, StitchError> {
+    check_satin_fill(region, params)?;
+    check_result(satin_fill::generate(region, params)?)
+}
+
+/// As [`satin_fill`], within `units` of work, with the units it took: see
+/// [`applique_within`].
+pub fn satin_fill_within(
+    region: &Region,
+    params: &SatinFillParams,
+    units: u64,
+) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
+    match check_satin_fill(region, params) {
+        Ok(()) => counted(units, |budget| {
+            satin_fill::generate_within(region, params, budget)
+        }),
+        Err(error) => (Err(error), 0),
+    }
+}
+
+/// The parameters and the size of a satin of a region.
+fn check_satin_fill(region: &Region, params: &SatinFillParams) -> Result<(), StitchError> {
     let (length, vertices) = check_region(region, 0.01)?;
     at_most("density", params.density, 1.0 / MIN_STEP_MM)?;
     if !params.pull_comp.is_finite() || params.pull_comp < 0.0 {
@@ -479,8 +533,7 @@ pub fn satin_fill(
     let across = length / 2.0 + 2.0 * params.pull_comp;
     let parts = params.split_mm.map_or(1.0, |split| across / split + 1.0);
     let outer_rows = check_path(&region.outer)? / 2.0 * params.density + 1.0;
-    within_budget(outer_rows * parts + rows + 2.0 * length + vertices)?;
-    check_result(satin_fill::generate(region, params)?)
+    within_budget(outer_rows * parts + rows + 2.0 * length + vertices)
 }
 
 /// Blanket stitch along a path: running stitch on the path, with a tooth of
@@ -511,10 +564,10 @@ pub fn blanket(path: &Path, params: &BlanketParams) -> Result<Vec<StitchPoint>, 
 ///
 /// As [`fill`]; [`StitchError::OpenRegion`] for an open ring.
 pub fn applique(region: &Region, params: &AppliqueParams) -> Result<Vec<StitchPoint>, StitchError> {
-    applique_within(region, params, APPLIQUE_WORK).0
+    applique_within(region, params, REGION_WORK).0
 }
 
-/// As [`applique`], with at most `units` of work (up to [`APPLIQUE_WORK`],
+/// As [`applique`], with at most `units` of work (up to [`REGION_WORK`],
 /// about half a second), and the units it took: they depend on the input
 /// only (ADR 0018). An appliqué that stops for lack of units is
 /// [`StitchError::TooLarge`] and took them all.
@@ -523,13 +576,12 @@ pub fn applique_within(
     params: &AppliqueParams,
     units: u64,
 ) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
-    if let Err(error) = check_applique(region, params) {
-        return (Err(error), 0);
+    match check_applique(region, params) {
+        Ok(()) => counted(units, |budget| {
+            applique::generate(region, params, budget).and_then(check_sideways)
+        }),
+        Err(error) => (Err(error), 0),
     }
-    let units = units.min(APPLIQUE_WORK) as usize;
-    let mut budget = zones::Budget::new(units);
-    let result = applique::generate(region, params, &mut budget).and_then(check_sideways);
-    (result, (units - budget.left()) as u64)
 }
 
 /// The parameters and the size of an appliqué.

@@ -791,7 +791,7 @@ pub(crate) fn generate(
 
 /// The satin of `region`, with its work counted against `budget`
 /// (ADR 0018): past it, [`StitchError::TooLarge`].
-fn generate_within(
+pub(crate) fn generate_within(
     region: &Region,
     params: &SatinFillParams,
     budget: &mut Budget,

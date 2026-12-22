@@ -588,7 +588,7 @@ pub(crate) fn generate(region: &Region, p: &FillParams) -> Result<Vec<StitchPoin
 
 /// The fill of `region`, with its work counted against `budget`
 /// (ADR 0018): past it, [`StitchError::TooLarge`].
-fn generate_within(
+pub(crate) fn generate_within(
     region: &Region,
     p: &FillParams,
     budget: &mut zones::Budget,
