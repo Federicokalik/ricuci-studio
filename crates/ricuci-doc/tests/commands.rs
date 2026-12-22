@@ -232,6 +232,14 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
                 ..DocSettings::default()
             },
         },
+        Command::SetProduction {
+            production: ricuci_doc::Production {
+                fabric: Some(ricuci_doc::Fabric::Denim),
+                needle: "75/11".into(),
+                notes: "Prova su scarto.".into(),
+                ..ricuci_doc::Production::default()
+            },
+        },
         Command::SetBlockPoints {
             id: ObjectId(3),
             points: vec![
@@ -292,6 +300,7 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
             | Command::SetContours { .. }
             | Command::SetKnockouts { .. }
             | Command::SetSettings { .. }
+            | Command::SetProduction { .. }
             | Command::SetBlockPoints { .. }
             | Command::SetText { .. }
             | Command::Batch(_) => {}

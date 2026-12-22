@@ -15,6 +15,9 @@
 //!   density map ([`density`]).
 //! - P7: text objects (ADR 0019) with the fonts of [`FontLibrary`], the
 //!   appliqué stitch type and its cut shape ([`applique`], ADR 0020).
+//! - P8: the division on more hoops ([`split`], ADR 0022), the estimates of
+//!   time and thread ([`stats`]) and the production data ([`production`],
+//!   ADR 0023).
 //!
 //! Rules (ADR 0004, ADR 0006):
 //! - the object is the source of truth; stitches are derived;
@@ -31,6 +34,9 @@ pub mod auto;
 pub mod check;
 pub mod density;
 pub mod order;
+pub mod production;
+pub mod split;
+pub mod stats;
 pub mod text;
 
 mod command;
@@ -63,6 +69,7 @@ pub use object::{
     TextStitch,
 };
 pub use pick::{NodeHit, NodePart};
+pub use production::{Fabric, Production};
 pub use stitching::{Fingerprint, MAX_CACHED_VERTICES, StitchCache, Stitched};
 pub use transform::{MirrorAxis, TransformOp};
 

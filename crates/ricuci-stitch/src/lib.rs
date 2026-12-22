@@ -350,6 +350,8 @@ pub enum StitchError {
     /// parameters would give more than [`MAX_STITCHES`] stitches, or a stitch
     /// beyond that coordinate.
     TooLarge,
+    /// Placeholder of the P8 contracts (W0); removed at the end of the phase.
+    NotImplemented,
 }
 
 impl fmt::Display for StitchError {
@@ -360,6 +362,7 @@ impl fmt::Display for StitchError {
             Self::NonFinite => f.write_str("the shape has a non-finite coordinate"),
             Self::OpenRegion => f.write_str("the region's contour is not closed"),
             Self::TooLarge => f.write_str("the shape would give too many stitches"),
+            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }
@@ -428,6 +431,37 @@ pub fn fill_within(
         }),
         Err(error) => (Err(error), 0),
     }
+}
+
+/// A point of the row grid of [`fill`] on `region`: the row through it is a
+/// row of the fill, and its penetrations are on the fill's pattern (ADR 0022,
+/// point 4). With it, [`fill_anchored_within`] on `region` gives the stitches
+/// of [`fill`]; on a piece of `region`, the rows of the whole.
+///
+/// # Errors
+///
+/// As [`fill`].
+pub fn fill_row_anchor(region: &Region, params: &FillParams) -> Result<Vec2, StitchError> {
+    check_fill(region, params)?;
+    // W0 placeholder of the P8 contracts: slice D writes the body.
+    Err(StitchError::NotImplemented)
+}
+
+/// As [`fill_within`], with the rows and their penetrations on the grid
+/// through `anchor` instead of the grid of `region` itself: the pieces of a
+/// cut fill keep the rows of the whole (ADR 0022, point 4).
+pub fn fill_anchored_within(
+    region: &Region,
+    params: &FillParams,
+    anchor: Vec2,
+    units: u64,
+) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
+    if let Err(error) = check_fill(region, params) {
+        return (Err(error), 0);
+    }
+    // W0 placeholder of the P8 contracts: slice D writes the body.
+    let _ = (anchor, units);
+    (Err(StitchError::NotImplemented), 0)
 }
 
 /// Runs `generate` on a budget of `units`, up to [`REGION_WORK`].
