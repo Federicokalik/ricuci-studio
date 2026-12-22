@@ -518,6 +518,34 @@ impl Files {
     }
 }
 
+/// Saves an SVG document: asks for a path on the desktop, downloads it in the
+/// browser. The dialog filter is `.svg`.
+pub fn save_svg(ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+    let _ = ctx;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let filter_name = tr("applique.export_filter").to_owned();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new()
+                .add_filter(filter_name, &["svg"])
+                .set_file_name(&file_name);
+            if let Some(path) = dialog.save_file() {
+                let _ = write_atomic(&path, &bytes);
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        static LAST_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        if let Ok(url) = download(&file_name, &bytes)
+            && let Ok(mut last) = LAST_URL.lock()
+            && let Some(old) = last.replace(url)
+        {
+            let _ = web_sys::Url::revoke_object_url(&old);
+        }
+    }
+}
+
 /// Starts the download of `bytes` as `file_name` and returns the object URL,
 /// to revoke later.
 #[cfg(target_arch = "wasm32")]
