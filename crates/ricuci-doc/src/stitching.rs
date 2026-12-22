@@ -583,7 +583,7 @@ impl Budget {
 /// The covers and shrunk covers that one export reads, each charged to its
 /// budget the first time (module contract), by place in the sewing order.
 pub(crate) struct Tasks<'b> {
-    budget: &'b mut Budget,
+    pub(crate) budget: &'b mut Budget,
     covers: HashMap<usize, Outcome<Option<Arc<Cover>>>>,
     shrunk: HashMap<usize, Outcome<Option<Arc<Area>>>>,
     /// Units left to the texts, a part of `budget`.
@@ -614,7 +614,7 @@ impl<'b> Tasks<'b> {
     }
 
     /// The cover of `object`, at `index` of the sewing order.
-    fn cover(
+    pub(crate) fn cover(
         &mut self,
         cache: &mut StitchCache,
         index: usize,
@@ -630,7 +630,7 @@ impl<'b> Tasks<'b> {
 
     /// The cover of `object`, at `index` of the sewing order, shrunk by
     /// `overlap_mm`; `None` when it is empty.
-    fn shrunk(
+    pub(crate) fn shrunk(
         &mut self,
         cache: &mut StitchCache,
         index: usize,

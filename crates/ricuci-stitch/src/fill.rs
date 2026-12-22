@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Deterministic scanline fill in model coordinates.
 use crate::{
-    FillParams, Kind, Region, StitchError, StitchPoint, Vec2,
+    FillParams, Kind, Path, Region, StitchError, StitchPoint, Vec2,
     quant::{ModelPoint, quantize},
     ties, zones,
 };
@@ -15,7 +15,36 @@ struct Row {
     y: f64,
     left: f64,
     right: f64,
-    index: usize,
+    /// Place in the row grid, which gives the phase of the penetrations:
+    /// counted from the anchor when there is one, so it can be negative.
+    index: f64,
+}
+
+/// The row grid of another region (ADR 0022, point 4), as the heights of one
+/// of its lines in the frame of the rows and in the frame of the underlay.
+#[derive(Clone, Copy, Default)]
+struct Grid {
+    rows: Option<f64>,
+    underlay: Option<f64>,
+}
+
+impl Grid {
+    /// The grid through `anchor`, a point in the frame of the region.
+    fn through(anchor: Vec2, angle_deg: f64) -> Self {
+        let height = |angle: f64| {
+            let (s, c) = sin_cos_deg(angle);
+            anchor.rotated(-s, c).y
+        };
+        Self {
+            rows: Some(height(angle_deg)),
+            underlay: Some(height(angle_deg + 90.0)),
+        }
+    }
+}
+
+/// Place of scanline `index`, at height `y`, in the grid through `base`.
+fn place(index: usize, y: f64, spacing: f64, base: Option<f64>) -> f64 {
+    base.map_or(index as f64, |base| ((y - base) / spacing).round())
 }
 
 /// Rows of a convex polygon. Every scanline visits every edge.
@@ -23,10 +52,12 @@ fn rows(
     poly: &[Vec2],
     spacing: f64,
     compensation: f64,
+    base: Option<f64>,
     budget: &mut zones::Budget,
 ) -> Result<Vec<Row>, StitchError> {
     let (min, max) = bounds(poly).ok_or(StitchError::EmptyGeometry)?;
-    let count = ((max.y - min.y) / spacing).floor();
+    let start = zones::first_row(min.y, spacing, base);
+    let count = ((max.y - start) / spacing).floor();
     if !count.is_finite() || count > 1_000_000.0 {
         return Err(StitchError::InvalidParameter { name: "density" });
     }
@@ -36,7 +67,7 @@ fn rows(
     )?;
     let mut result = Vec::new();
     for k in 0..=count as usize {
-        let y = min.y + k as f64 * spacing;
+        let y = start + k as f64 * spacing;
         // The polygon is convex (concave ones go through the zones): a row
         // through a vertex can list it twice, the row is still first to last.
         let xs = horizontal_intersections(poly, y);
@@ -48,7 +79,7 @@ fn rows(
                 y,
                 left: left - compensation,
                 right: right + compensation,
-                index: k,
+                index: place(k, y, spacing, base),
             });
         }
     }
@@ -98,7 +129,7 @@ fn polygon_work(vertices: usize) -> usize {
 }
 fn row_points(row: Row, pitch: f64, freq: f64, forward: bool, border: bool) -> Vec<Vec2> {
     let mut points = Vec::new();
-    let phase = (row.index as f64 * freq * pitch).rem_euclid(pitch);
+    let phase = (row.index * freq * pitch).rem_euclid(pitch);
     let mut x = row.left + phase;
     if x - row.left < 0.3 {
         x += pitch;
@@ -382,6 +413,7 @@ fn sew_zone_underlay(
     inside: &Inside<'_>,
     p: &FillParams,
     corner: Vec2,
+    base: Option<f64>,
     budget: &mut zones::Budget,
 ) -> Result<(), StitchError> {
     let (sin, cos) = (inside.sin, inside.cos);
@@ -411,7 +443,7 @@ fn sew_zone_underlay(
         current = contour[0];
         let (s, c) = sin_cos_deg(p.angle_deg + 90.0);
         let outer: Vec<_> = contour.iter().map(|v| v.rotated(-s, c)).collect();
-        let scans = zones::decompose(&outer, &[], p.underlay_spacing, 0.0, budget)?;
+        let scans = zones::decompose(&outer, &[], p.underlay_spacing, 0.0, base, budget)?;
         for scan in scans {
             for (i, row) in scan.iter().enumerate() {
                 let forward = i % 2 == 0;
@@ -422,7 +454,7 @@ fn sew_zone_underlay(
                     y: row.y,
                     left: row.left,
                     right: row.right,
-                    index: row.index,
+                    index: place(row.index, row.y, p.underlay_spacing, base),
                 };
                 for point in row_points(row, 4.0, p.frequency, forward, true) {
                     push(out, point.rotated(s, c), false);
@@ -452,6 +484,7 @@ fn sew_zone_rows(
     zone: &[zones::Row],
     corner: usize,
     p: &FillParams,
+    base: Option<f64>,
 ) -> Result<Vec2, StitchError> {
     let (sin, cos) = (layout.sin, layout.cos);
     let count = zone.len();
@@ -487,7 +520,7 @@ fn sew_zone_rows(
             y: row.y,
             left: row.left - p.pull_comp,
             right: row.right + p.pull_comp,
-            index: row.index,
+            index: place(row.index, row.y, 1.0 / p.density, base),
         };
         for point in row_points(wide, p.pitch, p.frequency, forward, true) {
             push(out, point.rotated(sin, cos), false);
@@ -521,6 +554,7 @@ fn generate_zones(
     p: &FillParams,
     origin: Vec2,
     poly: &[Vec2],
+    grid: Grid,
     budget: &mut zones::Budget,
 ) -> Result<Vec<StitchPoint>, StitchError> {
     let mut holes = Vec::with_capacity(region.holes.len());
@@ -529,7 +563,14 @@ fn generate_zones(
         let vertices = flatten(&local, 0.01).ok_or(StitchError::EmptyGeometry)?;
         holes.push(vertices.into_iter().map(|v| v.point).collect::<Vec<_>>());
     }
-    let layout = zones::layout(poly, &holes, p.angle_deg, 1.0 / p.density, budget)?;
+    let layout = zones::layout(
+        poly,
+        &holes,
+        p.angle_deg,
+        1.0 / p.density,
+        grid.rows,
+        budget,
+    )?;
     let (sin, cos) = (layout.sin, layout.cos);
     let entry = layout.entry;
     let mut out = vec![ModelPoint {
@@ -560,9 +601,16 @@ fn generate_zones(
                 sin,
                 cos,
             };
-            sew_zone_underlay(&mut out, &inside, p, current.rotated(sin, cos), budget)?;
+            sew_zone_underlay(
+                &mut out,
+                &inside,
+                p,
+                current.rotated(sin, cos),
+                grid.underlay,
+                budget,
+            )?;
         }
-        current = sew_zone_rows(&mut out, &layout, zone, step.corner, p)?;
+        current = sew_zone_rows(&mut out, &layout, zone, step.corner, p, grid.rows)?;
     }
     let last = out.last().map_or(entry, |point| point.point);
     let before = out
@@ -583,16 +631,11 @@ fn generate_zones(
 }
 
 pub(crate) fn generate(region: &Region, p: &FillParams) -> Result<Vec<StitchPoint>, StitchError> {
-    generate_within(region, p, &mut zones::Budget::new(zones::WORK_BUDGET))
+    generate_within(region, p, None, &mut zones::Budget::new(zones::WORK_BUDGET))
 }
 
-/// The fill of `region`, with its work counted against `budget`
-/// (ADR 0018): past it, [`StitchError::TooLarge`].
-pub(crate) fn generate_within(
-    region: &Region,
-    p: &FillParams,
-    budget: &mut zones::Budget,
-) -> Result<Vec<StitchPoint>, StitchError> {
+/// The checks of the generator on `region` and its parameters.
+fn check(region: &Region, p: &FillParams) -> Result<(), StitchError> {
     if !region.outer.closed {
         return Err(StitchError::OpenRegion);
     }
@@ -618,9 +661,12 @@ pub(crate) fn generate_within(
     if !p.pull_comp.is_finite() || p.pull_comp < 0.0 {
         return Err(StitchError::InvalidParameter { name: "pull_comp" });
     }
-    let origin = region.outer.start;
-    let local = region.outer.map(|v| v - origin);
-    let mut vertices = flatten(&local, 0.01).ok_or(StitchError::EmptyGeometry)?;
+    Ok(())
+}
+
+/// The polygon of the outer contour `local`, closed, with few vertices.
+fn outline(local: &Path, budget: &mut zones::Budget) -> Result<Vec<Vec2>, StitchError> {
+    let mut vertices = flatten(local, 0.01).ok_or(StitchError::EmptyGeometry)?;
     budget.spend(vertices.len())?;
     ricuci_geom::reduce_vertices(&mut vertices, 0.08);
     let poly: Vec<Vec2> = vertices
@@ -631,13 +677,82 @@ pub(crate) fn generate_within(
     if poly.len() < 4 || signed_area(&poly).abs() < 1e-12 {
         return Err(StitchError::EmptyGeometry);
     }
+    Ok(poly)
+}
+
+/// The anchor of the grid of `region` ([`crate::fill_row_anchor`]).
+///
+/// It is on the first row, where that row crosses the first line of the
+/// underlay: one point fixes both grids. The underlay of a region sewn in
+/// zones has a grid for each zone; the anchor takes the line that the inset
+/// alone would give.
+pub(crate) fn anchor(
+    region: &Region,
+    p: &FillParams,
+    budget: &mut zones::Budget,
+) -> Result<Vec2, StitchError> {
+    check(region, p)?;
+    let origin = region.outer.start;
+    let local = region.outer.map(|v| v - origin);
+    let mut poly = outline(&local, budget)?;
+    let simple = is_convex(&poly) && region.holes.is_empty();
+    if !simple {
+        poly = flatten(&local, 0.01)
+            .ok_or(StitchError::EmptyGeometry)?
+            .into_iter()
+            .map(|v| v.point)
+            .collect();
+    }
+    let lowest = |points: &[Vec2], angle: f64| {
+        let (s, c) = sin_cos_deg(angle);
+        points
+            .iter()
+            .map(|v| v.rotated(-s, c).y)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let inset = if simple && p.underlay {
+        budget.spend(polygon_work(poly.len()))?;
+        inset_polygon(&poly, p.underlay_inset, 3.0)
+    } else {
+        None
+    };
+    let under = match &inset {
+        Some(inset) => lowest(inset, p.angle_deg + 90.0),
+        None => lowest(&poly, p.angle_deg + 90.0) + p.underlay_inset,
+    };
+    let (s, c) = sin_cos_deg(p.angle_deg);
+    // A quarter turn between the two frames: a height in the frame of the
+    // underlay is minus an x in the frame of the rows.
+    Ok(Vec2::new(-under, lowest(&poly, p.angle_deg)).rotated(s, c) + origin)
+}
+
+/// The fill of `region`, with its work counted against `budget`
+/// (ADR 0018): past it, [`StitchError::TooLarge`]. With `through`, its rows
+/// are on the grid of that anchor.
+pub(crate) fn generate_within(
+    region: &Region,
+    p: &FillParams,
+    through: Option<Vec2>,
+    budget: &mut zones::Budget,
+) -> Result<Vec<StitchPoint>, StitchError> {
+    check(region, p)?;
+    let origin = region.outer.start;
+    let grid = match through {
+        // Its own anchor: the fill without an anchor, bit for bit.
+        Some(point) if anchor(region, p, budget)? != point => {
+            Grid::through(point - origin, p.angle_deg)
+        }
+        _ => Grid::default(),
+    };
+    let local = region.outer.map(|v| v - origin);
+    let poly = outline(&local, budget)?;
     if !is_convex(&poly) || !region.holes.is_empty() {
         let accurate: Vec<_> = flatten(&local, 0.01)
             .ok_or(StitchError::EmptyGeometry)?
             .into_iter()
             .map(|v| v.point)
             .collect();
-        return generate_zones(region, p, origin, &accurate, budget);
+        return generate_zones(region, p, origin, &accurate, grid, budget);
     }
     let (_, end) = ties::entry(&poly).ok_or(StitchError::EmptyGeometry)?;
     let inset = if p.underlay {
@@ -668,7 +783,7 @@ pub(crate) fn generate_within(
         }
         let (s, c) = sin_cos_deg(p.angle_deg + 90.0);
         let rotated: Vec<_> = inset.iter().map(|v| v.rotated(-s, c)).collect();
-        let under = rows(&rotated, p.underlay_spacing, 0.0, budget)?;
+        let under = rows(&rotated, p.underlay_spacing, 0.0, grid.underlay, budget)?;
         if let Some(first) = under.first() {
             let start = Vec2::new(first.left, first.y).rotated(s, c);
             segment(&mut out, entry, start, 2.5);
@@ -693,8 +808,11 @@ pub(crate) fn generate_within(
     }
     let (s, c) = sin_cos_deg(p.angle_deg);
     let rotated: Vec<_> = poly.iter().map(|v| v.rotated(-s, c)).collect();
-    let mut scan = rows(&rotated, 1.0 / p.density, p.pull_comp, budget)?;
-    if s.abs() == 1.0
+    let mut scan = rows(&rotated, 1.0 / p.density, p.pull_comp, grid.rows, budget)?;
+    // Not on the grid of another region: this row closes the edge off the
+    // grid.
+    if grid.rows.is_none()
+        && s.abs() == 1.0
         && c == 0.0
         && let Some((_, max)) = bounds(&rotated)
         && let Some(last) = scan.last().copied()
@@ -706,7 +824,7 @@ pub(crate) fn generate_within(
                 y: max.y,
                 left: xs[0] - p.pull_comp,
                 right: xs[1] + p.pull_comp,
-                index: last.index + 1,
+                index: last.index + 1.0,
             });
         }
     }
@@ -752,7 +870,6 @@ pub(crate) fn generate_within(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Path;
 
     #[test]
     fn spacing_and_phase_are_stable() {
@@ -767,6 +884,7 @@ mod tests {
             &poly,
             1.0 / 4.5,
             0.0,
+            None,
             &mut zones::Budget::new(zones::WORK_BUDGET),
         )
         .unwrap();
@@ -934,16 +1052,16 @@ mod tests {
         let region = polygon(400);
         let params = FillParams::default();
         let mut budget = zones::Budget::new(zones::WORK_BUDGET);
-        assert!(generate_within(&region, &params, &mut budget).is_ok());
+        assert!(generate_within(&region, &params, None, &mut budget).is_ok());
         let units = zones::WORK_BUDGET - budget.left();
         // Most of it is the inset and the travels: five times 400².
         assert!(units > 5 * 400 * 400, "{units} units");
         assert_eq!(
-            generate_within(&region, &params, &mut zones::Budget::new(units - 1)),
+            generate_within(&region, &params, None, &mut zones::Budget::new(units - 1)),
             Err(StitchError::TooLarge)
         );
         assert_eq!(
-            generate_within(&region, &params, &mut zones::Budget::new(units)),
+            generate_within(&region, &params, None, &mut zones::Budget::new(units)),
             generate(&region, &params)
         );
         // The same holds for the zones: a hole sends the fill there.
@@ -952,11 +1070,11 @@ mod tests {
             holes: vec![Path::ellipse(Vec2::new(30.0, 20.0), 8.0, 8.0)],
         };
         let mut budget = zones::Budget::new(zones::WORK_BUDGET);
-        assert!(generate_within(&holed, &params, &mut budget).is_ok());
+        assert!(generate_within(&holed, &params, None, &mut budget).is_ok());
         let units = zones::WORK_BUDGET - budget.left();
         assert!(units < zones::WORK_BUDGET / 100, "{units} units");
         assert_eq!(
-            generate_within(&holed, &params, &mut zones::Budget::new(units - 1)),
+            generate_within(&holed, &params, None, &mut zones::Budget::new(units - 1)),
             Err(StitchError::TooLarge)
         );
     }

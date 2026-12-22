@@ -363,7 +363,7 @@ impl Sheet {
         budget: &mut Budget,
     ) -> Result<Self, StitchError> {
         let (outer, holes) = points.split_first().ok_or(StitchError::EmptyGeometry)?;
-        let mut zones = zones::decompose(outer, holes, spacing, 0.0, budget)?;
+        let mut zones = zones::decompose(outer, holes, spacing, 0.0, None, budget)?;
         if turn_wide {
             budget.spend_each(zones.iter().map(Vec::len).sum(), STEP)?;
             zones = cut_steps(zones);
@@ -1067,8 +1067,8 @@ mod tests {
         let zones_of = |region: &Region| {
             let rings = rings_of(region);
             let mut budget = Budget::new(zones::WORK_BUDGET);
-            let zones =
-                zones::decompose(&rings[0], &rings[1..], 1.0 / 4.5, 0.0, &mut budget).unwrap();
+            let zones = zones::decompose(&rings[0], &rings[1..], 1.0 / 4.5, 0.0, None, &mut budget)
+                .unwrap();
             (zones.len(), cut_steps(zones).len())
         };
         assert_eq!(zones_of(&letter_l()), (1, 2));
