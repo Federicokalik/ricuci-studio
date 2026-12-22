@@ -29,8 +29,9 @@ use crate::TextError;
 pub(crate) const MAX_GLYPH_WORK: u64 = 500_000;
 
 /// Largest top or private DICT of a CFF font, bytes: they are read again for
-/// every layout or glyph. Real ones have a few hundred.
-const MAX_DICT_BYTES: usize = 16 * 1024;
+/// every layout or glyph. Real ones have a few hundred; 16 KiB ones cost a
+/// quarter of a millisecond per glyph (security review of the P7).
+const MAX_DICT_BYTES: usize = 1024;
 
 /// Work of any glyph, for the tables read to find it.
 const GLYPH: u64 = 200;
@@ -60,6 +61,9 @@ pub(crate) struct CffMeter<'a> {
     is_cff2: bool,
     /// Work of one `blend`: every region reads every axis.
     blend: u64,
+    /// Work of the DICTs read again for every glyph: the top DICT and the
+    /// largest private DICT, [`BYTE`] for each byte.
+    dicts: u64,
 }
 
 impl<'a> Meter<'a> {
@@ -87,7 +91,13 @@ impl<'a> Meter<'a> {
         let tally = Tally {
             left: Cell::new(limit),
         };
-        tally.charge(GLYPH).map_err(|_| TextError::TooLarge)?;
+        let dicts = match self {
+            Self::Cff(Some(meter)) => meter.dicts,
+            _ => 0,
+        };
+        tally
+            .charge(GLYPH.saturating_add(dicts))
+            .map_err(|_| TextError::TooLarge)?;
         // Any other error is for `skrifa` to report: it stops there too.
         let over = match self {
             Self::Glyf(Some((glyf, loca))) => {
@@ -159,6 +169,40 @@ fn top_dict<'a>(font: &FontRef<'a>, is_cff2: bool) -> Option<(&'a [u8], &'a [u8]
     }
 }
 
+/// Bytes of the top DICT and of the largest private DICT (of the font or of
+/// a font of its `FDArray`); `None` when they do not read.
+fn dict_bytes(font: &FontRef<'_>, is_cff2: bool) -> Option<usize> {
+    let (data, top) = top_dict(font, is_cff2)?;
+    let private = |dict: &[u8]| {
+        dict::entries(dict, None)
+            .filter_map(Result::ok)
+            .map(|entry| match entry {
+                dict::Entry::PrivateDictRange(range) => range.len(),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let mut largest = private(top);
+    for entry in dict::entries(top, None).filter_map(Result::ok) {
+        let dict::Entry::FdArrayOffset(offset) = entry else {
+            continue;
+        };
+        let Some(fonts) = data
+            .get(offset..)
+            .and_then(|data| Index::new(data, is_cff2).ok())
+        else {
+            continue;
+        };
+        for k in 0..fonts.count() as usize {
+            if let Some(dict) = fonts.get(k) {
+                largest = largest.max(private(dict));
+            }
+        }
+    }
+    Some(top.len().saturating_add(largest))
+}
+
 fn check_dicts(font: &FontRef<'_>, is_cff2: bool) -> Result<(), TextError> {
     let (data, top) = top_dict(font, is_cff2).ok_or(TextError::Malformed)?;
     if top.len() > MAX_DICT_BYTES {
@@ -199,6 +243,7 @@ fn check_dicts(font: &FontRef<'_>, is_cff2: bool) -> Result<(), TextError> {
 
 impl<'a> CffMeter<'a> {
     fn new(font: &FontRef<'a>, is_cff2: bool) -> Option<Self> {
+        let dict_bytes_of = dict_bytes(font, is_cff2);
         let (data, _) = top_dict(font, is_cff2)?;
         let upem = Some(i32::from(font.head().ok()?.units_per_em()));
         let font = if is_cff2 {
@@ -213,10 +258,14 @@ impl<'a> CffMeter<'a> {
             .map_or(0, |regions| {
                 u64::from(regions.region_count()) * u64::from(regions.axis_count())
             });
+        let dicts = (BYTE as usize)
+            .saturating_mul(dict_bytes_of.unwrap_or(MAX_DICT_BYTES.saturating_mul(2)))
+            as u64;
         Some(Self {
             font,
             is_cff2,
             blend,
+            dicts,
         })
     }
 

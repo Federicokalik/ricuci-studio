@@ -45,6 +45,9 @@ pub enum Hostile {
     ZeroLines,
     /// `roll` over a long stack: hundreds of steps per operator.
     Rolls,
+    /// Ordinary glyphs, a private DICT that says it is 2000 bytes long:
+    /// read again for every glyph.
+    BigPrivateDict,
 }
 
 /// A CFF INDEX with 4-byte offsets.
@@ -64,20 +67,26 @@ fn index(items: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn cff(charstrings: &[Vec<u8>], subrs: &[Vec<u8>]) -> Vec<u8> {
+fn cff(charstrings: &[Vec<u8>], subrs: &[Vec<u8>], private_size: u16) -> Vec<u8> {
     let head = [vec![1, 0, 4, 4], index(&[b"A".to_vec()])].concat();
     let tail = [index(&[]), index(subrs)].concat();
-    // One entry with a 5-byte number: the size does not depend on it.
-    let top = |offset: u32| {
-        let mut dict = vec![29];
-        dict.extend(offset.to_be_bytes());
+    // Entries with 5-byte numbers: the size does not depend on them.
+    let five = |value: u32| [vec![29], value.to_be_bytes().to_vec()].concat();
+    let top = |charstrings: u32, private: u32| {
+        let mut dict = five(charstrings);
         dict.push(17);
-        // Private DICT: empty, at the start of the table.
-        dict.extend([139, 139, 18]);
+        // Private DICT: its size and where it is.
+        dict.extend(five(u32::from(private_size)));
+        dict.extend(five(private));
+        dict.push(18);
         index(&[dict])
     };
-    let offset = head.len() + top(0).len() + tail.len();
-    [head, top(offset as u32), tail, index(charstrings)].concat()
+    let offset = head.len() + top(0, 0).len() + tail.len();
+    let glyphs = index(charstrings);
+    let private = (offset + glyphs.len()) as u32;
+    // `StdHW 0` again and again: a valid DICT of `private_size` bytes.
+    let dict = [139, 10].repeat(usize::from(private_size) / 2);
+    [head, top(offset as u32, private), tail, glyphs, dict].concat()
 }
 
 /// A font file with the tables `tables`.
@@ -126,8 +135,14 @@ pub fn hostile_font(kind: Hostile, count: u16) -> Vec<u8> {
             let roll = [number(400), number(1), ROLL.to_vec()].concat();
             (roll.repeat(13_000), 25)
         }
+        Hostile::BigPrivateDict => (Vec::new(), 0),
     };
     let subr = [subr, vec![RETURN]].concat();
+    let private_size = if matches!(kind, Hostile::BigPrivateDict) {
+        2000
+    } else {
+        0
+    };
     let call = [number(-107), vec![CALL_GLOBAL]].concat();
     let hostile = match kind {
         Hostile::ZeroLines => [pair(0, 0, MOVE), call.repeat(calls), stem()].concat(),
@@ -140,6 +155,7 @@ pub fn hostile_font(kind: Hostile, count: u16) -> Vec<u8> {
             stem(),
         ]
         .concat(),
+        Hostile::BigPrivateDict => [pair(0, 0, MOVE), stem()].concat(),
     };
     let mut charstrings = vec![vec![END], [stem(), vec![END]].concat()];
     charstrings.extend((0..count).map(|_| [hostile.clone(), vec![END]].concat()));
@@ -168,7 +184,7 @@ pub fn hostile_font(kind: Hostile, count: u16) -> Vec<u8> {
         cmap.extend(value.to_be_bytes());
     }
     sfnt(vec![
-        (b"CFF ", cff(&charstrings, &[subr])),
+        (b"CFF ", cff(&charstrings, &[subr], private_size)),
         (b"cmap", cmap),
         (b"head", head),
         (b"hhea", hhea),

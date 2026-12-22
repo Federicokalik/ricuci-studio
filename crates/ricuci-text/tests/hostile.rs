@@ -60,3 +60,14 @@ fn an_ordinary_text_takes_little_work() {
         assert!(more < 4 * work, "{font:?}: {work} {more}");
     }
 }
+
+/// A private DICT is read again for every glyph: one over 1 KiB is refused
+/// when the font is read (security review of the P7, second round).
+#[test]
+fn a_font_with_a_huge_private_dict_is_refused() {
+    let bytes = hostile_font(Hostile::BigPrivateDict, 1);
+    assert_eq!(
+        Font::from_bytes(Arc::from(bytes)).err(),
+        Some(TextError::TooLarge)
+    );
+}
