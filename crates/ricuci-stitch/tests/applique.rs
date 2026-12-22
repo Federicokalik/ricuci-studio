@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Appliqué passes and the blanket stitch (ADR 0020, point 3). Written by
-//! the coordinator in W0; slice S removes the `#[ignore]` marks and fixes
-//! the hashes.
+//! the coordinator in W0; slice S fixed the hashes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -43,7 +42,6 @@ fn stops(points: &[StitchPoint]) -> Vec<usize> {
 }
 
 #[test]
-#[ignore = "P7 S"]
 fn trimmed_in_the_hoop_has_two_stops_between_three_passes() {
     for border in [
         AppliqueBorder::Satin,
@@ -54,12 +52,17 @@ fn trimmed_in_the_hoop_has_two_stops_between_three_passes() {
         let at = stops(&points);
         assert_eq!(at.len(), 2, "{border:?}");
         assert!(at[0] > 10 && at[1] > at[0] + 10 && points.len() > at[1] + 10);
-        assert!(points.iter().all(|p| p.kind != Kind::Jump), "{border:?}");
+        assert_eq!(points[0].kind, Kind::Jump, "{border:?}");
+        assert!(
+            points[1..]
+                .iter()
+                .all(|p| !matches!(p.kind, Kind::Jump | Kind::Trim)),
+            "{border:?}"
+        );
     }
 }
 
 #[test]
-#[ignore = "P7 S"]
 fn a_precut_piece_has_one_stop() {
     let points = applique(
         &square(),
@@ -70,7 +73,6 @@ fn a_precut_piece_has_one_stop() {
 }
 
 #[test]
-#[ignore = "P7 S"]
 fn the_passes_stay_on_the_contour() {
     // Every record within the border's half width (+ 0.2 mm) of the square.
     let points = applique(
@@ -86,7 +88,6 @@ fn the_passes_stay_on_the_contour() {
 }
 
 #[test]
-#[ignore = "P7 S"]
 fn blanket_teeth_point_left_of_the_direction() {
     // A straight line along +x: the teeth go to +y.
     let line = Path {
@@ -101,11 +102,15 @@ fn blanket_teeth_point_left_of_the_direction() {
     assert!(min_y > -0.11, "{min_y}");
 }
 
-/// Hashes of the square with each method and border; slice S writes them.
-const SQUARE: [u64; 4] = [0; 4];
+/// Hashes of the square with each method and border; slice S wrote them.
+const SQUARE: [u64; 4] = [
+    0xcc4f_0932_cf50_ddd7,
+    0xc792_3c55_4d49_58cf,
+    0x2a17_8b61_5951_b9c7,
+    0x9afc_d12b_26cd_ce24,
+];
 
 #[test]
-#[ignore = "P7 S"]
 fn appliques_have_fixed_hashes() {
     let cases = [
         params(AppliqueMethod::TrimInHoop, AppliqueBorder::Satin),

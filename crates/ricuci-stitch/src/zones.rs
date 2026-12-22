@@ -555,7 +555,7 @@ pub(crate) struct Ring {
 }
 
 impl Ring {
-    fn new(points: Vec<Vec2>) -> Self {
+    pub(crate) fn new(points: Vec<Vec2>) -> Self {
         let mut lengths = Vec::with_capacity(points.len());
         let mut total = 0.0;
         lengths.push(total);
@@ -1025,6 +1025,20 @@ pub(crate) fn plan(
     entry_edge: usize,
     budget: &mut Budget,
 ) -> Result<Vec<Step>, StitchError> {
+    let exits = |zone: usize, corner: usize| exit_corner(zones[zone].len(), corner);
+    plan_with(rings, zones, entry, entry_edge, &exits, budget)
+}
+
+/// As [`plan`], for zones that do not end where the rows of a fill do:
+/// `exits` gives the corner where a zone ends when it starts at a corner.
+pub(crate) fn plan_with(
+    rings: &[Ring],
+    zones: &[Vec<Row>],
+    entry: Vec2,
+    entry_edge: usize,
+    exits: &dyn Fn(usize, usize) -> usize,
+    budget: &mut Budget,
+) -> Result<Vec<Step>, StitchError> {
     let graph = Graph::build(rings, zones, entry, entry_edge, budget)?;
     let adjacent = adjacency(zones);
     let mut reach = Reach::new(rings.len(), zones, &adjacent);
@@ -1055,8 +1069,9 @@ pub(crate) fn plan(
         // A start is safe when, from the ring where the zone ends, every
         // other unsewn zone can still be reached.
         let mut safe = |node: usize| {
-            graph.corner_of[node]
-                .is_some_and(|(zone, corner)| !sewn[zone] && reach.keeps_all(zones, zone, corner))
+            graph.corner_of[node].is_some_and(|(zone, corner)| {
+                !sewn[zone] && reach.keeps_all(zones, zone, exits(zone, corner))
+            })
         };
         let mut found = None;
         if !targets.is_empty() {
@@ -1095,7 +1110,7 @@ pub(crate) fn plan(
         let (zone, corner) = graph.corner_of[node].ok_or(StitchError::EmptyGeometry)?;
         sewn[zone] = true;
         reach.count(zone, false);
-        let out = exit_corner(zones[zone].len(), corner);
+        let out = exits(zone, corner);
         current = graph.corners[zone][out];
         exit = Some((zone, out));
         steps.push(Step {
@@ -1201,11 +1216,10 @@ impl Reach {
         }
     }
 
-    /// Whether, once `zone` is sewn from `corner`, every other unsewn zone
-    /// can be reached from the ring where it ends.
-    fn keeps_all(&mut self, zones: &[Vec<Row>], zone: usize, corner: usize) -> bool {
+    /// Whether, once `zone` is sewn up to its corner `out`, every other
+    /// unsewn zone can be reached from the ring where it ends.
+    fn keeps_all(&mut self, zones: &[Vec<Row>], zone: usize, out: usize) -> bool {
         let rows = &zones[zone];
-        let out = exit_corner(rows.len(), corner);
         let row = if out >= 2 { rows.last() } else { rows.first() };
         let Some(row) = row else {
             return false;

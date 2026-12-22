@@ -449,10 +449,21 @@ pub fn satin_fill(
     region: &Region,
     params: &SatinFillParams,
 ) -> Result<Vec<StitchPoint>, StitchError> {
-    check_path(&region.outer)?;
-    for hole in &region.holes {
-        check_path(hole)?;
+    let (length, vertices) = check_region(region, 0.01)?;
+    at_most("density", params.density, 1.0 / MIN_STEP_MM)?;
+    if !params.pull_comp.is_finite() || params.pull_comp < 0.0 {
+        return Err(StitchError::InvalidParameter { name: "pull_comp" });
     }
+    if let Some(split) = params.split_mm {
+        at_least("split_mm", split, MIN_STEP_MM)?;
+    }
+    // A row is at most as long as half the outer contour. Each one gives a
+    // crossing; the holes add rows along their own height.
+    let rows = length * params.density + 1.0;
+    let across = length / 2.0 + 2.0 * params.pull_comp;
+    let parts = params.split_mm.map_or(1.0, |split| across / split + 1.0);
+    let outer_rows = check_path(&region.outer)? / 2.0 * params.density + 1.0;
+    within_budget(outer_rows * parts + rows + 2.0 * length + vertices)?;
     check_result(satin_fill::generate(region, params)?)
 }
 
@@ -464,7 +475,13 @@ pub fn satin_fill(
 ///
 /// As [`running`].
 pub fn blanket(path: &Path, params: &BlanketParams) -> Result<Vec<StitchPoint>, StitchError> {
-    check_path(path)?;
+    let length = check_path(path)?;
+    at_least("width", params.width, MIN_STEP_MM)?;
+    at_least("spacing", params.spacing, MIN_STEP_MM)?;
+    at_least("curve_tolerance", params.curve_tolerance, MIN_TOLERANCE_MM)?;
+    let vertices = flatten_count(path, params.curve_tolerance * 0.1)? as f64;
+    // Three stitches per tooth, three per vertex with a corner tooth.
+    within_budget(3.0 * (length / params.spacing + vertices) + length / 2.5)?;
     check_result(blanket::generate(path, params)?)
 }
 
@@ -477,11 +494,40 @@ pub fn blanket(path: &Path, params: &BlanketParams) -> Result<Vec<StitchPoint>, 
 ///
 /// As [`fill`]; [`StitchError::OpenRegion`] for an open ring.
 pub fn applique(region: &Region, params: &AppliqueParams) -> Result<Vec<StitchPoint>, StitchError> {
-    check_path(&region.outer)?;
-    for hole in &region.holes {
-        check_path(hole)?;
-    }
+    let (length, vertices) = check_region(region, 0.01)?;
+    at_least("border_width", params.border_width, MIN_STEP_MM)?;
+    at_most("density", params.density, 1.0 / MIN_STEP_MM)?;
+    // Placement and two rounds of tack-down, then the border: crossings and
+    // underlay runs of a satin, or three stitches per tooth.
+    let lines = 3.0 * (length / 2.0 + vertices);
+    let border = match applique::border_satin(params) {
+        Some(satin) => {
+            let lanes = if satin.underlay {
+                satin.width.ceil()
+            } else {
+                0.0
+            };
+            length * satin.density + lanes * (length / 2.0 + vertices)
+        }
+        None => 3.0 * (length / 2.5 + vertices),
+    };
+    within_budget(lines + border)?;
     check_result(applique::generate(region, params)?)
+}
+
+/// Checks every contour of a region and returns an upper bound of their
+/// length and of their vertices once flattened within `tolerance`.
+fn check_region(region: &Region, tolerance: f64) -> Result<(f64, f64), StitchError> {
+    let (mut length, mut vertices) = (0.0, 0.0);
+    for path in std::iter::once(&region.outer).chain(&region.holes) {
+        length += check_path(path)?;
+        if !path.closed {
+            return Err(StitchError::OpenRegion);
+        }
+        vertices += flatten_count(path, tolerance)? as f64;
+        within_budget(vertices)?;
+    }
+    Ok((length, vertices))
 }
 
 fn check_result(points: Vec<StitchPoint>) -> Result<Vec<StitchPoint>, StitchError> {
