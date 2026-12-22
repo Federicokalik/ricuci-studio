@@ -36,8 +36,12 @@ lettere, un'impaginazione e i punti delle lettere.
    non scalata (unità font intere per TrueType, aritmetica a virgola fissa per
    CFF); poi la scala in millimetri con sole operazioni esatte; le quadratiche
    diventano cubiche; le rotazioni con `ricuci_geom::sin_cos_deg`.
-4. **Altezza** = altezza delle maiuscole: `sCapHeight` della tabella OS/2,
-   altrimenti l'altezza del glifo «H».
+4. **Altezza** = altezza delle maiuscole misurata: la cima del contorno
+   del glifo «H» sopra la linea di base; senza «H», `sCapHeight` della
+   tabella OS/2; senza nemmeno quella, 0,7 em. (Cambiato il 2026-12-22
+   durante la W1: nei corsivi `sCapHeight` non corrisponde alle lettere,
+   Caveat 610 unità contro una «H» di 700: un testo «di 20 mm» sarebbe
+   stato alto 23 mm.)
 5. **Impaginazione**:
    - spaziatura in millimetri dopo ogni lettera;
    - crenatura per coppie dalla tabella GPOS (formati 1 e 2) o `kern`; una
