@@ -31,11 +31,11 @@ fn main() -> eframe::Result {
         tr("app.title"),
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(RicuciApp::new(
-                &cc.egui_ctx,
-                options,
-                cc.wgpu_render_state.as_ref(),
-            )))
+            let mut app = RicuciApp::new(&cc.egui_ctx, options, cc.wgpu_render_state.as_ref());
+            // The user's machines, for the header (P8). Only the real app
+            // reads them at start: tests never touch the data folder.
+            app.machines.ensure_loaded();
+            Ok(Box::new(app))
         }),
     )
 }
@@ -83,11 +83,10 @@ fn main() {
                 canvas,
                 web_options,
                 Box::new(move |cc| {
-                    Ok(Box::new(RicuciApp::new(
-                        &cc.egui_ctx,
-                        options,
-                        cc.wgpu_render_state.as_ref(),
-                    )))
+                    let mut app =
+                        RicuciApp::new(&cc.egui_ctx, options, cc.wgpu_render_state.as_ref());
+                    app.machines.ensure_loaded();
+                    Ok(Box::new(app))
                 }),
             )
             .await;

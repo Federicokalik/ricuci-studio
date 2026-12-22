@@ -698,13 +698,17 @@ pub fn format_label(format: Format) -> String {
 
 /// Longest stem of a proposed file name, in characters.
 pub const MAX_STEM_CHARS: usize = 120;
+/// Longest name before the extension, bytes: USB keys (FAT, exFAT) and
+/// most file systems take 255, and the send refuses names over 200 (P8).
+pub const MAX_STEM_BYTES: usize = 180;
 
 /// Proposed name of a saved file, then the extension of `format`:
 ///
 /// - the document name without the characters Windows forbids, the control
 ///   characters and the invisible direction marks (which can make a name read
 ///   backwards);
-/// - trimmed, also of trailing dots, and cut at [`MAX_STEM_CHARS`];
+/// - trimmed, also of trailing dots, and cut at [`MAX_STEM_CHARS`] and
+///   [`MAX_STEM_BYTES`], on a character boundary;
 /// - a name Windows reserves for a device (`CON`, `NUL`, `COM1`, …) gets a
 ///   `_` in front;
 /// - nothing left becomes `ricamo`.
@@ -729,6 +733,10 @@ fn clean_stem(document_name: &str) -> String {
                 && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
         })
         .take(MAX_STEM_CHARS)
+        .scan(0usize, |bytes, c| {
+            *bytes += c.len_utf8();
+            (*bytes <= MAX_STEM_BYTES).then_some(c)
+        })
         .collect();
     let stem = cleaned.trim().trim_end_matches(['.', ' ']);
     let stem = if stem.is_empty() { "ricamo" } else { stem };
@@ -906,6 +914,9 @@ mod tests {
         assert_eq!(proposed_file_name("fine. . ", Format::Jef), "fine.jef");
         let long = proposed_file_name(&"x".repeat(500), Format::Pes);
         assert_eq!(long.chars().count(), MAX_STEM_CHARS + 4);
+        let wide = proposed_file_name(&"\u{1F9F5}".repeat(120), Format::Pes);
+        assert!(wide.len() <= MAX_STEM_BYTES + 4, "{}", wide.len());
+        assert!(wide.ends_with(".pes"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

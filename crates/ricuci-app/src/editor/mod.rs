@@ -169,6 +169,9 @@ pub struct Editor {
     /// A text the user asked to edit with a double click (the app opens the
     /// Lettering page with it).
     open_text: Option<ObjectId>,
+    /// A page a panel asked to open (P8: the check opens «Dividi su più
+    /// telai» and the work sheet).
+    page_request: Option<crate::pages::Page>,
     /// A font the user asked to download again from the properties (the app
     /// passes it to the font libraries).
     redownload: Option<ricuci_doc::FontRef>,
@@ -263,6 +266,7 @@ impl Editor {
             selection: Vec::new(),
             selected_node: None,
             open_text: None,
+            page_request: None,
             redownload: None,
             tool: Tool::default(),
             mode: Mode::default(),
@@ -473,6 +477,16 @@ impl Editor {
     /// The text to open in the Lettering page, once.
     pub fn take_open_text(&mut self) -> Option<ObjectId> {
         self.open_text.take()
+    }
+
+    /// Asks the app to open `page`.
+    pub fn request_page(&mut self, page: crate::pages::Page) {
+        self.page_request = Some(page);
+    }
+
+    /// The page a panel asked to open, once.
+    pub fn take_page_request(&mut self) -> Option<crate::pages::Page> {
+        self.page_request.take()
     }
 
     /// Asks the app to download `font` again (a missing font of a text).

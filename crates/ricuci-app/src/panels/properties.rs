@@ -177,7 +177,8 @@ fn empty_state(ui: &mut Ui, p: &Palette, editor: &mut Editor, state: &mut PropsS
 }
 
 /// Name of a fabric in the interface, from the `[fabric]` table.
-fn fabric_name(fabric: Fabric) -> &'static str {
+#[must_use]
+pub fn fabric_name(fabric: Fabric) -> &'static str {
     match fabric {
         Fabric::Cotton => tr("fabric.cotton"),
         Fabric::Linen => tr("fabric.linen"),

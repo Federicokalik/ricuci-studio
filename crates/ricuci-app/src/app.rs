@@ -830,6 +830,9 @@ impl RicuciApp {
             Page::Queue => pages::queue::show(ui, self, &palette),
             Page::Print => pages::print::show(ui, self, &palette),
         }
+        if let Some(page) = self.editor.take_page_request() {
+            self.page = page;
+        }
         let entries = palette::entries(self);
         if let Some(action) = palette::show(&ctx, &mut self.palette, &entries) {
             action.run(self, &ctx);
@@ -1389,6 +1392,49 @@ impl RicuciApp {
             let is_light = ctx.theme() == egui::Theme::Light;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
+                // «Invia» and the chip of the current machine (P8, mockup
+                // `Main.dc.html`): both open «Invia alla macchina».
+                let send = ui
+                    .add_enabled(
+                        has_objects,
+                        egui::Button::new(RichText::new(tr("header.send")).color(Color32::WHITE))
+                            .fill(p.acc)
+                            .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .accessible_name(tr("header.send"));
+                let send = if has_objects {
+                    send.on_hover_text(tr("header.send_hint"))
+                } else {
+                    send.on_disabled_hover_text(tr("command.reason_empty_design"))
+                };
+                if send.clicked() {
+                    chosen_action = Some(Action::OpenSend);
+                }
+                if let Some(machine) = self.machines.current() {
+                    let hoop = machine
+                        .hoops
+                        .first()
+                        .map(|h| {
+                            format!(
+                                "  {}\u{d7}{}",
+                                format::length(h.width_mm),
+                                format::length(h.height_mm)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let brand = ricuci_formats::machines::preset(&machine.preset)
+                        .map_or("", |preset| preset.brand);
+                    let label = format!("{brand} \u{b7} {}{hoop}", machine.name);
+                    if ui
+                        .add_enabled(has_objects, theme::small_button(&label))
+                        .accessible_name(tr("header.machine"))
+                        .on_hover_text(tr("header.machine"))
+                        .clicked()
+                    {
+                        chosen_action = Some(Action::OpenSend);
+                    }
+                }
+                ui.add_space(6.0);
                 if icons::icon_button(
                     ui,
                     p,
@@ -1556,6 +1602,14 @@ impl RicuciApp {
                     .font(mono.clone())
                     .color(p.ink2),
             );
+            // The fabric of the simulation (P8, mockup `Main.dc.html`).
+            if let Some(fabric) = self.editor.document().production.fabric {
+                let text = tr_args(
+                    "status.fabric",
+                    &[("fabric", crate::panels::properties::fabric_name(fabric))],
+                );
+                ui.label(RichText::new(text).font(mono.clone()).color(p.ink2));
+            }
             if !self.editor.document().objects.is_empty() {
                 let stats = self.editor.mesh().stats;
                 let stitches = format::counted(stats.stitches, format::Counted::Stitches);

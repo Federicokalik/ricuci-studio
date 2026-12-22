@@ -9,6 +9,9 @@ title = "Ricuci Studio"
 start_failed = "Ricuci Studio non è partito: guarda la console del browser."
 
 [header]
+send = "Invia"
+send_hint = "Invia alla macchina (Ctrl+Invio)"
+machine = "Macchina scelta: apri «Invia alla macchina»"
 # Name of a document whose owner has not chosen a name yet.
 untitled = "Senza titolo"
 document_name = "Nome del disegno"
@@ -37,6 +40,7 @@ canvas_label = "Telaio vuoto, {width} × {height} mm"
 canvas_label_design = "Telaio {width} × {height} mm, {file}, {stitches} punti"
 
 [status]
+fabric = "Tessuto {fabric}"
 hoop_size = "Telaio {width} × {height} mm"
 design = "{stitches} · {colors}"
 cursor = "X {x} mm · Y {y} mm"
@@ -721,6 +725,8 @@ fix_color_changes = "Riordina"
 detail_color_changes = "{now} cambi di filo, ne bastano {best}."
 title_outside_hoop = "Fuori dal telaio"
 fix_outside_hoop = "Centra nel telaio"
+divide_outside_hoop = "Dividi su più telai"
+work_sheet = "Scheda di lavoro"
 detail_outside_hoop = "Esce di {by} mm."
 title_separate_twins = "Oggetti uguali separati"
 fix_separate_twins = "Unisci"

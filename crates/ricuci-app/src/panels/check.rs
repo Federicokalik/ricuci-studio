@@ -305,19 +305,54 @@ fn fix_control(ui: &mut Ui, p: &Palette, editor: &mut Editor, issue: &Issue) {
     } else if let Some(reason) = issue.no_fix {
         widgets::muted_text(ui, p, no_fix_text(reason));
     }
+    divide_control(ui, editor, issue);
+}
+
+/// For a design outside the hoop, «Dividi su più telai» (P8): it can go on
+/// more hoops, also when it is too large to centre.
+fn divide_control(ui: &mut Ui, editor: &mut Editor, issue: &Issue) {
+    if issue.rule() != Rule::OutsideHoop {
+        return;
+    }
+    let label = tr("check.divide_outside_hoop");
+    if ui
+        .add(theme::small_button(label))
+        .accessible_name(label)
+        .clicked()
+    {
+        editor.request_page(crate::pages::Page::MultiHoop);
+    }
+}
+
+/// «Scheda di lavoro»: the Simulate and work sheet page (P8, mockup
+/// `Main.dc.html`, beside «Correggi tutto»).
+fn work_sheet_button(ui: &mut Ui, editor: &mut Editor, width: f32) {
+    let label = tr("check.work_sheet");
+    let enabled = !editor.document().objects.is_empty();
+    let response = ui
+        .add_enabled(
+            enabled,
+            theme::small_button(label).min_size(ScreenVec2::new(width, theme::SMALL_BUTTON_HEIGHT)),
+        )
+        .accessible_name(label);
+    let response = if enabled {
+        response
+    } else {
+        response.on_disabled_hover_text(tr("command.reason_empty_design"))
+    };
+    if response.clicked() {
+        editor.request_page(crate::pages::Page::Production);
+    }
 }
 
 /// «Correggi tutto», on only when a correction applies, with the reason when
 /// it is off.
-fn fix_all_button(ui: &mut Ui, p: &Palette, editor: &mut Editor) {
+fn fix_all_button(ui: &mut Ui, editor: &mut Editor, width: f32) -> bool {
     let label = tr("check.fix_all");
     let enabled = editor.issues().iter().any(|issue| issue.fix.is_some());
     let response = ui.add_enabled(
         enabled,
-        theme::small_button(label).min_size(ScreenVec2::new(
-            ui.available_width(),
-            theme::SMALL_BUTTON_HEIGHT,
-        )),
+        theme::small_button(label).min_size(ScreenVec2::new(width, theme::SMALL_BUTTON_HEIGHT)),
     );
     let response = response.accessible_name(label);
     let response = if enabled {
@@ -329,7 +364,23 @@ fn fix_all_button(ui: &mut Ui, p: &Palette, editor: &mut Editor) {
         let _ = editor.fix_all();
         let _ = editor.refresh();
     }
-    if !enabled {
+    enabled
+}
+
+/// «Correggi tutto» and «Scheda di lavoro» side by side (mockup
+/// `Main.dc.html`), with the reason under them when the first is off.
+fn footer_buttons(ui: &mut Ui, p: &Palette, editor: &mut Editor) {
+    let gap = 6.0;
+    let width = ((ui.available_width() - gap) / 2.0).max(0.0);
+    let fixable = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let fixable = fix_all_button(ui, editor, width);
+            work_sheet_button(ui, editor, width);
+            fixable
+        })
+        .inner;
+    if !fixable {
         widgets::muted_text(ui, p, tr("check.fix_all_disabled"));
     }
 }
@@ -423,7 +474,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, density_map: &mut bool) {
     ui.add_space(4.0);
     ui.separator();
     ui.add_space(8.0);
-    fix_all_button(ui, &p, editor);
+    footer_buttons(ui, &p, editor);
     ui.add_space(8.0);
 }
 
@@ -499,13 +550,17 @@ pub fn simple_card(ui: &mut Ui, editor: &mut Editor) -> Rect {
                         ui.add_space(4.0);
                         widgets::muted_text(ui, &p, no_fix_text(reason));
                     }
+                    if issue.fix.is_none() && issue.rule() == Rule::OutsideHoop {
+                        ui.add_space(4.0);
+                        divide_control(ui, editor, issue);
+                    }
                 });
             ui.add_space(6.0);
         }
     }
 
     ui.add_space(4.0);
-    fix_all_button(ui, &p, editor);
+    footer_buttons(ui, &p, editor);
     ui.add_space(10.0);
     auto_switches(ui, &p, editor);
 
