@@ -18,6 +18,23 @@ const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
 /// Most entries of a Fontsource list.
 const MAX_LIST_ENTRIES: usize = 20_000;
 
+/// Largest entry of a Fontsource list, bytes. A real one is under 2 KiB.
+const MAX_ENTRY_BYTES: usize = 64 * 1024;
+
+/// Largest details of a Fontsource font, bytes. The largest real ones, with
+/// more than a hundred subsets for each weight, are under 1 MiB.
+const MAX_DETAILS_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most values in the details of a font: a parsed value takes far more memory
+/// than its text (`0,` is 2 bytes of text and 32 of memory).
+const MAX_DETAILS_VALUES: usize = 50_000;
+
+/// Longest family name of a library font, characters.
+pub const MAX_FAMILY_CHARS: usize = 200;
+
+/// Longest key of a library font, bytes.
+pub const MAX_KEY_LEN: usize = 200;
+
 /// The weight the libraries offer: regular.
 const REGULAR_WEIGHT: u16 = 400;
 
@@ -299,19 +316,106 @@ pub fn google_fonts_file(entry: &CatalogEntry) -> Result<FileRef, TextError> {
     if entry.source != SourceId::GoogleFonts {
         return Err(TextError::Malformed);
     }
+    google_file(&entry.key)
+}
+
+/// Start of the URL of every Google Fonts file, before the commit.
+const GOOGLE_BASE: &str = "https://raw.githubusercontent.com/google/fonts/";
+
+/// The file with this path under `ofl/` in the shipped list, when its licence
+/// is allowed.
+fn google_file(key: &str) -> Result<FileRef, TextError> {
     for line in GOOGLE_FONTS_LIST.lines() {
-        let row = GoogleRow::parse(line)?;
-        if row.path == entry.key {
-            let path = percent_encode(row.path);
-            return Ok(FileRef {
-                url: format!(
-                    "https://raw.githubusercontent.com/google/fonts/{GOOGLE_FONTS_COMMIT}/ofl/{path}"
-                ),
-                integrity: Integrity::GitBlob { sha1: row.sha1 },
-            });
+        // The path is compared before the rest of the line is parsed.
+        if line.split('\t').nth(3) != Some(key) {
+            continue;
         }
+        let row = GoogleRow::parse(line)?;
+        if License::from_spdx(row.license).is_none() {
+            break;
+        }
+        let path = percent_encode(row.path);
+        return Ok(FileRef {
+            url: format!("{GOOGLE_BASE}{GOOGLE_FONTS_COMMIT}/ofl/{path}"),
+            integrity: Integrity::GitBlob { sha1: row.sha1 },
+        });
     }
     Err(TextError::Malformed)
+}
+
+/// The file to download for the font `key` of `source`, when `url` is an
+/// address of that very font. A document and the saved index are untrusted:
+/// this is the only way from an address they hold to a download.
+///
+/// - Google Fonts: the file comes from the shipped list, at
+///   [`GOOGLE_FONTS_COMMIT`]. `url` must be the same path of `google/fonts` at
+///   any commit (a document made with another version of the app), and is
+///   never the address that is downloaded.
+/// - Fontsource: `url` must be exactly
+///   `https://cdn.jsdelivr.net/fontsource/fonts/{key}@{N.N.N}/{subset}-{weight}-{style}.ttf`,
+///   with subset `latin` or `latin-ext`, weight 100-900 and style `normal` or
+///   `italic`.
+///
+/// # Errors
+///
+/// [`TextError::Malformed`] for a key that is not in the list, or any other
+/// URL.
+pub fn library_file(source: SourceId, key: &str, url: &str) -> Result<FileRef, TextError> {
+    if key.len() > MAX_KEY_LEN {
+        return Err(TextError::Malformed);
+    }
+    match source {
+        SourceId::GoogleFonts => {
+            let file = google_file(key)?;
+            let same_path = url
+                .strip_prefix(GOOGLE_BASE)
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(commit, path)| {
+                    parse_sha1(commit).is_some()
+                        && path.strip_prefix("ofl/") == Some(percent_encode(key).as_str())
+                });
+            if same_path {
+                Ok(file)
+            } else {
+                Err(TextError::Malformed)
+            }
+        }
+        SourceId::Fontsource => {
+            if fontsource_version(key, url).is_none() {
+                return Err(TextError::Malformed);
+            }
+            Ok(FileRef {
+                url: url.to_owned(),
+                integrity: Integrity::SizeCap,
+            })
+        }
+    }
+}
+
+/// The version in the URL of a Fontsource file of the font `key`; `None`
+/// when any part of the URL is not the expected one (see [`library_file`]).
+fn fontsource_version<'a>(key: &str, url: &'a str) -> Option<&'a str> {
+    if !is_fontsource_id(key) {
+        return None;
+    }
+    let (version, file) = url
+        .strip_prefix("https://cdn.jsdelivr.net/fontsource/fonts/")?
+        .strip_prefix(key)?
+        .strip_prefix('@')?
+        .split_once('/')?;
+    let mut numbers = version.split('.');
+    let plain = |n: &str| (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    if !(numbers.by_ref().take(3).filter(|n| plain(n)).count() == 3 && numbers.next().is_none()) {
+        return None;
+    }
+    // `latin-ext` has a hyphen of its own: the parts are read from the end.
+    let mut parts = file.strip_suffix(".ttf")?.rsplitn(3, '-');
+    let (style, weight, subset) = (parts.next()?, parts.next()?, parts.next()?);
+    let weight_ok = weight.len() == 3
+        && weight.bytes().all(|b| b.is_ascii_digit())
+        && ("100"..="900").contains(&weight);
+    (matches!(style, "normal" | "italic") && weight_ok && matches!(subset, "latin" | "latin-ext"))
+        .then_some(version)
 }
 
 /// The Fontsource list from the JSON of `GET https://api.fontsource.org/v1/fonts`,
@@ -320,15 +424,19 @@ pub fn google_fonts_file(entry: &CatalogEntry) -> Result<FileRef, TextError> {
 /// # Errors
 ///
 /// [`TextError::Malformed`] for JSON that does not have the expected shape;
-/// [`TextError::TooLarge`] over 16 MiB or 20 000 entries.
+/// [`TextError::TooLarge`] over 16 MiB, 20 000 entries, or 64 KiB for one
+/// entry. The caps hold before anything is parsed, and one entry at a time is
+/// parsed: the memory stays small for any input.
 pub fn fontsource_list(json: &[u8]) -> Result<Vec<CatalogEntry>, TextError> {
-    let list = parse_json(json)?;
-    let list = list.as_array().ok_or(TextError::Malformed)?;
-    if list.len() > MAX_LIST_ENTRIES {
+    if json.len() > MAX_LIST_BYTES {
         return Err(TextError::TooLarge);
     }
     let mut out = Vec::new();
-    for font in list {
+    for element in array_elements(json, MAX_LIST_ENTRIES)? {
+        if element.len() > MAX_ENTRY_BYTES {
+            return Err(TextError::TooLarge);
+        }
+        let font = &parse_json(element)?;
         let id = text_field(font, "id")?;
         let family = text_field(font, "family")?;
         let category = text_field(font, "category")?;
@@ -346,7 +454,10 @@ pub fn fontsource_list(json: &[u8]) -> Result<Vec<CatalogEntry>, TextError> {
         };
         let latin = subsets.iter().any(|s| s.as_str() == Some("latin"));
         // An id outside the known alphabet has no details URL.
-        if latin && fontsource_details_url(id).is_some() {
+        if latin
+            && fontsource_details_url(id).is_some()
+            && family.chars().nth(MAX_FAMILY_CHARS).is_none()
+        {
             out.push(CatalogEntry {
                 source: SourceId::Fontsource,
                 key: id.to_owned(),
@@ -362,14 +473,20 @@ pub fn fontsource_list(json: &[u8]) -> Result<Vec<CatalogEntry>, TextError> {
 /// The files of a Fontsource font from the JSON of
 /// `GET https://api.fontsource.org/v1/fonts/<id>`: the TTF of weight 400 (or
 /// the closest), style normal, subsets `latin` then `latin-ext` when present.
-/// URLs with the npm version, on `cdn.jsdelivr.net`.
+/// URLs with the npm version, on `cdn.jsdelivr.net`, each one accepted by
+/// [`library_file`] for the `id` of the JSON.
 ///
 /// # Errors
 ///
 /// [`TextError::Malformed`] for JSON that does not have the expected shape,
-/// or a URL on another host.
+/// or any other URL; [`TextError::TooLarge`] over 4 MiB or 50 000 values,
+/// before parsing.
 pub fn fontsource_files(json: &[u8]) -> Result<Vec<FileRef>, TextError> {
+    if json.len() > MAX_DETAILS_BYTES || value_count(json) > MAX_DETAILS_VALUES {
+        return Err(TextError::TooLarge);
+    }
     let font = parse_json(json)?;
+    let id = text_field(&font, "id")?;
     let version = text_field(&font, "npmVersion")?;
     let variants = font
         .get("variants")
@@ -386,28 +503,86 @@ pub fn fontsource_files(json: &[u8]) -> Result<Vec<FileRef>, TextError> {
         })
         .min_by_key(|(key, _)| *key)
         .ok_or(TextError::Malformed)?;
-    let versioned = format!("@{version}/");
     ["latin", "latin-ext"]
         .into_iter()
         .filter_map(|subset| ttf_url(subsets, subset))
         .map(|url| {
-            let plain = url.bytes().all(|b| b.is_ascii_graphic());
-            if plain && allowed_url(SourceId::Fontsource, url) && url.contains(&versioned) {
-                Ok(FileRef {
-                    url: url.to_owned(),
-                    integrity: Integrity::SizeCap,
-                })
-            } else {
-                Err(TextError::Malformed)
+            if fontsource_version(id, url) != Some(version) {
+                return Err(TextError::Malformed);
             }
+            library_file(SourceId::Fontsource, id, url)
         })
         .collect()
 }
 
-fn parse_json(json: &[u8]) -> Result<Value, TextError> {
-    if json.len() > MAX_LIST_BYTES {
-        return Err(TextError::TooLarge);
+/// The structure of a JSON text without parsing it: calls `visit` with every
+/// byte outside the strings and its position.
+fn scan_json(
+    json: &[u8],
+    mut visit: impl FnMut(usize, u8) -> Result<(), TextError>,
+) -> Result<(), TextError> {
+    let (mut in_string, mut escaped) = (false, false);
+    for (at, &byte) in json.iter().enumerate() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            in_string = byte == b'"';
+            visit(at, byte)?;
+        }
     }
+    Ok(())
+}
+
+/// The text of each element of a JSON array, at most `max`; the elements are
+/// not checked. No memory is used beyond the list of the elements.
+fn array_elements(json: &[u8], max: usize) -> Result<Vec<&[u8]>, TextError> {
+    let inner = json
+        .trim_ascii()
+        .strip_prefix(b"[")
+        .and_then(|rest| rest.strip_suffix(b"]"))
+        .ok_or(TextError::Malformed)?;
+    let mut out = Vec::new();
+    if inner.trim_ascii().is_empty() {
+        return Ok(out);
+    }
+    let (mut depth, mut start) = (0usize, 0);
+    scan_json(inner, |at, byte| {
+        match byte {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.checked_sub(1).ok_or(TextError::Malformed)?,
+            b',' if depth == 0 => {
+                // One more element comes after this comma.
+                if out.len() + 1 >= max {
+                    return Err(TextError::TooLarge);
+                }
+                out.push(&inner[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    out.push(&inner[start..]);
+    Ok(out)
+}
+
+/// At least the number of values of a JSON text: every value but the first
+/// comes after a comma or an opening bracket.
+fn value_count(json: &[u8]) -> usize {
+    let mut count = 1;
+    let _ = scan_json(json, |_, byte| {
+        count += usize::from(matches!(byte, b',' | b'[' | b'{'));
+        Ok(())
+    });
+    count
+}
+
+fn parse_json(json: &[u8]) -> Result<Value, TextError> {
     serde_json::from_slice(json).map_err(|_| TextError::Malformed)
 }
 
@@ -445,27 +620,43 @@ pub const fn list_url(source: SourceId) -> Option<&'static str> {
     }
 }
 
-/// The URL of the details of a Fontsource font.
-#[must_use]
-pub fn fontsource_details_url(id: &str) -> Option<String> {
-    let ok = !id.is_empty()
+/// Whether `id` has the alphabet and the length of a Fontsource id.
+fn is_fontsource_id(id: &str) -> bool {
+    !id.is_empty()
         && id.len() <= 100
         && id
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    ok.then(|| format!("https://api.fontsource.org/v1/fonts/{id}"))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The URL of the details of a Fontsource font.
+#[must_use]
+pub fn fontsource_details_url(id: &str) -> Option<String> {
+    is_fontsource_id(id).then(|| format!("https://api.fontsource.org/v1/fonts/{id}"))
 }
 
 /// Whether `url` is HTTPS on one of the hosts of `source` (ADR 0021,
-/// point 5): the app checks every URL it is about to fetch, and the final
-/// URL after redirects.
+/// point 5), with a plain path: no query, no fragment, no `.` or `..` segment,
+/// also when encoded. The app checks every URL it is about to fetch; for the
+/// file of a font [`library_file`] comes first, and is stricter.
 #[must_use]
 pub fn allowed_url(source: SourceId, url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let Some((host, path)) = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+    else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // An encoded `.`, `/`, `\` or `%` could become one on the way.
+    let encoded = path.to_ascii_lowercase();
     source.source().hosts.contains(&host)
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\'))
+        && !["%2e", "%2f", "%5c", "%25"]
+            .iter()
+            .any(|e| encoded.contains(e))
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
 /// Checks downloaded bytes against their [`Integrity`] and the size cap
@@ -569,6 +760,112 @@ mod tests {
             Some("https://api.fontsource.org/v1/fonts/caveat")
         );
         assert_eq!(fontsource_details_url("../x"), None);
+        for path in [
+            "a.ttf?x",
+            "a.ttf#x",
+            "../a.ttf",
+            "x/./a.ttf",
+            "x/%2E%2e/a.ttf",
+            "x%2Fa.ttf",
+            "x\\a.ttf",
+            "x%5ca.ttf",
+            "%252e/a.ttf",
+            "a b.ttf",
+            "è.ttf",
+        ] {
+            let url = format!("https://cdn.jsdelivr.net/{path}");
+            assert!(!allowed_url(SourceId::Fontsource, &url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_fontsource_file_has_exactly_the_expected_url() {
+        let check = |key: &str, url: &str| library_file(SourceId::Fontsource, key, url);
+        for file in [
+            "latin-400-normal",
+            "latin-ext-400-normal",
+            "latin-100-italic",
+            "latin-900-normal",
+        ] {
+            let url = format!("{CDN}/{file}.ttf");
+            let found = check("x", &url).unwrap();
+            assert_eq!(found.url, url);
+            assert_eq!(found.integrity, Integrity::SizeCap);
+        }
+        let base = "https://cdn.jsdelivr.net/fontsource/fonts";
+        let file = "latin-400-normal.ttf";
+        for url in [
+            // The attacks of the security review.
+            "https://cdn.jsdelivr.net/gh/attacker/repo@1.0.0/latin-400-normal.ttf".to_owned(),
+            format!("{base}/x@5.3.1/../../../npm/evil@1/x.ttf"),
+            format!("{base}/x@5.3.1/{file}?who=me"),
+            format!("{base}/x@5.3.1/{file}#who"),
+            format!("{base}/x@5.3.1/%2e%2e/{file}"),
+            format!("{base}/x@5.3.1/./{file}"),
+            format!("{base}/x@5.3.1//{file}"),
+            format!("{base}/x@5.3.1/a/{file}"),
+            format!("{base}/y@5.3.1/{file}"),
+            format!("{base}/x@latest/{file}"),
+            format!("{base}/x@5.3/{file}"),
+            format!("{base}/x@5.3.1.2/{file}"),
+            format!("{base}/x@5.3.1-beta/{file}"),
+            format!("{base}/x@5..1/{file}"),
+            format!("{base}/x@+5.3.1/{file}"),
+            format!("{base}/x@5.3.1234567890/{file}"),
+            format!("{base}/x@5.3.1/greek-400-normal.ttf"),
+            format!("{base}/x@5.3.1/latin-000-normal.ttf"),
+            format!("{base}/x@5.3.1/latin-901-normal.ttf"),
+            format!("{base}/x@5.3.1/latin-1000-normal.ttf"),
+            format!("{base}/x@5.3.1/latin-4+0-normal.ttf"),
+            format!("{base}/x@5.3.1/latin-400-oblique.ttf"),
+            format!("{base}/x@5.3.1/latin-400-normal.woff2"),
+            format!("{base}/x@5.3.1/latin-400-normal.ttf/"),
+            format!("http://cdn.jsdelivr.net/fontsource/fonts/x@5.3.1/{file}"),
+            format!("https://me@cdn.jsdelivr.net/fontsource/fonts/x@5.3.1/{file}"),
+            String::new(),
+        ] {
+            assert_eq!(check("x", &url), Err(TextError::Malformed), "{url}");
+        }
+        for key in ["", "X", "x/y", "..", "x@5.3.1/../x"] {
+            let url = format!("{base}/{key}@5.3.1/{file}");
+            assert_eq!(check(key, &url), Err(TextError::Malformed), "{key}");
+        }
+        let long = "x".repeat(MAX_KEY_LEN + 1);
+        let url = format!("{base}/{long}@5.3.1/{file}");
+        assert_eq!(check(&long, &url), Err(TextError::Malformed));
+    }
+
+    #[test]
+    fn a_google_file_always_comes_from_the_shipped_list() {
+        let check = |key: &str, url: &str| library_file(SourceId::GoogleFonts, key, url);
+        let key = "caveat/Caveat[wght].ttf";
+        let path = "ofl/caveat/Caveat%5Bwght%5D.ttf";
+        let ours = format!("{GOOGLE_BASE}{GOOGLE_FONTS_COMMIT}/{path}");
+        let other_commit = format!("{GOOGLE_BASE}{}/{path}", "0".repeat(40));
+        for url in [&ours, &other_commit] {
+            let file = check(key, url).unwrap();
+            assert_eq!(file.url, ours, "never the URL of the document");
+            assert!(matches!(file.integrity, Integrity::GitBlob { .. }));
+        }
+        for url in [
+            "https://raw.githubusercontent.com/attacker/repo/main/x.ttf".to_owned(),
+            format!(
+                "https://raw.githubusercontent.com/attacker/fonts/{GOOGLE_FONTS_COMMIT}/{path}"
+            ),
+            format!("{GOOGLE_BASE}main/{path}"),
+            format!("{ours}?who=me"),
+            format!("{ours}#who"),
+            format!("{GOOGLE_BASE}{GOOGLE_FONTS_COMMIT}/ofl/../{path}"),
+            format!("{GOOGLE_BASE}{GOOGLE_FONTS_COMMIT}/ofl/abeezee/ABeeZee-Regular.ttf"),
+        ] {
+            assert_eq!(check(key, &url), Err(TextError::Malformed), "{url}");
+        }
+        let absent = format!("{GOOGLE_BASE}{GOOGLE_FONTS_COMMIT}/ofl/caveat/Evil.ttf");
+        assert_eq!(check("caveat/Evil.ttf", &absent), Err(TextError::Malformed));
+        for entry in google_fonts().unwrap() {
+            assert!(entry.key.len() <= MAX_KEY_LEN);
+            assert!(entry.family.chars().count() <= MAX_FAMILY_CHARS);
+        }
     }
 
     #[test]
@@ -666,6 +963,60 @@ mod tests {
         assert_eq!(fontsource_list(long.as_bytes()), Err(TextError::TooLarge));
         let big = vec![b' '; MAX_LIST_BYTES + 1];
         assert_eq!(fontsource_list(&big), Err(TextError::TooLarge));
+        assert_eq!(fontsource_list(b" [ ] "), Ok(vec![]));
+        let one = font("caveat", "handwriting", "OFL-1.1", "latin");
+        for bad in [
+            format!("[{one},]"),
+            format!("[{one}}}]"),
+            format!("[{one}"),
+            format!("[{one} {one}]"),
+        ] {
+            assert_eq!(
+                fontsource_list(bad.as_bytes()),
+                Err(TextError::Malformed),
+                "{bad}"
+            );
+        }
+        // Brackets, commas and quotes in a string are not structure.
+        let tricky = one.replace("F caveat", r#"F ],[ \" }"#);
+        let list = fontsource_list(format!("[{tricky},{one}]").as_bytes()).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].family, "F ],[ \" }");
+    }
+
+    /// `[0,0,…` with the size of the largest list.
+    fn zeros(len: usize) -> Vec<u8> {
+        let mut json = b"0,".repeat(len / 2);
+        json[0] = b'[';
+        json[1] = b'0';
+        json[2] = b',';
+        json.truncate(len);
+        json
+    }
+
+    /// The text is damaged at its end: a parser would say `Malformed`, so
+    /// `TooLarge` shows that the caps hold before any value is built.
+    #[test]
+    fn a_huge_json_is_refused_before_it_is_parsed() {
+        let mut json = zeros(MAX_LIST_BYTES);
+        let end = json.len() - 2;
+        json[end..].copy_from_slice(b"!]");
+        assert_eq!(fontsource_list(&json), Err(TextError::TooLarge));
+        assert_eq!(fontsource_files(&json), Err(TextError::TooLarge));
+        // The same inside one entry, and inside the details of a font.
+        let nested = [b"[".as_slice(), &json[..MAX_ENTRY_BYTES], b"!]]"].concat();
+        assert_eq!(fontsource_list(&nested), Err(TextError::TooLarge));
+        let details = [&json[..2 * MAX_DETAILS_VALUES + 2], b"!]"].concat();
+        assert_eq!(fontsource_files(&details), Err(TextError::TooLarge));
+    }
+
+    #[test]
+    fn a_family_that_is_too_long_is_not_listed() {
+        let one = font("caveat", "handwriting", "OFL-1.1", "latin");
+        for (len, listed) in [(MAX_FAMILY_CHARS, 1), (MAX_FAMILY_CHARS + 1, 0)] {
+            let json = format!("[{}]", one.replace("F caveat", &"è".repeat(len)));
+            assert_eq!(fontsource_list(json.as_bytes()).unwrap().len(), listed);
+        }
     }
 
     fn details(variants: &str) -> String {
@@ -710,12 +1061,25 @@ mod tests {
             "http://cdn.jsdelivr.net/x@5.3.1",
             "https://cdn.jsdelivr.net/fontsource/fonts/x@latest",
             "https://cdn.jsdelivr.net/fontsource/fonts/x y@5.3.1",
+            "https://cdn.jsdelivr.net/fontsource/fonts/x@5.3.2",
+            "https://cdn.jsdelivr.net/fontsource/fonts/y@5.3.1",
+            "https://cdn.jsdelivr.net/fontsource/fonts/x@5.3.1/../../../npm/evil@1",
+            "https://cdn.jsdelivr.net/fontsource/fonts/x@5.3.1/?a=",
+            "https://cdn.jsdelivr.net/fontsource/fonts/x@5.3.1/#",
         ] {
             let json = details(&variant(400, "latin", base));
             assert_eq!(
                 fontsource_files(json.as_bytes()),
                 Err(TextError::Malformed),
                 "{base}"
+            );
+        }
+        for end in ["?a=b", "#a"] {
+            let json = details(&variant(400, "latin", CDN)).replace(".ttf", &format!(".ttf{end}"));
+            assert_eq!(
+                fontsource_files(json.as_bytes()),
+                Err(TextError::Malformed),
+                "{end}"
             );
         }
         let greek = details(&variant(400, "greek", CDN));
