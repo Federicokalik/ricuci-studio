@@ -22,7 +22,11 @@
 //! - [`MachineStore::session`] keeps everything in memory: tests and a
 //!   system without a data folder.
 
+mod storage;
+
 use ricuci_formats::Format;
+
+use storage::{Content, Place};
 
 /// Most machines in the store.
 pub const MAX_MACHINES: usize = 32;
@@ -92,7 +96,10 @@ pub struct MachineStore {
     machines: Vec<MachineProfile>,
     current: Option<u64>,
     loaded: bool,
-    session: bool,
+    place: Place,
+    /// The saved store does not read and could not be put aside yet: a save
+    /// would lose it.
+    unreadable: bool,
 }
 
 impl MachineStore {
@@ -104,14 +111,78 @@ impl MachineStore {
             machines,
             current,
             loaded: true,
-            session: true,
+            place: Place::Session,
+            unreadable: false,
         }
     }
 
     /// Loads the store on first use (module rules).
     pub fn ensure_loaded(&mut self) {
-        // W0 placeholder of the P8 contracts: slice I reads the file.
+        if self.loaded {
+            return;
+        }
         self.loaded = true;
+        self.place.resolve();
+        let saved = match self.place.read() {
+            Content::Nothing => return,
+            Content::Text(text) => storage::parse(&text),
+            Content::Unreadable => None,
+        };
+        match saved {
+            Some((machines, current)) => {
+                self.current = current
+                    .filter(|id| machines.iter().any(|m| m.id == *id))
+                    .or_else(|| machines.first().map(|m| m.id));
+                self.machines = machines;
+            }
+            None => self.unreadable = !self.place.set_aside(),
+        }
+    }
+
+    /// A store in the data folder `folder`.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn in_folder(folder: &std::path::Path) -> Self {
+        Self {
+            place: Place::in_folder(folder),
+            ..Self::default()
+        }
+    }
+
+    fn save(&mut self) -> Result<(), StoreError> {
+        if self.unreadable {
+            if !self.place.set_aside() {
+                return Err(StoreError::Write);
+            }
+            self.unreadable = false;
+        }
+        let text = storage::to_json(&self.machines, self.current).ok_or(StoreError::Write)?;
+        // A longer file would not load again. Only the hoops have no limit
+        // of their own.
+        if text.len() > MAX_STORE_BYTES {
+            return Err(StoreError::Invalid("hoops"));
+        }
+        if self.place.write(&text) {
+            Ok(())
+        } else {
+            Err(StoreError::Write)
+        }
+    }
+
+    /// Takes `machines` and `current` if they can be saved; otherwise the
+    /// store stays as it was, like the file.
+    fn commit(
+        &mut self,
+        machines: Vec<MachineProfile>,
+        current: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let old_machines = std::mem::replace(&mut self.machines, machines);
+        let old_current = std::mem::replace(&mut self.current, current);
+        let result = self.save();
+        if result.is_err() {
+            self.machines = old_machines;
+            self.current = old_current;
+        }
+        result
     }
 
     /// The machines, in the order the user added them.
@@ -127,33 +198,55 @@ impl MachineStore {
         self.machines.iter().find(|m| m.id == id)
     }
 
-    /// Chooses the machine with `id`.
+    /// Chooses the machine with `id` and saves the choice; when that fails
+    /// the choice holds until the app closes.
     pub fn set_current(&mut self, id: u64) {
-        if self.machines.iter().any(|m| m.id == id) {
+        if self.current != Some(id) && self.machines.iter().any(|m| m.id == id) {
             self.current = Some(id);
+            let _ = self.save();
         }
     }
 
     /// Adds `profile` (a new id) or replaces the one with its id, then saves.
+    /// The first machine becomes the current one. Take the id from
+    /// [`Self::new_id`] after [`Self::ensure_loaded`].
     ///
     /// # Errors
     ///
     /// [`StoreError`] for a full store, an invalid field or a failed write.
     pub fn upsert(&mut self, profile: MachineProfile) -> Result<(), StoreError> {
-        // W0 placeholder of the P8 contracts: slice I validates and saves.
-        let _ = (profile, self.session);
-        Err(StoreError::Write)
+        self.ensure_loaded();
+        storage::validate(&profile).map_err(StoreError::Invalid)?;
+        let id = profile.id;
+        let mut machines = self.machines.clone();
+        if let Some(old) = machines.iter_mut().find(|m| m.id == id) {
+            *old = profile;
+        } else if machines.len() >= MAX_MACHINES {
+            return Err(StoreError::TooMany);
+        } else {
+            machines.push(profile);
+        }
+        self.commit(machines, self.current.or(Some(id)))
     }
 
-    /// Removes the machine with `id`, then saves.
+    /// Removes the machine with `id`, then saves. The first of the others
+    /// becomes the current one when it was the current one.
     ///
     /// # Errors
     ///
     /// [`StoreError::Write`] for a failed write.
     pub fn remove(&mut self, id: u64) -> Result<(), StoreError> {
-        // W0 placeholder of the P8 contracts: slice I saves.
-        let _ = id;
-        Err(StoreError::Write)
+        self.ensure_loaded();
+        let mut machines = self.machines.clone();
+        machines.retain(|m| m.id != id);
+        if machines.len() == self.machines.len() {
+            return Ok(());
+        }
+        let current = self
+            .current
+            .filter(|c| *c != id)
+            .or_else(|| machines.first().map(|m| m.id));
+        self.commit(machines, current)
     }
 
     /// A fresh id for a new machine.
@@ -163,6 +256,9 @@ impl MachineStore {
             .iter()
             .map(|m| m.id)
             .max()
-            .map_or(1, |m| m + 1)
+            .map_or(1, |m| m.saturating_add(1))
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
