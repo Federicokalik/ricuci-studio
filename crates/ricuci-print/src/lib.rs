@@ -21,6 +21,12 @@
 //! - machine designs come in 0.1 mm with y down (ADR 0011); on paper the
 //!   design keeps its orientation, its origin on the needle centre.
 
+mod draw;
+mod metrics;
+mod pdf;
+mod placement;
+mod work;
+
 use ricuci_doc::MachineDesign;
 
 /// Points per millimetre: 72 / 25.4.
@@ -372,9 +378,7 @@ impl std::error::Error for PrintError {}
 ///
 /// [`PrintError::TooManyPages`] for a design divided in too many parts.
 pub fn work_sheet(input: &WorkSheetInput) -> Result<Sheet, PrintError> {
-    // W0 placeholder of the P8 contracts: slice R writes the body.
-    let _ = input;
-    Err(PrintError::NotImplemented)
+    work::layout(input)
 }
 
 /// The 1:1 placement print (ADR 0024, point 6), on several sheets when the
@@ -384,9 +388,7 @@ pub fn work_sheet(input: &WorkSheetInput) -> Result<Sheet, PrintError> {
 ///
 /// [`PrintError::TooManyPages`] when the content needs too many sheets.
 pub fn placement_sheet(input: &PlacementInput) -> Result<Sheet, PrintError> {
-    // W0 placeholder of the P8 contracts: slice R writes the body.
-    let _ = input;
-    Err(PrintError::NotImplemented)
+    placement::layout(input)
 }
 
 /// The PDF of `sheet` with `fonts` embedded (ADR 0024, points 2–4).
@@ -396,7 +398,5 @@ pub fn placement_sheet(input: &PlacementInput) -> Result<Sheet, PrintError> {
 /// [`PrintError`] for a font that cannot be read or a non-finite
 /// coordinate.
 pub fn to_pdf(sheet: &Sheet, fonts: &SheetFonts<'_>) -> Result<Vec<u8>, PrintError> {
-    // W0 placeholder of the P8 contracts: slice R writes the body.
-    let _ = (sheet, fonts);
-    Err(PrintError::NotImplemented)
+    pdf::write(sheet, fonts)
 }
