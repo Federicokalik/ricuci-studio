@@ -51,7 +51,7 @@ fn offsets(points: &[Vec2], closed: bool) -> Vec<Vec2> {
     result
 }
 
-fn push(model: &mut Vec<ModelPoint>, point: Vec2, tie: bool) {
+pub(crate) fn push(model: &mut Vec<ModelPoint>, point: Vec2, tie: bool) {
     model.push(ModelPoint {
         point,
         kind: Kind::Stitch,
@@ -59,68 +59,71 @@ fn push(model: &mut Vec<ModelPoint>, point: Vec2, tie: bool) {
     });
 }
 
-pub(crate) fn generate(path: &Path, params: &SatinParams) -> Result<Vec<StitchPoint>, StitchError> {
-    generate_with_lookup(path, params, true)
-}
-
-fn generate_with_lookup(
-    path: &Path,
-    params: &SatinParams,
-    linear: bool,
-) -> Result<Vec<StitchPoint>, StitchError> {
-    if !path.is_finite() {
-        return Err(StitchError::NonFinite);
-    }
-    for (name, value) in [("width", params.width), ("density", params.density)] {
-        if !value.is_finite() || value <= 0.0 {
-            return Err(StitchError::InvalidParameter { name });
-        }
-    }
-    if let Some(limit) = params.split_mm
-        && (!limit.is_finite() || limit <= 0.0)
-    {
-        return Err(StitchError::InvalidParameter { name: "split_mm" });
-    }
-    let vertices = flatten(path, 0.05).ok_or(StitchError::EmptyGeometry)?;
-    let mut points = Vec::new();
-    for v in vertices {
-        if points.last() != Some(&v.point) {
-            points.push(v.point);
-        }
-    }
-    if points.len() < 2 || polyline_length(&points) == 0.0 {
-        return Err(StitchError::EmptyGeometry);
-    }
-    if path.closed {
-        let (edge, entry) = ties::entry(&points).ok_or(StitchError::EmptyGeometry)?;
-        points =
-            ricuci_geom::rotate_closed(&points, edge, entry).ok_or(StitchError::EmptyGeometry)?;
-    }
-    let normals = offsets(&points, path.closed);
-    let direction = (points[1] - points[0])
-        .normalized()
-        .ok_or(StitchError::EmptyGeometry)?;
-    let inside = if path.closed && signed_area(&points) < 0.0 {
+/// Side of the inside of a closed column: 1 left, -1 right.
+fn inside_of(points: &[Vec2], closed: bool) -> f64 {
+    if closed && signed_area(points) < 0.0 {
         -1.0
     } else {
         1.0
-    };
-    let limit = params.width / 2.0 - 0.5;
-    let first_offset = if params.underlay && limit >= 0.0 {
-        inside * limit
-    } else {
-        0.0
-    };
-    let first = points[0] + normals[0] * first_offset;
-    let mut model = vec![ModelPoint {
-        point: first,
-        kind: Kind::Jump,
-        tie: false,
-    }];
-    push(&mut model, first, false);
-    for p in ties::start(first, direction, false) {
-        push(&mut model, p, true);
     }
+}
+
+/// Where the column along `points` starts: its first underlay run, or the
+/// path itself.
+pub(crate) fn first_point(points: &[Vec2], closed: bool, params: &SatinParams) -> Vec2 {
+    let limit = params.width / 2.0 - 0.5;
+    if params.underlay && limit >= 0.0 {
+        points[0] + offsets(points, closed)[0] * (inside_of(points, closed) * limit)
+    } else {
+        points[0]
+    }
+}
+
+/// Penetrations in the middle of a stitch from `from` to `to` longer than
+/// `limit`; the end points are not added.
+pub(crate) fn split(
+    model: &mut Vec<ModelPoint>,
+    from: Vec2,
+    to: Vec2,
+    limit: f64,
+) -> Result<(), StitchError> {
+    let length = from.distance(to);
+    if length > limit {
+        let count = (length / limit).ceil();
+        if !count.is_finite() || count > f64::from(crate::MAX_STITCHES) {
+            return Err(StitchError::TooLarge);
+        }
+        let count = count as usize;
+        if model.len().saturating_add(count) > crate::MAX_STITCHES as usize {
+            return Err(StitchError::TooLarge);
+        }
+        // The traversal direction reverses on successive crossings, so the
+        // same positive shift staggers their penetrations.
+        let slack = (limit / length - 1.0 / count as f64).max(0.0);
+        let shift = slack * 0.5;
+        for part in 1..count {
+            push(
+                model,
+                from.lerp(to, part as f64 / count as f64 + shift),
+                false,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Underlay and cover of the column along `points` (at least two, no
+/// repeated neighbours), after [`first_point`]; no ties.
+pub(crate) fn column(
+    model: &mut Vec<ModelPoint>,
+    points: &[Vec2],
+    closed: bool,
+    params: &SatinParams,
+    linear: bool,
+) -> Result<(), StitchError> {
+    let normals = offsets(points, closed);
+    let inside = inside_of(points, closed);
+    let limit = params.width / 2.0 - 0.5;
     if params.underlay && limit >= 0.0 {
         let mut offset = limit;
         while offset >= -limit {
@@ -130,19 +133,19 @@ fn generate_with_lookup(
                 .zip(&normals)
                 .map(|(p, n)| *p + *n * distance)
                 .collect();
-            if !path.closed && ((limit - offset) as usize) % 2 == 1 {
+            if !closed && ((limit - offset) as usize) % 2 == 1 {
                 lane.reverse();
             }
-            push(&mut model, lane[0], false);
+            push(model, lane[0], false);
             for w in lane.windows(2) {
                 for p in divide_segment(w[0], w[1], 2.0) {
-                    push(&mut model, p, false);
+                    push(model, p, false);
                 }
             }
             offset -= 1.0;
         }
     }
-    let total = polyline_length(&points);
+    let total = polyline_length(points);
     let mut corners = Vec::new();
     let mut distance = 0.0;
     for i in 1..points.len() - 1 {
@@ -200,36 +203,69 @@ fn generate_with_lookup(
             if let Some(limit) = params.split_mm.filter(|limit| *limit < params.width)
                 && let Some(from) = model.last().map(|point| point.point)
             {
-                let length = from.distance(p);
-                if length > limit {
-                    let count = (length / limit).ceil();
-                    if !count.is_finite() || count > f64::from(crate::MAX_STITCHES) {
-                        return Err(StitchError::TooLarge);
-                    }
-                    let count = count as usize;
-                    if model.len().saturating_add(count) > crate::MAX_STITCHES as usize {
-                        return Err(StitchError::TooLarge);
-                    }
-                    // The traversal direction reverses on successive crossings,
-                    // so the same positive shift staggers their penetrations.
-                    let slack = (limit / length - 1.0 / count as f64).max(0.0);
-                    let shift = slack * 0.5;
-                    for part in 1..count {
-                        push(
-                            &mut model,
-                            from.lerp(p, part as f64 / count as f64 + shift),
-                            false,
-                        );
-                    }
-                }
+                split(model, from, p, limit)?;
             }
-            push(&mut model, p, false);
+            push(model, p, false);
             if inner && !half {
                 previous_inner = Some(p);
             }
         }
         index += 1;
     }
+    Ok(())
+}
+
+pub(crate) fn generate(path: &Path, params: &SatinParams) -> Result<Vec<StitchPoint>, StitchError> {
+    generate_with_lookup(path, params, true)
+}
+
+fn generate_with_lookup(
+    path: &Path,
+    params: &SatinParams,
+    linear: bool,
+) -> Result<Vec<StitchPoint>, StitchError> {
+    if !path.is_finite() {
+        return Err(StitchError::NonFinite);
+    }
+    for (name, value) in [("width", params.width), ("density", params.density)] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(StitchError::InvalidParameter { name });
+        }
+    }
+    if let Some(limit) = params.split_mm
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return Err(StitchError::InvalidParameter { name: "split_mm" });
+    }
+    let vertices = flatten(path, 0.05).ok_or(StitchError::EmptyGeometry)?;
+    let mut points = Vec::new();
+    for v in vertices {
+        if points.last() != Some(&v.point) {
+            points.push(v.point);
+        }
+    }
+    if points.len() < 2 || polyline_length(&points) == 0.0 {
+        return Err(StitchError::EmptyGeometry);
+    }
+    if path.closed {
+        let (edge, entry) = ties::entry(&points).ok_or(StitchError::EmptyGeometry)?;
+        points =
+            ricuci_geom::rotate_closed(&points, edge, entry).ok_or(StitchError::EmptyGeometry)?;
+    }
+    let first = first_point(&points, path.closed, params);
+    let direction = (points[1] - points[0])
+        .normalized()
+        .ok_or(StitchError::EmptyGeometry)?;
+    let mut model = vec![ModelPoint {
+        point: first,
+        kind: Kind::Jump,
+        tie: false,
+    }];
+    push(&mut model, first, false);
+    for p in ties::start(first, direction, false) {
+        push(&mut model, p, true);
+    }
+    column(&mut model, &points, path.closed, params, linear)?;
     let last = model.last().ok_or(StitchError::EmptyGeometry)?.point;
     let end_direction = model
         .iter()

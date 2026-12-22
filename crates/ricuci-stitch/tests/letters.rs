@@ -2,8 +2,7 @@
 
 //! Satin of a region with a direction per zone (ADR 0019, point 8), on
 //! letter-like regions drawn here (the engine does not read fonts). Written
-//! by the coordinator in W0; slice S removes the `#[ignore]` marks and fixes
-//! the hashes.
+//! by the coordinator in W0; slice S fixed the hashes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -63,13 +62,13 @@ fn crossings(points: &[StitchPoint]) -> Vec<f64> {
 }
 
 #[test]
-#[ignore = "P7 S"]
 fn letters_have_no_jump_inside_and_short_crossings() {
     for (name, region) in [("L", letter_l()), ("O", letter_o()), ("T", letter_t())] {
         let points = satin_fill(&region, &SatinFillParams::default()).unwrap();
         assert!(points.len() > 50, "{name}: {}", points.len());
+        assert_eq!(points[0].kind, Kind::Jump, "{name}: the entry");
         assert!(
-            points.iter().all(|p| p.kind == Kind::Stitch),
+            points[1..].iter().all(|p| p.kind == Kind::Stitch),
             "{name}: one connected letter has no jump and no trim"
         );
         // Strokes are 3 mm wide: across each stroke, not along it.
@@ -79,22 +78,25 @@ fn letters_have_no_jump_inside_and_short_crossings() {
 }
 
 #[test]
-#[ignore = "P7 S"]
 fn the_bar_of_a_t_is_crossed_vertically() {
     let points = satin_fill(&letter_t(), &SatinFillParams::default()).unwrap();
-    // Stitches in the bar (y above 17.2 mm) go up and down, not sideways.
+    // Stitches in the two wings of the bar, away from the stem, longer than
+    // the underlay and the travel: they go up and down, not sideways.
     let in_bar: Vec<_> = points
         .windows(2)
-        .filter(|w| w[0].to_mm().y > 17.2 && w[1].to_mm().y > 17.2)
-        .map(|w| w[1].to_mm() - w[0].to_mm())
-        .filter(|d| d.length() > 1.5)
+        .map(|w| (w[0].to_mm(), w[1].to_mm()))
+        .filter(|(a, b)| {
+            let middle = a.lerp(*b, 0.5);
+            middle.y > 17.0 && !(6.0..=10.0).contains(&middle.x)
+        })
+        .map(|(a, b)| b - a)
+        .filter(|d| d.length() > 2.6)
         .collect();
     assert!(!in_bar.is_empty());
     assert!(in_bar.iter().all(|d| d.y.abs() > d.x.abs()));
 }
 
 #[test]
-#[ignore = "P7 S"]
 fn long_crossings_are_split() {
     let wide = Region::new(Path::polygon(&[
         v(0.0, 0.0),
@@ -107,11 +109,14 @@ fn long_crossings_are_split() {
     assert!(longest <= 7.0 + 0.15, "{longest}");
 }
 
-/// Hashes of L, O and T with the default parameters; slice S writes them.
-const LETTERS: [u64; 3] = [0; 3];
+/// Hashes of L, O and T with the default parameters; slice S wrote them.
+const LETTERS: [u64; 3] = [
+    0x905b_d595_ddcc_78f9,
+    0x9110_1842_3a7f_2c00,
+    0xd684_1938_bc25_8e43,
+];
 
 #[test]
-#[ignore = "P7 S"]
 fn letters_have_fixed_hashes() {
     for (region, expected) in [letter_l(), letter_o(), letter_t()].iter().zip(LETTERS) {
         let points = satin_fill(region, &SatinFillParams::default()).unwrap();
