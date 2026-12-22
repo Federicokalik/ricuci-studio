@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton};
 use egui_kittest::Harness;
@@ -22,8 +23,9 @@ use ricuci_app::fonts_online::http::{FetchRequest, Fetcher, Reply};
 use ricuci_app::i18n::{tr, tr_args};
 use ricuci_app::{RicuciApp, StartOptions};
 use ricuci_doc::{
-    BuiltinFont, Command, CommandKind, FontDigest, FontRef, Object, ObjectBody, ObjectId,
-    Placement, SatinFillParams, StitchSpec, TextLayout, TextObject, TextSpec, TextStitch, Vec2,
+    BuiltinFont, Command, CommandKind, FillParams, FontDigest, FontRef, Node, NodeKind, Object,
+    ObjectBody, ObjectId, Placement, SatinFillParams, Shape, StitchKind, StitchSpec, TextLayout,
+    TextObject, TextSpec, TextStitch, Vec2,
 };
 use ricuci_text::catalog::SourceId;
 
@@ -564,4 +566,298 @@ fn double_click_on_an_inserted_text_opens_the_page_with_its_values() {
     harness.get_by_label(tr("lettering.apply"));
     let field = harness.get_by_label(tr("lettering.text_field"));
     assert_eq!(field.value().as_deref(), Some("I"));
+}
+
+// ---------------------------------------------------------------------------
+// Time of the interface with heavy drawings (ADR 0018). The inputs are smaller
+// in debug and the times are checked in release only.
+
+const RELEASE: bool = cfg!(not(debug_assertions));
+/// A still frame, milliseconds.
+const STILL_MS: f64 = 16.0;
+
+/// Milliseconds of one frame: the interface, and its tessellation.
+fn frame_ms(harness: &mut Harness<'static, RicuciApp>) -> [f64; 2] {
+    let start = Instant::now();
+    harness.step();
+    let interface = start.elapsed().as_secs_f64() * 1e3;
+    let output = harness.output();
+    let (shapes, scale) = (output.shapes.clone(), output.pixels_per_point);
+    let start = Instant::now();
+    let primitives = harness.ctx.tessellate(shapes, scale);
+    let tessellation = start.elapsed().as_secs_f64() * 1e3;
+    assert!(!primitives.is_empty());
+    [interface, tessellation]
+}
+
+/// The best of a few still frames: other tests run at the same time.
+fn still_ms(harness: &mut Harness<'static, RicuciApp>, name: &str) -> f64 {
+    let mut best = [f64::MAX; 2];
+    for _ in 0..8 {
+        let frame = frame_ms(harness);
+        if frame[0] + frame[1] < best[0] + best[1] {
+            best = frame;
+        }
+    }
+    println!("{name}: {:.1} + {:.1} ms", best[0], best[1]);
+    best[0] + best[1]
+}
+
+fn check_ms(name: &str, ms: f64, limit: f64) {
+    if RELEASE {
+        assert!(ms < limit, "{name}: {ms:.1} ms, limit {limit} ms");
+    }
+}
+
+fn pangram(letters: usize) -> String {
+    "Quelvituperabilexenofobozelanteassaggiailwhisky"
+        .chars()
+        .cycle()
+        .take(letters)
+        .collect()
+}
+
+fn plain_text(
+    id: ObjectId,
+    text: String,
+    font: BuiltinFont,
+    height_mm: f64,
+    stitch: TextStitch,
+    origin: Vec2,
+) -> Object {
+    let mut object = text_object(
+        id,
+        "",
+        Placement {
+            origin,
+            angle_deg: 0.0,
+        },
+    );
+    if let ObjectBody::Text(body) = &mut object.body {
+        body.spec.text = text;
+        body.spec.font = FontRef::Builtin(font);
+        body.spec.height_mm = height_mm;
+        body.spec.layout = TextLayout::Line { curvature: 0.0 };
+        body.stitch = stitch;
+    }
+    object
+}
+
+/// `texts` texts of `letters` letters, in one step.
+fn add_many_texts(
+    harness: &mut Harness<'static, RicuciApp>,
+    texts: usize,
+    letters: usize,
+    height_mm: f64,
+) -> Vec<ObjectId> {
+    let ids = harness.state().editor().document().new_ids(texts);
+    let objects = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            plain_text(
+                id,
+                pangram(letters),
+                BuiltinFont::Pacifico,
+                height_mm,
+                TextStitch::Satin(SatinFillParams::default()),
+                Vec2::new(0.0, (i % 20) as f64 * 9.0 - 90.0),
+            )
+        })
+        .collect();
+    let editor = harness.state_mut().editor_mut();
+    editor
+        .execute(Command::AddObjects { index: 0, objects })
+        .unwrap();
+    editor.refresh();
+    ids
+}
+
+#[test]
+fn many_texts_with_errors_draw_within_a_frame() {
+    let mut harness = harness();
+    let (texts, letters) = if RELEASE { (200, 200) } else { (12, 20) };
+    let ids = add_many_texts(&mut harness, texts, letters, 12.0);
+    let errors = ids
+        .iter()
+        .filter(|&&id| harness.state().editor().stitch_error(id).is_some())
+        .count();
+    println!("{errors} texts with an error");
+    harness.step();
+    let still = still_ms(&mut harness, "editor, still");
+    harness.state_mut().editor_mut().set_selection(ids);
+    let first: f64 = frame_ms(&mut harness).iter().sum();
+    println!("editor, first frame with everything selected: {first:.1} ms");
+    let selected = still_ms(&mut harness, "editor, everything selected");
+    for _ in 0..12 {
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Minus);
+        harness.run();
+    }
+    println!("zoom {} %", harness.state().zoom_percent());
+    let far = still_ms(&mut harness, "editor, everything selected, zoom out");
+    check_ms("editor, zoom out", far, STILL_MS);
+    check_ms("editor, still", still, STILL_MS);
+    check_ms("editor, everything selected", selected, STILL_MS);
+    if RELEASE {
+        assert!(errors > 0);
+    }
+}
+
+#[test]
+fn a_heavy_preview_is_drawn_within_a_frame() {
+    let mut harness = harness();
+    let (letters, height) = if RELEASE { (70, 50.0) } else { (4, 12.0) };
+    let id = harness.state().editor().document().new_ids(1)[0];
+    let object = plain_text(
+        id,
+        pangram(letters),
+        BuiltinFont::BebasNeue,
+        height,
+        // As dense as a file can ask for: 877 000 points in release.
+        TextStitch::Fill(FillParams {
+            density: 9.0,
+            pitch: 0.65,
+            ..FillParams::default()
+        }),
+        Vec2::ZERO,
+    );
+    harness.state_mut().editor_mut().add_object(object).unwrap();
+    harness.state_mut().editor_mut().set_selection(vec![id]);
+    harness.run();
+    println!(
+        "{} stitches",
+        harness.state().editor().mesh().stats.stitches
+    );
+    open_with_key(&mut harness);
+    let still = still_ms(&mut harness, "Lettering, still");
+    check_ms("Lettering, still", still, STILL_MS);
+}
+
+#[test]
+fn a_key_in_a_long_text_is_quick() {
+    let bootstrap = egui::Context::default();
+    let app = RicuciApp::new(&bootstrap, StartOptions::default(), None);
+    // The frames of a real screen: the keys come faster than the pause.
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .with_max_steps(200)
+        .with_step_dt(1.0 / 60.0)
+        .with_context_setup(RicuciApp::install)
+        .build_ui_state(|ui, app: &mut RicuciApp| app.show(ui), app);
+    harness.run();
+    let letters = if RELEASE { 199 } else { 20 };
+    let id = harness.state().editor().document().new_ids(1)[0];
+    let object = plain_text(
+        id,
+        pangram(letters),
+        BuiltinFont::Pacifico,
+        9.0,
+        TextStitch::Satin(SatinFillParams::default()),
+        Vec2::ZERO,
+    );
+    harness.state_mut().editor_mut().add_object(object).unwrap();
+    harness.state_mut().editor_mut().set_selection(vec![id]);
+    harness.run();
+    open_with_key(&mut harness);
+    harness.get_by_label(tr("lettering.text_field")).focus();
+    harness.run();
+    let mut best = f64::MAX;
+    for key in ["a", "", "b", ""] {
+        if key.is_empty() {
+            harness.key_press(Key::Backspace);
+        } else {
+            harness
+                .get_by_label(tr("lettering.text_field"))
+                .type_text(key);
+        }
+        let frame = frame_ms(&mut harness);
+        println!("Lettering, a key: {:.1} + {:.1} ms", frame[0], frame[1]);
+        best = best.min(frame[0] + frame[1]);
+    }
+    check_ms("Lettering, a key", best, 30.0);
+
+    // The stitches follow the pause, and then nothing is left to do.
+    let slowest = (0..20)
+        .map(|_| frame_ms(&mut harness).iter().sum::<f64>())
+        .fold(0.0, f64::max);
+    println!("Lettering, the stitches after the pause: {slowest:.1} ms");
+    let still = still_ms(&mut harness, "Lettering, after the pause");
+    check_ms("Lettering, after the pause", still, STILL_MS);
+}
+
+#[test]
+fn inserting_in_a_document_with_many_texts_is_quick() {
+    let mut harness = harness();
+    let texts = if RELEASE { 200 } else { 10 };
+    let _ = add_many_texts(&mut harness, texts, 20, 6.0);
+    for monogram in [false, true] {
+        harness.state_mut().editor_mut().clear_selection();
+        harness.run();
+        open_with_key(&mut harness);
+        if monogram {
+            harness.get_by_label(tr("lettering.tab_monogram")).click();
+            harness.run();
+        }
+        let before = harness.state().editor().document().objects.len();
+        harness.get_by_label(tr("lettering.insert")).click();
+        let frame = frame_ms(&mut harness);
+        println!(
+            "insert (monogram: {monogram}): {:.1} + {:.1} ms",
+            frame[0], frame[1]
+        );
+        harness.run();
+        let added = harness.state().editor().document().objects.len() - before;
+        assert_eq!(added, if monogram { 2 } else { 1 });
+        check_ms("insert", frame[0] + frame[1], 100.0);
+        assert_eq!(
+            harness.state_mut().editor_mut().undo(),
+            Some(CommandKind::Add)
+        );
+        assert_eq!(harness.state().editor().document().objects.len(), before);
+    }
+}
+
+#[test]
+fn heavy_shapes_draw_within_a_frame() {
+    let (shapes, nodes) = if RELEASE { (39, 5_000) } else { (2, 100) };
+    let mut harness = harness();
+    let ids = harness.state().editor().document().new_ids(shapes);
+    let objects = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let at = Vec2::new((i % 100) as f64 - 50.0, (i / 100) as f64 - 45.0);
+            let nodes = (0..nodes)
+                .map(|n| {
+                    let angle = n as f64 / nodes as f64 * std::f64::consts::TAU;
+                    let radius = if n % 2 == 0 { 36.0 } else { 28.0 };
+                    Node::new(
+                        at + Vec2::new(angle.cos() * radius, angle.sin() * radius),
+                        NodeKind::Auto,
+                    )
+                })
+                .collect();
+            Object {
+                id,
+                name: format!("forma {i}"),
+                thread: None,
+                body: ObjectBody::shape(
+                    Shape {
+                        nodes,
+                        closed: true,
+                    },
+                    StitchSpec::default_for(StitchKind::Running),
+                ),
+            }
+        })
+        .collect();
+    let editor = harness.state_mut().editor_mut();
+    editor
+        .execute(Command::AddObjects { index: 0, objects })
+        .unwrap();
+    harness.run();
+    harness.key_press(Key::Num3);
+    harness.run();
+    let outlines = still_ms(&mut harness, "outlines of heavy shapes");
+    check_ms("outlines of heavy shapes", outlines, STILL_MS);
 }

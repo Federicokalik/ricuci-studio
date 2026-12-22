@@ -3,11 +3,22 @@
 //! Guided appliqué (ADR 0020, mockup `Applique.dc.html`): shape (the selected
 //! closed shape or a preset), method, border, width, fabric preview, automatic
 //! stops, the passes step by step, cut shape export.
+//!
+//! The work of a frame follows the rules of [`super::lettering`]: the preview
+//! is made once per change and waits for a pause while the width of a heavy
+//! border moves; the fabric and the stitches are one mesh ([`Drawn`]), made
+//! again only when what it shows changes; the state keeps what is heavy
+//! behind an [`Arc`].
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::epaint::Tessellator;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Key, Layout, Margin,
-    Modifiers, Painter, Pos2, Rect, Response, RichText, Role, Sense, Shape as EguiShape, Stroke,
-    StrokeKind, Ui, Vec2 as ScreenVec2, WidgetInfo,
+    Mesh, Modifiers, Painter, Pos2, Rect, Response, RichText, Role, Sense, Shape as EguiShape,
+    Stroke, StrokeKind, Ui, Vec2 as ScreenVec2, WidgetInfo,
 };
 use ricuci_doc::machine::Command as MachineCommand;
 use ricuci_doc::text::glyph_shapes;
@@ -24,6 +35,9 @@ use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
 use crate::pages::Page;
+use crate::pages::lettering::{
+    HEAVY_STITCHES, PAUSE_S, PreviewMap, ScreenLines, stroke_lines, thin_lines,
+};
 use crate::panels::{check, widgets};
 use crate::theme::{self, Palette};
 
@@ -34,6 +48,10 @@ const BORDER_MIN_MM: f64 = 1.0;
 const BORDER_MAX_MM: f64 = 6.0;
 const BORDER_STEP_MM: f64 = 0.5;
 const STITCHES_PER_MINUTE: f64 = 700.0;
+/// Largest number of segments one pass keeps on the screen.
+const MAX_PASS_SEGMENTS: usize = 25_000;
+/// Largest number of dashes of the outline of the shape; past it, solid.
+const MAX_DASHES: f32 = 4_000.0;
 
 fn state_id() -> egui::Id {
     egui::Id::unique("ricuci_applique_state")
@@ -112,6 +130,24 @@ struct Preview {
     bounds_mm: Option<Bounds>,
 }
 
+/// What the mesh of the hoop was made from, besides the preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DrawnKey {
+    map: PreviewMap,
+    pixels_per_point: f32,
+    step: usize,
+    fabric: Fabric,
+    /// The colours of the palette it uses.
+    colors: [Color32; 4],
+}
+
+/// The shape, the fabric and the stitches of a step on the screen.
+#[derive(Clone, Debug)]
+struct Drawn {
+    key: DrawnKey,
+    mesh: Arc<Mesh>,
+}
+
 /// Persistent state of the page between frames.
 #[derive(Clone, Debug)]
 struct State {
@@ -126,7 +162,14 @@ struct State {
     stops: bool,
     step: usize,
     dirty: bool,
-    preview: Preview,
+    /// Time of the last change of the border width that the preview has not
+    /// followed yet.
+    pending: Option<f64>,
+    preview: Arc<Preview>,
+    drawn: Option<Drawn>,
+    /// The stitches of the preview thinned to the screen, by pass, and where
+    /// they go.
+    thinned: Option<(PreviewMap, f32, Arc<Vec<ScreenLines>>)>,
 }
 
 impl State {
@@ -149,7 +192,10 @@ impl State {
             stops: true,
             step: 0,
             dirty: true,
-            preview: Preview::default(),
+            pending: None,
+            preview: Arc::default(),
+            drawn: None,
+            thinned: None,
         };
         state.rebuild();
         state
@@ -159,8 +205,34 @@ impl State {
         let preview = build_preview(self);
         let max = preview.steps.len().saturating_sub(1);
         self.step = self.step.min(max);
-        self.preview = preview;
+        self.preview = Arc::new(preview);
+        self.drawn = None;
+        self.thinned = None;
         self.dirty = false;
+        self.pending = None;
+    }
+
+    /// Makes the preview follow the changes; a new border width on a heavy
+    /// preview waits for a pause.
+    fn sync(&mut self, ctx: &egui::Context) {
+        let wait = self
+            .pending
+            .map(|since| since + PAUSE_S - ctx.input(|input| input.time));
+        match wait {
+            Some(wait) if wait > 0.0 && !self.dirty => {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait));
+            }
+            Some(_) => self.rebuild(),
+            None if self.dirty || self.preview.steps.is_empty() => self.rebuild(),
+            None => {}
+        }
+    }
+
+    /// Makes the preview now if a change is waiting: before it is used.
+    fn settle(&mut self) {
+        if self.dirty || self.pending.is_some() {
+            self.rebuild();
+        }
     }
 }
 
@@ -529,9 +601,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         state = State::fresh(app.editor());
     }
     state.last_frame = frame;
-    if state.dirty || state.preview.steps.is_empty() {
-        state.rebuild();
-    }
+    state.sync(&ctx);
 
     let mut header_action = None;
     egui::Panel::top("applique_header")
@@ -563,9 +633,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
                 .show(ui, |ui| left_contents(ui, &mut state, palette));
         });
 
-    if state.dirty {
-        state.rebuild();
-    }
+    state.sync(&ctx);
 
     egui::Panel::right("applique_right")
         .exact_size(RIGHT_WIDTH)
@@ -608,6 +676,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         ctx.data_mut(|data| data.remove::<State>(id));
         app.page = Page::Editor;
         return;
+    }
+    if export || insert {
+        state.settle();
     }
     if export
         && state.preview.valid
@@ -837,7 +908,11 @@ fn left_contents(ui: &mut Ui, state: &mut State, p: &Palette) {
     if slider.changed() {
         let snapped = (state.border_width / BORDER_STEP_MM).round() * BORDER_STEP_MM;
         state.border_width = snapped.clamp(BORDER_MIN_MM, BORDER_MAX_MM);
-        state.dirty = true;
+        if state.preview.total_stitches > HEAVY_STITCHES {
+            state.pending = Some(ui.input(|input| input.time));
+        } else {
+            state.dirty = true;
+        }
     }
 
     ui.add_space(6.0);
@@ -1197,6 +1272,64 @@ fn step_row(
     response.accessible_name(row_name)
 }
 
+/// The outline of the shape, the fabric and the stitches of the step of
+/// `key`, as one mesh.
+fn step_mesh(ctx: &egui::Context, state: &mut State, key: &DrawnKey, p: &Palette) -> Mesh {
+    let preview = Arc::clone(&state.preview);
+    let mut mesh = Mesh::default();
+    let Some(step_out) = preview.steps.get(key.step) else {
+        return mesh;
+    };
+    let kind = step_out.kind;
+    let map = &key.map;
+    let mut layer = Layer::new(key.pixels_per_point);
+    let rings_screen: Vec<Vec<Pos2>> = preview
+        .rings
+        .iter()
+        .map(|ring| ring.iter().map(|&v| map.to_screen(v)).collect())
+        .collect();
+    paint_placeholder(&mut layer, &rings_screen, p);
+
+    let show_loose = state.method == AppliqueMethod::TrimInHoop
+        && matches!(kind, StepKind::Lay | StepKind::Tack);
+    let show_trimmed = match state.method {
+        AppliqueMethod::TrimInHoop => matches!(kind, StepKind::Trim | StepKind::Border),
+        AppliqueMethod::PreCut => matches!(kind, StepKind::Lay | StepKind::Tack | StepKind::Border),
+    };
+    if preview.valid && !rings_screen.is_empty() {
+        if show_loose {
+            paint_loose_fabric(&mut layer, map, preview.bounds_mm, key.fabric, p);
+        } else if show_trimmed {
+            paint_trimmed_fabric(&mut layer, &rings_screen, key.fabric, map.scale);
+        }
+    }
+    layer.finish(ctx, &mut mesh);
+
+    if preview.valid {
+        let passes = match &state.thinned {
+            Some((at, scale, passes)) if at == map && *scale == key.pixels_per_point => {
+                Arc::clone(passes)
+            }
+            _ => {
+                let passes: Arc<Vec<ScreenLines>> = Arc::new(
+                    preview
+                        .passes
+                        .iter()
+                        .map(|pass| {
+                            let lines = pass.lines.iter().map(Vec::as_slice);
+                            thin_lines(lines, *map, key.pixels_per_point, MAX_PASS_SEGMENTS)
+                        })
+                        .collect(),
+                );
+                state.thinned = Some((*map, key.pixels_per_point, Arc::clone(&passes)));
+                passes
+            }
+        };
+        paint_stitches(ctx, &preview, &passes, key, step_out.pass, p, &mut mesh);
+    }
+    mesh
+}
+
 fn center_contents(ui: &mut Ui, state: &mut State, p: &Palette) {
     let rect = ui.available_rect_before_wrap();
     let total_steps = state.preview.steps.len();
@@ -1239,31 +1372,25 @@ fn center_contents(ui: &mut Ui, state: &mut State, p: &Palette) {
     );
 
     let map = preview_map(hoop_rect, state.preview.bounds_mm);
-    let rings_screen: Vec<Vec<Pos2>> = state
-        .preview
-        .rings
-        .iter()
-        .map(|ring| ring.iter().map(|&v| map.to_screen(v)).collect())
-        .collect();
-    paint_placeholder(&painter, &rings_screen, p);
-
-    let show_loose = state.method == AppliqueMethod::TrimInHoop
-        && matches!(kind, StepKind::Lay | StepKind::Tack);
-    let show_trimmed = match state.method {
-        AppliqueMethod::TrimInHoop => matches!(kind, StepKind::Trim | StepKind::Border),
-        AppliqueMethod::PreCut => matches!(kind, StepKind::Lay | StepKind::Tack | StepKind::Border),
+    let key = DrawnKey {
+        map,
+        pixels_per_point: painter.pixels_per_point(),
+        step,
+        fabric: state.fabric,
+        colors: [p.acc, p.ink, p.ink2, p.ink3],
     };
-    if state.preview.valid && !rings_screen.is_empty() {
-        if show_loose {
-            paint_loose_fabric(&painter, &map, state.preview.bounds_mm, state.fabric, p);
-        } else if show_trimmed {
-            paint_trimmed_fabric(&painter, &rings_screen, state.fabric, map.scale);
+    let mesh = match &state.drawn {
+        Some(drawn) if drawn.key == key => Arc::clone(&drawn.mesh),
+        _ => {
+            let mesh = Arc::new(step_mesh(ui.ctx(), state, &key, p));
+            state.drawn = Some(Drawn {
+                key,
+                mesh: Arc::clone(&mesh),
+            });
+            mesh
         }
-    }
-
-    if state.preview.valid {
-        paint_stitches(&painter, &map, &state.preview, step, step_out.pass, p);
-    }
+    };
+    painter.add(EguiShape::Mesh(mesh));
     if state.method == AppliqueMethod::TrimInHoop && kind == StepKind::Trim {
         paint_scissors(
             &painter,
@@ -1445,22 +1572,6 @@ fn paint_hoop_grid(painter: &Painter, rect: Rect, p: &Palette) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PreviewMap {
-    center: Pos2,
-    mid: Vec2,
-    scale: f32,
-}
-
-impl PreviewMap {
-    fn to_screen(self, point: Vec2) -> Pos2 {
-        Pos2::new(
-            self.center.x + (point.x - self.mid.x) as f32 * self.scale,
-            self.center.y - (point.y - self.mid.y) as f32 * self.scale,
-        )
-    }
-}
-
 fn preview_map(hoop: Rect, bounds: Option<Bounds>) -> PreviewMap {
     let Some(bounds) = bounds else {
         return PreviewMap {
@@ -1482,7 +1593,8 @@ fn preview_map(hoop: Rect, bounds: Option<Bounds>) -> PreviewMap {
     }
 }
 
-fn paint_placeholder(painter: &Painter, rings: &[Vec<Pos2>], p: &Palette) {
+fn paint_placeholder(painter: &mut Layer, rings: &[Vec<Pos2>], p: &Palette) {
+    let mut dashes = 0.0_f32;
     for ring in rings {
         if ring.len() < 2 {
             continue;
@@ -1491,7 +1603,14 @@ fn paint_placeholder(painter: &Painter, rings: &[Vec<Pos2>], p: &Palette) {
         if let Some(first) = ring.first() {
             path.push(*first);
         }
-        for shape in EguiShape::dashed_line(&path, Stroke::new(1.4, p.ink3), 4.0, 3.0) {
+        let stroke = Stroke::new(1.4, p.ink3);
+        let length: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
+        dashes += length / 7.0;
+        if dashes > MAX_DASHES {
+            painter.add(EguiShape::line(path, stroke));
+            continue;
+        }
+        for shape in EguiShape::dashed_line(&path, stroke, 4.0, 3.0) {
             painter.add(shape);
         }
     }
@@ -1517,43 +1636,137 @@ fn paint_scissors(painter: &Painter, center: Pos2, color: Color32) {
     painter.circle_filled(up, 1.5, color);
 }
 
+/// Adds the stitches of every pass to `mesh`: the passes up to the step, the
+/// current one in evidence, the others faint. `passes` are their lines,
+/// thinned to the screen.
 fn paint_stitches(
-    painter: &Painter,
-    map: &PreviewMap,
+    ctx: &egui::Context,
     preview: &Preview,
-    step: usize,
+    passes: &[ScreenLines],
+    key: &DrawnKey,
     current_pass: Option<usize>,
     p: &Palette,
+    mesh: &mut Mesh,
 ) {
-    for (index, pass) in preview.passes.iter().enumerate() {
+    let mut dots = Layer::new(key.pixels_per_point);
+    for (index, (pass, lines)) in preview.passes.iter().zip(passes).enumerate() {
         let reached = preview
             .steps
             .iter()
             .position(|out| out.pass == Some(index))
-            .is_some_and(|at| at <= step);
-        let current = current_pass == Some(index);
+            .is_some_and(|at| at <= key.step);
+        // A stitch on its own is a dot, at most one in each point of screen.
+        let mut seen = std::collections::HashSet::new();
         for line in &pass.lines {
-            if line.len() < 2 {
-                if let Some(&point) = line.first() {
-                    painter.circle_filled(map.to_screen(point), 1.5, p.ink2);
+            if let [point] = line.as_slice() {
+                let pos = key.map.to_screen(*point);
+                if seen.insert((pos.x.round() as i32, pos.y.round() as i32)) {
+                    dots.circle_filled(pos, 1.5, p.ink2);
                 }
-                continue;
-            }
-            let points: Vec<Pos2> = line.iter().map(|&point| map.to_screen(point)).collect();
-            if current {
-                let halo = Color32::from_rgba_unmultiplied(p.acc.r(), p.acc.g(), p.acc.b(), 55);
-                painter.add(EguiShape::line(points.clone(), Stroke::new(4.0, halo)));
-                painter.add(EguiShape::line(points, Stroke::new(1.7, p.acc)));
-            } else if reached {
-                let color =
-                    Color32::from_rgba_unmultiplied(p.ink2.r(), p.ink2.g(), p.ink2.b(), 225);
-                painter.add(EguiShape::line(points, Stroke::new(1.1, color)));
-            } else {
-                let color =
-                    Color32::from_rgba_unmultiplied(p.ink3.r(), p.ink3.g(), p.ink3.b(), 110);
-                painter.add(EguiShape::line(points, Stroke::new(0.8, color)));
             }
         }
+        let faded = |color: Color32, alpha: u8| {
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+        };
+        if current_pass == Some(index) {
+            let halo = Stroke::new(4.0, faded(p.acc, 55));
+            stroke_lines(ctx, lines, Some(halo), Stroke::new(1.7, p.acc), mesh);
+        } else if reached {
+            stroke_lines(ctx, lines, None, Stroke::new(1.1, faded(p.ink2, 225)), mesh);
+        } else {
+            stroke_lines(ctx, lines, None, Stroke::new(0.8, faded(p.ink3, 110)), mesh);
+        }
+    }
+    dots.finish(ctx, mesh);
+}
+
+/// Shapes to turn into a mesh, with the calls of a painter.
+struct Layer {
+    shapes: Vec<EguiShape>,
+    pixels_per_point: f32,
+}
+
+impl Layer {
+    const fn new(pixels_per_point: f32) -> Self {
+        Self {
+            shapes: Vec::new(),
+            pixels_per_point,
+        }
+    }
+
+    fn add(&mut self, shape: EguiShape) {
+        self.shapes.push(shape);
+    }
+
+    fn rect_filled(&mut self, rect: Rect, color: Color32) {
+        self.add(EguiShape::rect_filled(rect, 0, color));
+    }
+
+    fn circle_filled(&mut self, center: Pos2, radius: f32, color: Color32) {
+        self.add(EguiShape::circle_filled(center, radius, color));
+    }
+
+    fn line_segment(&mut self, points: [Pos2; 2], stroke: Stroke) {
+        self.add(EguiShape::line_segment(points, stroke));
+    }
+
+    /// Adds the shapes to `mesh`, as egui would draw them.
+    fn finish(self, ctx: &egui::Context, mesh: &mut Mesh) {
+        let options = ctx.tessellation_options(|options| *options);
+        // No text and no prepared discs: nothing reads the font texture.
+        let mut tessellator = Tessellator::new(self.pixels_per_point, options, [1, 1], Vec::new());
+        for shape in self.shapes {
+            tessellator.tessellate_shape(shape, mesh);
+        }
+    }
+}
+
+/// The places where the horizontal lines cross some rings, kept by line: the
+/// patterns of the fabric ask for many points on a few lines.
+struct Crossings<'a> {
+    rings: &'a [Vec<Pos2>],
+    lines: HashMap<u32, Vec<f32>>,
+}
+
+impl<'a> Crossings<'a> {
+    fn new(rings: &'a [Vec<Pos2>]) -> Self {
+        Self {
+            rings,
+            lines: HashMap::new(),
+        }
+    }
+
+    /// The crossings of the line at `y`, in order.
+    fn at(&mut self, y: f32) -> &[f32] {
+        let rings = self.rings;
+        self.lines.entry(y.to_bits()).or_insert_with(|| {
+            let mut xs = Vec::new();
+            for ring in rings.iter().filter(|ring| ring.len() >= 3) {
+                let next = ring.iter().cycle().skip(1);
+                for (a, b) in ring.iter().zip(next) {
+                    if (a.y > y) != (b.y > y) {
+                        xs.push(a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
+                    }
+                }
+            }
+            xs.sort_by(f32::total_cmp);
+            xs
+        })
+    }
+
+    /// `point` is inside the rings, with the even-odd rule.
+    fn inside(&mut self, point: Pos2) -> bool {
+        let xs = self.at(point.y);
+        (xs.len() - xs.partition_point(|&x| x <= point.x)) % 2 == 1
+    }
+
+    /// `point` and the four points at `radius` around it are inside.
+    fn near_inside(&mut self, point: Pos2, radius: f32) -> bool {
+        self.inside(point)
+            && self.inside(point + ScreenVec2::new(radius, 0.0))
+            && self.inside(point - ScreenVec2::new(radius, 0.0))
+            && self.inside(point + ScreenVec2::new(0.0, radius))
+            && self.inside(point - ScreenVec2::new(0.0, radius))
     }
 }
 
@@ -1578,83 +1791,49 @@ fn fabric_colors(fabric: Fabric) -> (Color32, Color32) {
     }
 }
 
-fn point_in_rings(point: Pos2, rings: &[Vec<Pos2>]) -> bool {
-    let mut inside = false;
-    for ring in rings {
-        let n = ring.len();
-        if n < 3 {
-            continue;
-        }
-        for i in 0..n {
-            let a = ring[i];
-            let b = ring[(i + 1) % n];
-            if (a.y > point.y) != (b.y > point.y) {
-                let dy = b.y - a.y;
-                if dy != 0.0 {
-                    let x = a.x + (point.y - a.y) / dy * (b.x - a.x);
-                    if point.x < x {
-                        inside = !inside;
-                    }
-                }
-            }
-        }
-    }
-    inside
-}
-
-fn near_inside(point: Pos2, rings: &[Vec<Pos2>], radius: f32) -> bool {
-    point_in_rings(point, rings)
-        && point_in_rings(point + ScreenVec2::new(radius, 0.0), rings)
-        && point_in_rings(point - ScreenVec2::new(radius, 0.0), rings)
-        && point_in_rings(point + ScreenVec2::new(0.0, radius), rings)
-        && point_in_rings(point - ScreenVec2::new(0.0, radius), rings)
-}
-
-fn fill_evenodd(painter: &Painter, rings: &[Vec<Pos2>], color: Color32) -> Option<Rect> {
-    let all: Vec<Pos2> = rings.iter().flatten().copied().collect();
+fn fill_evenodd(layer: &mut Layer, crossings: &mut Crossings<'_>, color: Color32) -> Option<Rect> {
+    let all: Vec<Pos2> = crossings.rings.iter().flatten().copied().collect();
     if all.len() < 3 {
         return None;
     }
     let bounds = Rect::from_points(&all);
     let step = 2.0_f32;
+    // Strips closer than half a pixel are one strip.
+    let gap = 0.5 / layer.pixels_per_point.max(0.1);
     let mut y = bounds.top() + step * 0.5;
-    let mut xs: Vec<f32> = Vec::new();
     while y < bounds.bottom() {
-        xs.clear();
-        for ring in rings {
-            let n = ring.len();
-            if n < 3 {
+        let mut open: Option<(f32, f32)> = None;
+        let mut fill = |(x0, x1): (f32, f32)| {
+            layer.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, y - step * 0.5), Pos2::new(x1, y + step * 0.5)),
+                color,
+            );
+        };
+        for &[x0, x1] in crossings.at(y).as_chunks::<2>().0 {
+            if x1 <= x0 {
                 continue;
             }
-            for i in 0..n {
-                let a = ring[i];
-                let b = ring[(i + 1) % n];
-                if (a.y > y) != (b.y > y) {
-                    let dy = b.y - a.y;
-                    if dy != 0.0 {
-                        xs.push(a.x + (y - a.y) / dy * (b.x - a.x));
-                    }
+            open = match open {
+                Some((start, end)) if x0 - end < gap => Some((start, x1)),
+                Some(strip) => {
+                    fill(strip);
+                    Some((x0, x1))
                 }
-            }
+                None => Some((x0, x1)),
+            };
         }
-        xs.sort_by(|a, b| a.total_cmp(b));
-        for &[x0, x1] in xs.as_chunks::<2>().0 {
-            if x1 > x0 {
-                let strip = Rect::from_min_max(
-                    Pos2::new(x0, y - step * 0.5),
-                    Pos2::new(x1, y + step * 0.5),
-                );
-                painter.rect_filled(strip, 0, color);
-            }
+        if let Some(strip) = open {
+            fill(strip);
         }
         y += step;
     }
     Some(bounds)
 }
 
-fn paint_fabric_region(painter: &Painter, rings: &[Vec<Pos2>], fabric: Fabric, scale_mm: f32) {
+fn paint_fabric_region(layer: &mut Layer, rings: &[Vec<Pos2>], fabric: Fabric, scale_mm: f32) {
     let (base, accent) = fabric_colors(fabric);
-    let Some(bounds) = fill_evenodd(painter, rings, base) else {
+    let mut crossings = Crossings::new(rings);
+    let Some(bounds) = fill_evenodd(layer, &mut crossings, base) else {
         return;
     };
     let spacing = |mm: f32| (mm * scale_mm).clamp(9.0, 46.0);
@@ -1669,8 +1848,8 @@ fn paint_fabric_region(painter: &Painter, rings: &[Vec<Pos2>], fabric: Fabric, s
                 let mut x = bounds.left() + step * 0.5 + offset;
                 while x < bounds.right() {
                     let point = Pos2::new(x, y);
-                    if near_inside(point, rings, radius) {
-                        painter.circle_filled(point, radius, accent);
+                    if crossings.near_inside(point, radius) {
+                        layer.circle_filled(point, radius, accent);
                     }
                     x += step;
                 }
@@ -1693,13 +1872,13 @@ fn paint_fabric_region(painter: &Painter, rings: &[Vec<Pos2>], fabric: Fabric, s
                         if draw {
                             let cell =
                                 Rect::from_min_size(Pos2::new(x, y), ScreenVec2::splat(half));
-                            if point_in_rings(cell.center(), rings)
-                                && point_in_rings(cell.left_top(), rings)
-                                && point_in_rings(cell.right_top(), rings)
-                                && point_in_rings(cell.left_bottom(), rings)
-                                && point_in_rings(cell.right_bottom(), rings)
+                            if crossings.inside(cell.center())
+                                && crossings.inside(cell.left_top())
+                                && crossings.inside(cell.right_top())
+                                && crossings.inside(cell.left_bottom())
+                                && crossings.inside(cell.right_bottom())
                             {
-                                painter.rect_filled(cell, 0, tint);
+                                layer.rect_filled(cell, tint);
                             }
                         }
                         x += half;
@@ -1733,11 +1912,11 @@ fn paint_fabric_region(painter: &Painter, rings: &[Vec<Pos2>], fabric: Fabric, s
                     } else {
                         Pos2::new(x + len, y)
                     };
-                    if point_in_rings(a, rings)
-                        && point_in_rings(b, rings)
-                        && point_in_rings((a + b.to_vec2()) * 0.5, rings)
+                    if crossings.inside(a)
+                        && crossings.inside(b)
+                        && crossings.inside((a + b.to_vec2()) * 0.5)
                     {
-                        painter.line_segment([a, b], stroke);
+                        layer.line_segment([a, b], stroke);
                     }
                     x += step;
                 }
@@ -1747,7 +1926,7 @@ fn paint_fabric_region(painter: &Painter, rings: &[Vec<Pos2>], fabric: Fabric, s
     }
 }
 
-fn paint_trimmed_fabric(painter: &Painter, rings: &[Vec<Pos2>], fabric: Fabric, scale_mm: f32) {
+fn paint_trimmed_fabric(layer: &mut Layer, rings: &[Vec<Pos2>], fabric: Fabric, scale_mm: f32) {
     let shadow = Color32::from_black_alpha(28);
     let shifted: Vec<Vec<Pos2>> = rings
         .iter()
@@ -1757,12 +1936,12 @@ fn paint_trimmed_fabric(painter: &Painter, rings: &[Vec<Pos2>], fabric: Fabric, 
                 .collect()
         })
         .collect();
-    let _ = fill_evenodd(painter, &shifted, shadow);
-    paint_fabric_region(painter, rings, fabric, scale_mm);
+    let _ = fill_evenodd(layer, &mut Crossings::new(&shifted), shadow);
+    paint_fabric_region(layer, rings, fabric, scale_mm);
 }
 
 fn paint_loose_fabric(
-    painter: &Painter,
+    layer: &mut Layer,
     map: &PreviewMap,
     bounds: Option<Bounds>,
     fabric: Fabric,
@@ -1792,12 +1971,12 @@ fn paint_loose_fabric(
         .map(|point| *point + ScreenVec2::new(0.0, 2.0))
         .collect();
     let shadow_color = Color32::from_rgba_unmultiplied(p.ink.r(), p.ink.g(), p.ink.b(), 30);
-    painter.add(EguiShape::convex_polygon(
+    layer.add(EguiShape::convex_polygon(
         shadow,
         shadow_color,
         Stroke::NONE,
     ));
-    paint_fabric_region(painter, &[rotated], fabric, map.scale);
+    paint_fabric_region(layer, &[rotated], fabric, map.scale);
 }
 
 fn insert_into_drawing(app: &mut RicuciApp, state: &State) -> bool {
