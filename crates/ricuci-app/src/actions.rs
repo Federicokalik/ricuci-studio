@@ -223,6 +223,8 @@ pub enum Action {
     OpenLettering,
     /// Open the Guided appliqué page (P7).
     OpenApplique,
+    /// Open the window of the font libraries (ADR 0021).
+    MoreFonts,
 }
 
 impl Action {
@@ -262,7 +264,7 @@ impl Action {
             Self::ZoomOut,
         ]);
         actions.extend(Tool::ALL.into_iter().map(Self::Tool));
-        actions.extend([Self::OpenLettering, Self::OpenApplique]);
+        actions.extend([Self::OpenLettering, Self::OpenApplique, Self::MoreFonts]);
         actions
     }
 
@@ -324,6 +326,7 @@ impl Action {
             },
             Self::OpenLettering => "command.open_lettering",
             Self::OpenApplique => "command.open_applique",
+            Self::MoreFonts => "command.more_fonts",
         }
     }
 
@@ -376,6 +379,7 @@ impl Action {
             Self::Tool(tool) => tool_name(tool).to_owned(),
             Self::OpenLettering => tr("command.open_lettering").to_owned(),
             Self::OpenApplique => tr("command.open_applique").to_owned(),
+            Self::MoreFonts => tr("command.more_fonts").to_owned(),
         }
     }
 
@@ -415,7 +419,8 @@ impl Action {
             | Self::MirrorHorizontal
             | Self::MirrorVertical
             | Self::Rotate90
-            | Self::Subtract => None,
+            | Self::Subtract
+            | Self::MoreFonts => None,
         }
     }
 
@@ -507,7 +512,8 @@ impl Action {
             | Self::ZoomIn
             | Self::ZoomOut
             | Self::OpenLettering
-            | Self::OpenApplique => Ok(()),
+            | Self::OpenApplique
+            | Self::MoreFonts => Ok(()),
         }
     }
 
@@ -570,6 +576,7 @@ impl Action {
             }
             Self::OpenLettering => app.page = crate::pages::Page::Lettering,
             Self::OpenApplique => app.page = crate::pages::Page::Applique,
+            Self::MoreFonts => app.fonts_online.open_dialog(),
             Self::Deselect => app.editor.clear_selection(),
             Self::MirrorHorizontal => {
                 transform_selection(app, |center| TransformOp::Mirror {
