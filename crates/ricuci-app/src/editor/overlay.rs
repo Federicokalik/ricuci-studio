@@ -29,8 +29,7 @@ use ricuci_doc::{ContourRole, Object, ObjectBody, ObjectId, Shape, TextObject, V
 use crate::camera::Camera;
 use crate::editor::tools::{
     FIRST_NODE_NEAR_PT, HANDLE_DOT_PT, HANDLE_SIZE_PT, Handle, NODE_DOT_PT, ToolState,
-    bounds_screen_rect, handle_positions, scale_handles_allowed, selection_bounds, single_shape,
-    to_screen, tolerance_mm,
+    bounds_screen_rect, handle_positions, selection_bounds, single_shape, to_screen, tolerance_mm,
 };
 use crate::editor::{Editor, NodeRef, Tool};
 use crate::format;
@@ -94,7 +93,9 @@ fn outline_points(shape: &Shape, camera: &Camera, viewport: egui::Rect) -> Optio
 const MAX_DASHES: f32 = 8_000.0;
 /// Largest number of outline segments in one frame; an outline that does not
 /// fit is drawn as its box.
-const MAX_SEGMENTS: usize = 40_000;
+const MAX_SEGMENTS: usize = 30_000;
+/// Budget of segments under which the rest of a frame has only boxes.
+const SMALLEST_BUDGET: usize = 500;
 /// Largest number of outline points read in one frame.
 const MAX_POINTS_READ: usize = 500_000;
 /// Segments a separate polyline counts for, besides its own.
@@ -108,14 +109,46 @@ struct Ink {
     dashes: f32,
     segments: usize,
     points: usize,
+    /// The boxes of the outlines that did not fit: one mesh for all, since
+    /// thousands of separate shapes would cost more than the outlines.
+    boxes: egui::Mesh,
 }
 
 impl Ink {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             dashes: MAX_DASHES,
             segments: MAX_SEGMENTS,
             points: MAX_POINTS_READ,
+            boxes: egui::Mesh::default(),
+        }
+    }
+
+    /// Adds the four sides of `rect`, centred on them.
+    fn add_box(&mut self, rect: egui::Rect, stroke: Stroke) {
+        let half = stroke.width * 0.5;
+        let (outer, inner) = (rect.expand(half), rect.shrink(half));
+        if inner.width() <= 0.0 || inner.height() <= 0.0 {
+            self.boxes.add_colored_rect(outer, stroke.color);
+            return;
+        }
+        let (o, i) = (outer, inner);
+        let sides = [
+            [o.left(), o.top(), o.right(), i.top()],
+            [o.left(), i.bottom(), o.right(), o.bottom()],
+            [o.left(), i.top(), i.left(), i.bottom()],
+            [i.right(), i.top(), o.right(), i.bottom()],
+        ];
+        for [left, top, right, bottom] in sides {
+            let side = egui::Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
+            self.boxes.add_colored_rect(side, stroke.color);
+        }
+    }
+
+    /// Draws the boxes kept so far.
+    fn paint_boxes(&mut self, painter: &egui::Painter) {
+        if !self.boxes.is_empty() {
+            painter.add(egui::Shape::mesh(std::mem::take(&mut self.boxes)));
         }
     }
 }
@@ -391,6 +424,9 @@ fn outline_runs(
 ) -> Option<Vec<Vec<Pos2>>> {
     let scale = camera.points_per_mm();
     let allowed = ink.segments / passes.max(1);
+    if allowed == 0 {
+        return None;
+    }
     // From the lengths first: most of what does not fit is not even read.
     let mut lines = Vec::new();
     let (mut whole, mut read) = (0_usize, 0_usize);
@@ -418,6 +454,11 @@ fn outline_runs(
             runs.push(run);
         }
         if segments > allowed {
+            // The crumbs of the budget would have every object after this one
+            // read for nothing.
+            if allowed < SMALLEST_BUDGET {
+                ink.segments = 0;
+            }
             return None;
         }
     }
@@ -451,7 +492,7 @@ fn paint_outline(
         ink,
     ) else {
         for pass in passes {
-            painter.rect_stroke(rect, 0, pass.stroke, StrokeKind::Middle);
+            ink.add_box(rect, pass.stroke);
         }
         return;
     };
@@ -583,6 +624,8 @@ pub fn paint(
         }
     }
 
+    ink.paint_boxes(painter);
+
     // Selection box, scale handles and rotation handle; not with Nodes, where
     // the squares are the nodes and the box handles would not respond.
     let selection = editor.selection();
@@ -610,7 +653,14 @@ pub fn paint(
             painter.line_segment([top, rotation], Stroke::new(1.0, p.acc));
             painter.circle(rotation, 4.5, p.panel_solid, Stroke::new(1.4, p.acc));
         }
-        if scale_handles_allowed(editor) {
+        // As `scale_handles_allowed`, without a search for each object.
+        let scalable = editor
+            .document()
+            .objects
+            .iter()
+            .filter(|object| selected_ids.contains(&object.id))
+            .all(|object| matches!(object.body, ObjectBody::Shape { .. }));
+        if scalable {
             for (handle, pos) in positions {
                 if handle == Handle::Rotation {
                     continue;
@@ -947,6 +997,7 @@ mod tests {
                     &mut ink,
                 );
             }
+            ink.paint_boxes(&painter);
         });
         output.textures_delta.clear();
         output.shapes.into_iter().map(|s| s.shape).collect()
@@ -967,7 +1018,17 @@ mod tests {
     fn an_outline_that_does_not_fit_is_its_box() {
         let shapes = shapes_of(&[circles(2_000, 200)], None);
         assert_eq!(shapes.len(), 1);
-        assert!(matches!(shapes[0], egui::Shape::Rect(_)));
+        let egui::Shape::Mesh(mesh) = &shapes[0] else {
+            panic!("{:?}", shapes[0]);
+        };
+        // The four sides of one box, two triangles each.
+        assert_eq!(mesh.indices.len(), 4 * 6);
+        // A thousand boxes are still one shape.
+        let outlines: Vec<Outline> = (0..1000).map(|_| circles(20, 200)).collect();
+        let shapes = shapes_of(&outlines, None);
+        let meshes = shapes.iter().filter(|s| matches!(s, egui::Shape::Mesh(_)));
+        assert_eq!(meshes.count(), 1);
+        assert!(shapes.len() <= MAX_SEGMENTS / 20);
     }
 
     #[test]

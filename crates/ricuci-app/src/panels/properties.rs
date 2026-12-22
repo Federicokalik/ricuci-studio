@@ -10,13 +10,14 @@
 //!   the Expert mode; the node kind with the Nodes tool.
 //! - A shape without stitches shows why (`Editor::stitch_error`).
 
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Label, Layout, RichText, Ui};
 use ricuci_doc::{
-    Bounds, Command, CommandKind, FillParams, FontRef, NodeKind, ObjectBody, ObjectId, Quality,
-    RunningParams, SatinFillParams, SatinParams, Shape, StitchCache, StitchKind, StitchSpec,
-    TextLayout, TextSpec, TextStitch, Thread, TransformOp, Vec2,
+    Bounds, Command, CommandKind, Document, FillParams, FontRef, NodeKind, Object, ObjectBody,
+    ObjectId, Quality, RunningParams, SatinFillParams, SatinParams, Shape, StitchCache, StitchKind,
+    StitchSpec, TextLayout, TextSpec, TextStitch, Thread, TransformOp, Vec2,
 };
 
 use crate::actions;
@@ -237,10 +238,8 @@ fn selected_state(
         let mut text_target = None;
         let mut any_open = false;
         let mut has_contours = false;
-        for id in selection {
-            let Some(obj) = doc.object(*id) else {
-                continue;
-            };
+        for obj in objects_of(doc, selection) {
+            let id = &obj.id;
             names.push(obj.name.clone());
             threads.push(obj.thread.clone());
             match &obj.body {
@@ -361,13 +360,16 @@ fn selected_state(
 
     // Error boxes of the stitches.
     let mut errors = Vec::new();
-    for id in selection {
-        if let Some(err) = editor.stitch_error(*id) {
+    let failed: Vec<ObjectId> = selection
+        .iter()
+        .copied()
+        .filter(|&id| editor.stitch_error(id).is_some())
+        .collect();
+    for obj in objects_of(editor.document(), &failed) {
+        if let Some(err) = editor.stitch_error(obj.id) {
             // The text section shows a missing font and its «Scarica di nuovo».
-            let missing_font = matches!(
-                editor.document().object(*id).map(|o| &o.body),
-                Some(ObjectBody::Text(_))
-            ) && *err == ricuci_doc::text::MISSING_FONT;
+            let missing_font =
+                matches!(obj.body, ObjectBody::Text(_)) && *err == ricuci_doc::text::MISSING_FONT;
             if !missing_font {
                 errors.push(format::stitch_error_text(err));
             }
@@ -564,6 +566,33 @@ fn selected_state(
     }
 }
 
+/// The objects `ids` of `doc`, in the order of `ids`. Ids in the order of the
+/// document are found on the way; the others go through an index, since a
+/// search of the document for each would be quadratic.
+fn objects_of<'a>(doc: &'a Document, ids: &[ObjectId]) -> Vec<&'a Object> {
+    if ids.len() < 8 {
+        return ids.iter().filter_map(|&id| doc.object(id)).collect();
+    }
+    let mut index: Option<HashMap<ObjectId, usize>> = None;
+    let mut next = 0;
+    let mut found = Vec::with_capacity(ids.len());
+    for id in ids {
+        if doc.objects.get(next).is_none_or(|object| object.id != *id) {
+            let index = index.get_or_insert_with(|| {
+                let places = doc.objects.iter().enumerate();
+                places.map(|(place, object)| (object.id, place)).collect()
+            });
+            let Some(&place) = index.get(id) else {
+                continue;
+            };
+            next = place;
+        }
+        found.extend(doc.objects.get(next));
+        next += 1;
+    }
+    found
+}
+
 struct DocSnapshot {
     total: usize,
     index: usize,
@@ -601,12 +630,10 @@ fn show_name(
     let response = ui.add(field).accessible_name(tr("props.name"));
     if response.changed() {
         let mut commands = Vec::new();
-        for id in selection {
-            if let Some(obj) = editor.document().object(*id)
-                && obj.name != buffer
-            {
+        for obj in objects_of(editor.document(), selection) {
+            if obj.name != buffer {
                 commands.push(Command::Rename {
-                    id: *id,
+                    id: obj.id,
                     name: buffer.clone(),
                 });
             }
@@ -929,8 +956,8 @@ fn show_boolean_actions(
     selection: &[ObjectId],
     gesture: &mut Gesture,
 ) {
-    let merge = actions::merge_from_selection(editor.document(), selection);
-    let subtract = actions::subtract_from_selection(editor.document(), selection);
+    let joins = editor.joins();
+    let (merge, subtract) = (joins.merge, joins.subtract);
     let width = ((ui.available_width() - 6.0) / 2.0).max(40.0);
     let mut run_merge = false;
     let mut run_subtract = false;
@@ -978,10 +1005,12 @@ fn show_boolean_actions(
     if let Err(reason) = &subtract {
         widgets::muted_text(ui, p, reason.text());
     }
-    if run_merge && let Ok(command) = merge {
+    if run_merge && let Ok(command) = actions::merge_from_selection(editor.document(), selection) {
         let _ = widgets::run_direct(editor, gesture, command, CommandKind::Merge);
     }
-    if run_subtract && let Ok(command) = subtract {
+    if run_subtract
+        && let Ok(command) = actions::subtract_from_selection(editor.document(), selection)
+    {
         let _ = widgets::run_direct(editor, gesture, command, CommandKind::Subtract);
     }
 }
@@ -1975,4 +2004,40 @@ fn show_node(
         apply_node_kind(editor, gesture, node_ref, value);
     }
     widgets::muted_text(ui, p, tr("props.node_hint"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn objects_come_in_the_order_of_the_ids() {
+        let mut doc = Document::new();
+        let ids = doc.new_ids(20);
+        for &id in &ids {
+            doc.objects.push(Object {
+                id,
+                name: String::new(),
+                thread: None,
+                body: ObjectBody::StitchBlock {
+                    points: Vec::new(),
+                    color_change_at: None,
+                },
+            });
+        }
+        let check = |wanted: Vec<ObjectId>| {
+            let found: Vec<ObjectId> = objects_of(&doc, &wanted).iter().map(|o| o.id).collect();
+            assert_eq!(found, wanted);
+        };
+        check(ids.clone());
+        check(ids.iter().rev().copied().collect());
+        check(ids[5..15].to_vec());
+        check(ids.iter().step_by(2).copied().collect());
+        check(ids[..3].to_vec());
+        // An object that is not there is left out.
+        let gone = doc.objects.remove(9).id;
+        let found: Vec<ObjectId> = objects_of(&doc, &ids).iter().map(|o| o.id).collect();
+        assert_eq!(found.len(), 19);
+        assert!(!found.contains(&gone));
+    }
 }

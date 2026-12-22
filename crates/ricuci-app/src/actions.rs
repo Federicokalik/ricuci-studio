@@ -486,15 +486,14 @@ impl Action {
                 if app.editor.mode != Mode::Expert {
                     Err(Disabled::ExpertOnly)
                 } else {
-                    merge_from_selection(app.editor.document(), app.editor.selection()).map(|_| ())
+                    app.editor.joins().merge
                 }
             }
             Self::Subtract => {
                 if app.editor.mode != Mode::Expert {
                     Err(Disabled::ExpertOnly)
                 } else {
-                    subtract_from_selection(app.editor.document(), app.editor.selection())
-                        .map(|_| ())
+                    app.editor.joins().subtract
                 }
             }
             Self::New
