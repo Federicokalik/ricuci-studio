@@ -126,8 +126,6 @@ pub enum TextError {
     /// A downloaded file does not match the size or the digest of its list
     /// entry (ADR 0021, point 5).
     Integrity,
-    /// Placeholder of the P7 contracts (W0); removed at the end of the phase.
-    NotImplemented,
 }
 
 impl fmt::Display for TextError {
@@ -138,7 +136,6 @@ impl fmt::Display for TextError {
             Self::NoOutlines => f.write_str("the font has no outlines"),
             Self::InvalidParameter { name } => write!(f, "invalid text parameter `{name}`"),
             Self::Integrity => f.write_str("the downloaded file does not match its list entry"),
-            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }
