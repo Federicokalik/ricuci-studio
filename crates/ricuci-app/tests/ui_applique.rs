@@ -6,6 +6,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::time::Instant;
+
 use eframe::egui::{self, Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -13,8 +15,8 @@ use ricuci_app::i18n::{tr, tr_args};
 use ricuci_app::pages::applique::prepare_cut_svg;
 use ricuci_app::{RicuciApp, StartOptions};
 use ricuci_doc::{
-    AppliqueBorder, AppliqueMethod, AppliqueParams, Bounds, Object, ObjectBody, Shape, StitchKind,
-    StitchSpec, Vec2,
+    AppliqueBorder, AppliqueMethod, AppliqueParams, Bounds, Node, NodeKind, Object, ObjectBody,
+    Shape, StitchKind, StitchSpec, Vec2,
 };
 
 fn harness() -> Harness<'static, RicuciApp> {
@@ -360,4 +362,128 @@ fn the_letter_shape_uses_the_letter_field_and_its_holes() {
         }
         _ => panic!("the inserted letter is not a shape"),
     }
+}
+
+/// A comb of `teeth` teeth of `length_mm`, 100 mm wide.
+fn comb(teeth: usize, length_mm: f64) -> Shape {
+    let pitch = 100.0 / teeth as f64;
+    let half = length_mm / 2.0;
+    let mut points = vec![Vec2::new(-50.0, -half - 3.0)];
+    for i in 0..teeth {
+        let x = -50.0 + i as f64 * pitch;
+        points.push(Vec2::new(x, half));
+        points.push(Vec2::new(x + pitch * 0.5, half));
+        points.push(Vec2::new(x + pitch * 0.5, -half));
+        points.push(Vec2::new(x + pitch, -half));
+    }
+    points.push(Vec2::new(50.0, -half - 3.0));
+    Shape {
+        nodes: points
+            .into_iter()
+            .map(|p| Node::new(p, NodeKind::Corner))
+            .collect(),
+        closed: true,
+    }
+}
+
+/// Milliseconds of one frame: the interface and its tessellation.
+fn frame_ms(harness: &mut Harness<'static, RicuciApp>) -> [f64; 2] {
+    let start = Instant::now();
+    harness.step();
+    let interface = start.elapsed().as_secs_f64() * 1e3;
+    let output = harness.output();
+    let (shapes, scale) = (output.shapes.clone(), output.pixels_per_point);
+    let start = Instant::now();
+    let primitives = harness.ctx.tessellate(shapes, scale);
+    assert!(!primitives.is_empty());
+    [interface, start.elapsed().as_secs_f64() * 1e3]
+}
+
+/// The times are checked in release only; the comb is smaller in debug.
+#[test]
+fn a_heavy_applique_is_drawn_within_a_frame() {
+    let release = cfg!(not(debug_assertions));
+    let mut harness = harness();
+    let shape = if release {
+        comb(1240, 45.0)
+    } else {
+        comb(12, 20.0)
+    };
+    let id = harness.state().editor().document().new_ids(1)[0];
+    let object = Object {
+        id,
+        name: "pettine".into(),
+        thread: None,
+        body: ObjectBody::shape(shape, StitchSpec::default_for(StitchKind::Running)),
+    };
+    harness.state_mut().editor_mut().add_object(object).unwrap();
+    harness.state_mut().editor_mut().set_selection(vec![id]);
+    harness.run();
+    let start = Instant::now();
+    open_with_key(&mut harness);
+    println!("opened in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
+    // The comb is sewn, with as many stitches as the shape can ask for.
+    let border = |harness: &Harness<'static, RicuciApp>| -> usize {
+        let row = harness.get_by_label_contains("Passaggio 5: Bordo,");
+        let label = row.accesskit_node().label().unwrap_or_default();
+        let count = label.rsplit(',').next().unwrap_or_default();
+        count
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap()
+    };
+    let stitches = border(&harness);
+    println!("border: {stitches} stitches");
+    assert!(stitches > if release { 400_000 } else { 100 });
+    for (fabric, label) in [
+        ("pois", "applique.fabric_pois"),
+        ("quadretti", "applique.fabric_checks"),
+        ("jeans", "applique.fabric_jeans"),
+    ] {
+        harness.get_by_label(tr(label)).click();
+        harness.run();
+        for step in 1..=5 {
+            harness.get_by_label(&step_count(&step.to_string(), "5"));
+            let mut best = [f64::MAX; 2];
+            for _ in 0..5 {
+                let frame = frame_ms(&mut harness);
+                if frame[0] + frame[1] < best[0] + best[1] {
+                    best = frame;
+                }
+            }
+            println!("{fabric}, step {step}: {:.1} + {:.1} ms", best[0], best[1]);
+            if release {
+                assert!(best[0] + best[1] < 16.0, "{fabric}, step {step}: {best:?}");
+            }
+            if step < 5 {
+                harness.key_press(Key::ArrowRight);
+                let change = frame_ms(&mut harness);
+                println!("  next step: {:.1} + {:.1} ms", change[0], change[1]);
+                if release {
+                    assert!(change[0] + change[1] < 100.0, "{change:?}");
+                }
+                harness.run();
+            }
+        }
+        for _ in 0..4 {
+            harness.key_press(Key::ArrowLeft);
+            harness.run();
+        }
+    }
+
+    // The width of a heavy border: the page answers now, the stitches follow
+    // the pause; inserting does not wait for it.
+    harness
+        .get_by_label(tr("applique.border_width"))
+        .set_value_accesskit(4.0);
+    let slide = frame_ms(&mut harness);
+    println!("border width: {:.1} + {:.1} ms", slide[0], slide[1]);
+    if release {
+        assert!(slide[0] + slide[1] < 100.0, "{slide:?}");
+        assert_eq!(border(&harness), stitches);
+        harness.step();
+    }
+    assert_ne!(border(&harness), stitches);
 }

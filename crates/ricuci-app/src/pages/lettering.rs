@@ -4,19 +4,34 @@
 //! with the minimum height of the font and its warning, curvature, spacing,
 //! stitch type, thread and options; monogram with three initials and a frame.
 //! The preview draws the true stitches of a temporary document with the text.
+//!
+//! # Work of a frame
+//!
+//! - The preview is made once per change. While a key or a slider changes the
+//!   text, the page shows the outline of the letters, which is quick to make;
+//!   the stitches follow [`PAUSE_S`] after the last change.
+//! - What is on the screen is one mesh ([`Drawn`]), made again only when the
+//!   preview, its place or its colours change, with the lines thinned to the
+//!   screen ([`thin_lines`]). The Appliqué page draws its stitches the same
+//!   way.
+//! - The state lives in the memory of egui, which clones it at every frame:
+//!   what is heavy is behind an [`Arc`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
+use eframe::egui::epaint::{PathStroke, tessellator::Path as StrokePath};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Key, Layout, Margin,
-    Modifiers, Order, Painter, Pos2, Rect, Response, RichText, Role, Sense, Shape as EguiShape,
-    Stroke, StrokeKind, Ui, Vec2 as ScreenVec2, WidgetInfo,
+    Mesh, Modifiers, Order, Painter, Pos2, Rect, Response, RichText, Role, Sense,
+    Shape as EguiShape, Stroke, StrokeKind, Ui, Vec2 as ScreenVec2, WidgetInfo,
 };
 use ricuci_doc::auto;
 use ricuci_doc::machine::Command as MachineCommand;
 use ricuci_doc::{
-    Bounds, BuiltinFont, Command, CommandKind, Document, FillParams, Font, FontRef, History,
-    Object, ObjectBody, ObjectId, Placement, RunningParams, SatinFillParams, SatinParams, Shape,
+    Bounds, BuiltinFont, Command, CommandKind, Document, FillParams, Font, FontRef, Object,
+    ObjectBody, ObjectId, Placement, RunningParams, SatinFillParams, SatinParams, Shape,
     StitchCache, StitchSpec, TextLayout, TextObject, TextSpec, TextStitch, Thread, Vec2,
 };
 use ricuci_text::{Category, LayoutSpec, layout as text_layout, missing as missing_glyphs};
@@ -42,6 +57,14 @@ const SPACING_MIN_MM: f64 = -6.0;
 const SPACING_MAX_MM: f64 = 20.0;
 const SPACING_STEP_MM: f64 = 0.5;
 const FRAME_SATIN_WIDTH_MM: f64 = 2.5;
+/// Time without changes before the stitches of the preview are made, seconds.
+pub(super) const PAUSE_S: f64 = 0.15;
+/// Stitches above which a click too waits for [`PAUSE_S`].
+pub(super) const HEAVY_STITCHES: usize = 20_000;
+/// Largest number of segments the lines of a preview keep on the screen.
+const MAX_SCREEN_SEGMENTS: usize = 40_000;
+/// Tolerance of the first thinning of the lines of a preview, pixels.
+const THIN_PX: f32 = 0.25;
 
 /// The eight thread colours of the mockup.
 const COLORS: [u32; 8] = [
@@ -130,9 +153,196 @@ impl FontEntry {
     }
 }
 
+/// Lines of a preview on the screen, thinned.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ScreenLines {
+    runs: Vec<Vec<Pos2>>,
+    segments: usize,
+}
+
+/// Thins one polyline to the screen: points along a straight run, within
+/// `tolerance` of it, and points closer than twice that are dropped. The run
+/// ends where the line turns or comes back.
+fn thin_line(points: impl Iterator<Item = Pos2>, tolerance: f32, out: &mut Vec<Pos2>) {
+    let cross = |a: ScreenVec2, b: ScreenVec2| a.x * b.y - a.y * b.x;
+    let near = tolerance * 2.0;
+    out.clear();
+    // The last point read, not kept yet; its distance from the last point
+    // kept; the directions that pass near every point since that one.
+    let mut last: Option<Pos2> = None;
+    let mut reach = 0.0_f32;
+    let mut sector: Option<(ScreenVec2, ScreenVec2)> = None;
+    for point in points {
+        let Some(&anchor) = out.last() else {
+            out.push(point);
+            continue;
+        };
+        let from = point - anchor;
+        let distance = from.length();
+        if sector.is_none() && distance < near {
+            last = Some(point);
+            continue;
+        }
+        let straight = sector.is_none_or(|(low, high)| {
+            distance >= reach - tolerance
+                && distance >= near
+                && cross(low, from) >= 0.0
+                && cross(from, high) >= 0.0
+        });
+        let from = if straight {
+            from
+        } else {
+            let kept = last.unwrap_or(anchor);
+            out.push(kept);
+            sector = None;
+            reach = 0.0;
+            point - kept
+        };
+        last = Some(point);
+        let distance = from.length();
+        if distance < near {
+            continue;
+        }
+        reach = reach.max(distance);
+        let side = ScreenVec2::new(-from.y, from.x) * (tolerance / distance);
+        let (low, high) = (from - side, from + side);
+        sector = Some(match sector {
+            None => (low, high),
+            Some((l, h)) => (
+                if cross(l, low) > 0.0 { low } else { l },
+                if cross(high, h) > 0.0 { high } else { h },
+            ),
+        });
+    }
+    if let Some(point) = last {
+        out.push(point);
+    }
+}
+
+/// `lines` on the screen, thinned to a quarter of a pixel; when more than
+/// `max` segments are left, those that would cover one already drawn go too,
+/// with a coarser and coarser tolerance until they fit.
+pub(super) fn thin_lines<'a>(
+    lines: impl Iterator<Item = &'a [Vec2]>,
+    map: PreviewMap,
+    pixels_per_point: f32,
+    max: usize,
+) -> ScreenLines {
+    let pixel = 1.0 / pixels_per_point.max(0.1);
+    let mut tolerance = THIN_PX * pixel;
+    let mut kept = Vec::new();
+    let mut result = ScreenLines::default();
+    for line in lines {
+        thin_line(line.iter().map(|&p| map.to_screen(p)), tolerance, &mut kept);
+        if kept.len() >= 2 {
+            result.segments += kept.len() - 1;
+            result.runs.push(kept.clone());
+        }
+    }
+    // Each round halves the detail: a handful reaches the size of the hoop.
+    for _ in 0..12 {
+        if result.segments <= max {
+            break;
+        }
+        result = without_repeats(&result, tolerance * 2.0);
+        if result.segments <= max {
+            break;
+        }
+        tolerance *= 2.0;
+        let mut coarser = ScreenLines::default();
+        for run in &result.runs {
+            thin_line(run.iter().copied(), tolerance, &mut kept);
+            if kept.len() >= 2 {
+                coarser.segments += kept.len() - 1;
+                coarser.runs.push(kept.clone());
+            }
+        }
+        result = coarser;
+    }
+    result
+}
+
+/// `lines` without the segments whose ends fall in the same cells, of side
+/// `cell`, as those of a segment before.
+fn without_repeats(lines: &ScreenLines, cell: f32) -> ScreenLines {
+    let key = |p: Pos2| ((p.x / cell).round() as i32, (p.y / cell).round() as i32);
+    let mut seen = HashSet::with_capacity(lines.segments.min(1 << 18));
+    let mut out = ScreenLines::default();
+    for run in &lines.runs {
+        let mut current: Vec<Pos2> = Vec::new();
+        for pair in run.windows(2) {
+            let (a, b) = (key(pair[0]), key(pair[1]));
+            if a != b && seen.insert((a.min(b), a.max(b))) {
+                if current.is_empty() {
+                    current.push(pair[0]);
+                }
+                current.push(pair[1]);
+                out.segments += 1;
+            } else if !current.is_empty() {
+                out.runs.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            out.runs.push(current);
+        }
+    }
+    out
+}
+
+/// Adds `lines` to `mesh`, once with the wide `halo` below and once with
+/// `core`. The halo stays out when the lines are so dense that they hide it:
+/// one stroke per stitch then.
+pub(super) fn stroke_lines(
+    ctx: &egui::Context,
+    lines: &ScreenLines,
+    halo: Option<Stroke>,
+    core: Stroke,
+    mesh: &mut Mesh,
+) {
+    // Read first: the context is locked while its options are read.
+    let pixels_per_point = ctx.pixels_per_point();
+    let feathering = ctx.tessellation_options(|options| {
+        if options.feathering {
+            options.feathering_size_in_pixels / pixels_per_point
+        } else {
+            0.0
+        }
+    });
+    let halo = halo
+        .filter(|_| lines.segments <= MAX_SCREEN_SEGMENTS / 4)
+        .map(PathStroke::from);
+    let core = PathStroke::from(core);
+    let mut path = StrokePath::default();
+    for run in &lines.runs {
+        path.clear();
+        path.add_open_points(run);
+        if let Some(halo) = &halo {
+            path.stroke_open(feathering, halo, mesh);
+        }
+        path.stroke_open(feathering, &core, mesh);
+    }
+}
+
+/// What the preview mesh was made from, besides the preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DrawnKey {
+    map: PreviewMap,
+    pixels_per_point: f32,
+    halo: Color32,
+    core: Color32,
+}
+
+/// The mesh of the preview on the screen.
+#[derive(Clone, Debug)]
+struct Drawn {
+    key: DrawnKey,
+    mesh: Arc<Mesh>,
+}
+
 /// Stitches and statistics of the preview, built once per change.
 #[derive(Clone, Debug, Default)]
 struct Preview {
+    /// The stitches, or the outline of the letters while the text changes.
     lines: Vec<Vec<Vec2>>,
     bounds: Option<Bounds>,
     stitches: usize,
@@ -166,10 +376,17 @@ struct State {
     original_thread: Option<Thread>,
     color_changed: bool,
     frame: FrameKind,
+    /// The preview has to follow a click.
     dirty: bool,
-    preview: Preview,
+    /// The preview has to follow a key or a slider.
+    typing: bool,
+    /// Time of the last change whose stitches are still to be made: the
+    /// preview shows the outline of the letters.
+    pending: Option<f64>,
+    preview: Arc<Preview>,
+    drawn: Option<Drawn>,
     /// Built glyph outlines of the family names in the font list, by font.
-    samples: HashMap<FontRef, Vec<Vec<Vec2>>>,
+    samples: Arc<HashMap<FontRef, Vec<Vec<Vec2>>>>,
 }
 
 impl State {
@@ -196,8 +413,11 @@ impl State {
             color_changed: false,
             frame: FrameKind::Oval,
             dirty: true,
-            preview: Preview::default(),
-            samples: HashMap::new(),
+            typing: false,
+            pending: None,
+            preview: Arc::default(),
+            drawn: None,
+            samples: Arc::default(),
         }
     }
 
@@ -323,9 +543,40 @@ impl State {
         })
     }
 
-    fn rebuild(&mut self, editor: &crate::editor::Editor) {
-        self.preview = build_preview(self, editor);
+    /// Makes the preview follow the changes since the last call (module
+    /// documentation). The stitches that waited for a pause are made only
+    /// with `settle`, once the fields of the frame had their say: a key may
+    /// come in the very frame the pause ends.
+    fn sync(&mut self, ctx: &egui::Context, editor: &crate::editor::Editor, settle: bool) {
+        let now = ctx.input(|input| input.time);
+        let changed = self.dirty || self.typing;
+        if self.typing || (self.dirty && self.preview.stitches > HEAVY_STITCHES) {
+            self.pending = Some(now);
+        } else if self.dirty {
+            self.pending = None;
+        }
         self.dirty = false;
+        self.typing = false;
+        let wait = self.pending.map(|since| since + PAUSE_S - now);
+        match wait {
+            Some(wait) if wait > 0.0 => {
+                if changed {
+                    self.show_preview(build_outline_preview(self, editor));
+                }
+                ctx.request_repaint_after(Duration::from_secs_f64(wait));
+            }
+            Some(_) if settle => {
+                self.pending = None;
+                self.show_preview(build_preview(self, editor));
+            }
+            None if changed => self.show_preview(build_preview(self, editor)),
+            _ => {}
+        }
+    }
+
+    fn show_preview(&mut self, preview: Preview) {
+        self.preview = Arc::new(preview);
+        self.drawn = None;
     }
 }
 
@@ -570,7 +821,16 @@ fn estimated_minutes(stitches: usize) -> usize {
     }
 }
 
-fn build_preview(state: &State, editor: &crate::editor::Editor) -> Preview {
+/// The temporary document of the preview, and what the page says about it.
+struct Draft {
+    doc: Document,
+    cache: StitchCache,
+    missing: Vec<char>,
+    font_missing: bool,
+    empty: bool,
+}
+
+fn draft(state: &State, editor: &crate::editor::Editor) -> Draft {
     let spec = state.spec();
     let stitch = state.stitch();
     let font = editor.fonts().get(&spec.font);
@@ -609,13 +869,74 @@ fn build_preview(state: &State, editor: &crate::editor::Editor) -> Preview {
             },
         });
     }
-    let ids: Vec<ObjectId> = doc.objects.iter().map(|object| object.id).collect();
     let mut cache = StitchCache::new();
     if !matches!(spec.font, FontRef::Builtin(_))
         && let Some(font) = font
     {
         cache.add_font(font.clone());
     }
+    Draft {
+        doc,
+        cache,
+        missing,
+        font_missing,
+        empty,
+    }
+}
+
+/// The preview while the text changes: the outlines of the letters and of the
+/// frame, without stitches; the count stays the one of the last stitches.
+fn build_outline_preview(state: &State, editor: &crate::editor::Editor) -> Preview {
+    let Draft {
+        doc,
+        mut cache,
+        missing,
+        font_missing,
+        empty,
+    } = draft(state, editor);
+    // An addition lays out the texts of the document first; a block without
+    // stitches asks for nothing else.
+    let nothing = Object {
+        id: ObjectId(0),
+        name: String::new(),
+        thread: None,
+        body: ObjectBody::StitchBlock {
+            points: Vec::new(),
+            color_change_at: None,
+        },
+    };
+    let _ = auto::on_add(&doc, doc.objects.len(), nothing, &mut cache);
+    let mut lines = Vec::new();
+    for object in &doc.objects {
+        match &object.body {
+            ObjectBody::Shape { shape, .. } => lines.extend(shape.outline(0.05)),
+            _ => lines.extend(cache.text_rings(object).into_iter().map(|mut ring| {
+                ring.extend(ring.first().copied());
+                ring
+            })),
+        }
+    }
+    let ids: Vec<ObjectId> = doc.objects.iter().map(|object| object.id).collect();
+    Preview {
+        bounds: doc.bounds_of_with(&cache, &ids),
+        lines,
+        stitches: state.preview.stitches,
+        minutes: state.preview.minutes,
+        missing,
+        font_missing,
+        empty,
+    }
+}
+
+fn build_preview(state: &State, editor: &crate::editor::Editor) -> Preview {
+    let Draft {
+        doc,
+        mut cache,
+        missing,
+        font_missing,
+        empty,
+    } = draft(state, editor);
+    let ids: Vec<ObjectId> = doc.objects.iter().map(|object| object.id).collect();
     let output = doc.to_machine(&mut cache);
 
     let mut lines: Vec<Vec<Vec2>> = Vec::new();
@@ -716,9 +1037,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         .map_or_else(|| family_of(&state.font), |entry| entry.style.clone())
         .to_lowercase();
 
-    if state.dirty {
-        state.rebuild(app.editor());
-    }
+    state.sync(&ctx, app.editor(), false);
 
     let mut header_action: Option<HeaderAction> = None;
     let mut chosen_kind: Option<Kind> = None;
@@ -747,9 +1066,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         state.kind = kind;
         state.dirty = true;
     }
-    if state.dirty {
-        state.rebuild(app.editor());
-    }
+    state.sync(&ctx, app.editor(), false);
 
     egui::Panel::left("lettering_left")
         .exact_size(LEFT_WIDTH)
@@ -768,9 +1085,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
                     left_contents(ui, app, &mut state, palette, &entries)
                 });
         });
-    if state.dirty {
-        state.rebuild(app.editor());
-    }
+    state.sync(&ctx, app.editor(), false);
 
     egui::Panel::right("lettering_right")
         .exact_size(RIGHT_WIDTH)
@@ -787,18 +1102,16 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| right_contents(ui, app, &mut state, palette));
         });
-    if state.dirty {
-        state.rebuild(app.editor());
-    }
+    state.sync(&ctx, app.editor(), true);
 
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(palette.stage))
-        .show(ui, |ui| center_contents(ui, &state, app.editor(), palette));
+        .show(ui, |ui| {
+            center_contents(ui, &mut state, app.editor(), palette)
+        });
 
     banners(&ctx, app, &mut state, palette, min_height, &style_lower);
-    if state.dirty {
-        state.rebuild(app.editor());
-    }
+    state.sync(&ctx, app.editor(), false);
 
     let mut leave = header_action == Some(HeaderAction::Cancel);
     let mut primary = header_action == Some(HeaderAction::Primary);
@@ -951,7 +1264,7 @@ fn left_contents(
             );
             let response = response.accessible_name(tr("lettering.text_field"));
             if response.changed() {
-                state.dirty = true;
+                state.typing = true;
             }
         }
         Kind::Monogram => {
@@ -998,7 +1311,7 @@ fn left_contents(
                                 if cleaned != state.initials[index] {
                                     state.initials[index] = cleaned;
                                 }
-                                state.dirty = true;
+                                state.typing = true;
                             }
                         },
                     );
@@ -1055,7 +1368,7 @@ fn left_contents(
             && !state.samples.contains_key(&entry.reference)
         {
             let rings = sample_rings(font, &entry.family);
-            state.samples.insert(entry.reference.clone(), rings);
+            Arc::make_mut(&mut state.samples).insert(entry.reference.clone(), rings);
         }
         let sample = state.samples.get(&entry.reference).map(Vec::as_slice);
         let response = font_row(ui, p, entry, selected, warn, sample);
@@ -1249,7 +1562,7 @@ fn right_contents(ui: &mut Ui, app: &mut RicuciApp, state: &mut State, p: &Palet
     if response.changed() {
         state.height_mm = (height / HEIGHT_STEP_MM).round() * HEIGHT_STEP_MM;
         state.height_mm = state.height_mm.clamp(HEIGHT_MIN_MM, HEIGHT_MAX_MM);
-        state.dirty = true;
+        state.typing = true;
     }
 
     if show_curvature {
@@ -1270,7 +1583,7 @@ fn right_contents(ui: &mut Ui, app: &mut RicuciApp, state: &mut State, p: &Palet
             .accessible_name(curvature_label);
         if response.changed() {
             state.curvature = (percent.round() / 100.0).clamp(-1.0, 1.0);
-            state.dirty = true;
+            state.typing = true;
         }
     }
 
@@ -1293,7 +1606,7 @@ fn right_contents(ui: &mut Ui, app: &mut RicuciApp, state: &mut State, p: &Palet
     if response.changed() {
         state.spacing_mm = (spacing / SPACING_STEP_MM).round() * SPACING_STEP_MM;
         state.spacing_mm = state.spacing_mm.clamp(SPACING_MIN_MM, SPACING_MAX_MM);
-        state.dirty = true;
+        state.typing = true;
     }
 
     if show_curvature {
@@ -1361,7 +1674,6 @@ fn right_contents(ui: &mut Ui, app: &mut RicuciApp, state: &mut State, p: &Palet
             {
                 state.color = ColorChoice::Swatch(index);
                 state.color_changed = true;
-                state.dirty = true;
             }
         }
         let current = &app.editor().new_thread;
@@ -1378,7 +1690,6 @@ fn right_contents(ui: &mut Ui, app: &mut RicuciApp, state: &mut State, p: &Palet
         {
             state.color = ColorChoice::Current;
             state.color_changed = true;
-            state.dirty = true;
         }
     });
 
@@ -1460,15 +1771,18 @@ fn stitch_tile(
     response.accessible_name(label.to_owned())
 }
 
-#[derive(Clone, Copy)]
-struct PreviewMap {
-    center: Pos2,
-    mid: Vec2,
-    scale: f32,
+/// Where a preview goes on the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PreviewMap {
+    /// Where `mid` goes.
+    pub(super) center: Pos2,
+    pub(super) mid: Vec2,
+    /// Points per millimetre.
+    pub(super) scale: f32,
 }
 
 impl PreviewMap {
-    fn to_screen(self, point: Vec2) -> Pos2 {
+    pub(super) fn to_screen(self, point: Vec2) -> Pos2 {
         Pos2::new(
             self.center.x + (point.x - self.mid.x) as f32 * self.scale,
             self.center.y - (point.y - self.mid.y) as f32 * self.scale,
@@ -1497,7 +1811,7 @@ fn preview_map(hoop: Rect, bounds: Option<Bounds>) -> PreviewMap {
     }
 }
 
-fn center_contents(ui: &mut Ui, state: &State, editor: &crate::editor::Editor, p: &Palette) {
+fn center_contents(ui: &mut Ui, state: &mut State, editor: &crate::editor::Editor, p: &Palette) {
     let rect = ui.available_rect_before_wrap();
     let bottom_reserve = 64.0;
     let view = Rect::from_min_max(
@@ -1526,20 +1840,39 @@ fn center_contents(ui: &mut Ui, state: &State, editor: &crate::editor::Editor, p
     let map = preview_map(hoop, state.preview.bounds);
     let thread = state.thread(editor);
     let color = widgets::thread_color(thread.as_ref());
-    for line in &state.preview.lines {
-        if line.len() < 2 {
-            continue;
+    let key = DrawnKey {
+        map,
+        pixels_per_point: painter.pixels_per_point(),
+        halo: Color32::from_rgba_unmultiplied(p.ink3.r(), p.ink3.g(), p.ink3.b(), 60),
+        core: color,
+    };
+    let mesh = match &state.drawn {
+        Some(drawn) if drawn.key == key => Arc::clone(&drawn.mesh),
+        _ => {
+            let lines = thin_lines(
+                state.preview.lines.iter().map(Vec::as_slice),
+                map,
+                key.pixels_per_point,
+                MAX_SCREEN_SEGMENTS,
+            );
+            let mut mesh = Mesh::default();
+            let halo = Stroke::new(2.2, key.halo);
+            stroke_lines(
+                ui.ctx(),
+                &lines,
+                Some(halo),
+                Stroke::new(1.3, key.core),
+                &mut mesh,
+            );
+            let mesh = Arc::new(mesh);
+            state.drawn = Some(Drawn {
+                key,
+                mesh: Arc::clone(&mesh),
+            });
+            mesh
         }
-        let points: Vec<Pos2> = line.iter().map(|&point| map.to_screen(point)).collect();
-        painter.add(EguiShape::line(
-            points.clone(),
-            Stroke::new(
-                2.2,
-                Color32::from_rgba_unmultiplied(p.ink3.r(), p.ink3.g(), p.ink3.b(), 60),
-            ),
-        ));
-        painter.add(EguiShape::line(points, Stroke::new(1.3, color)));
-    }
+    };
+    painter.add(EguiShape::Mesh(mesh));
 
     if state.preview.empty {
         painter.text(
@@ -1954,35 +2287,87 @@ fn insert_into_drawing(app: &mut RicuciApp, state: &State) -> bool {
         });
     }
 
-    let doc = app.editor().document().clone();
-    let fonts = app.editor().fonts().clone();
-    let mut scratch = doc;
-    let mut cache = StitchCache::with_fonts(fonts);
-    let mut history = History::new();
-    let mut commands = Vec::new();
-    for object in objects {
-        let addition = auto::on_add(&scratch, scratch.objects.len(), object, &mut cache);
-        if history
-            .execute(&mut scratch, addition.command.clone())
-            .is_err()
-        {
-            return false;
+    match app.editor_mut().add_objects(objects) {
+        Ok(()) => {
+            app.clear_undo_notice();
+            let editor = app.editor_mut();
+            editor.set_selection(ids);
+            let _ = editor.refresh();
+            true
         }
-        commands.push(addition.command);
-    }
-    let command = if commands.len() == 1 {
-        match commands.pop() {
-            Some(command) => command,
-            None => return false,
+        Err(err) => {
+            app.show_command_error(&err);
+            false
         }
-    } else {
-        Command::Batch(commands)
-    };
-    let ok = app.execute_command(command, CommandKind::Add);
-    if ok {
-        let editor = app.editor_mut();
-        editor.set_selection(ids);
-        let _ = editor.refresh();
     }
-    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thin(points: &[(f32, f32)]) -> Vec<Pos2> {
+        let mut out = Vec::new();
+        let points = points.iter().map(|&(x, y)| Pos2::new(x, y));
+        thin_line(points, 0.25, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_straight_row_keeps_its_ends_only() {
+        let row: Vec<(f32, f32)> = (0..500).map(|i| (i as f32 * 0.3, 7.0)).collect();
+        assert_eq!(
+            thin(&row),
+            [Pos2::new(0.0, 7.0), Pos2::new(499.0 * 0.3, 7.0)]
+        );
+    }
+
+    #[test]
+    fn turns_and_ways_back_stay() {
+        let points = [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (2.0, 0.0), (2.0, 9.0)];
+        let expected = [(0.0, 0.0), (10.0, 0.0), (2.0, 0.0), (2.0, 9.0)];
+        assert_eq!(thin(&points), expected.map(|(x, y)| Pos2::new(x, y)));
+        assert_eq!(thin(&[(1.0, 1.0)]).len(), 1);
+        assert!(thin(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_curve_stays_within_the_tolerance() {
+        let circle: Vec<(f32, f32)> = (0..=4000)
+            .map(|i| (i as f32 / 4000.0 * std::f32::consts::TAU).sin_cos())
+            .map(|(sin, cos)| (cos * 100.0, sin * 100.0))
+            .collect();
+        let kept = thin(&circle);
+        assert!(kept.len() < 200, "{}", kept.len());
+        for pair in kept.windows(2) {
+            let middle = pair[0] + (pair[1] - pair[0]) * 0.5;
+            assert!((middle.to_vec2().length() - 100.0).abs() < 0.6);
+        }
+    }
+
+    #[test]
+    fn dense_lines_fit_the_screen_and_still_cover_it() {
+        // 4000 rows on 100 mm, each back and forth between the sides.
+        let rows: Vec<Vec2> = (0..4000)
+            .flat_map(|i| {
+                let y = f64::from(i) * 0.025;
+                let x = if i % 2 == 0 { 0.0 } else { 100.0 };
+                [Vec2::new(x, y), Vec2::new(100.0 - x, y)]
+            })
+            .collect();
+        let map = PreviewMap {
+            center: Pos2::ZERO,
+            mid: Vec2::ZERO,
+            scale: 2.0,
+        };
+        let all = thin_lines([rows.as_slice()].into_iter(), map, 1.0, 100_000);
+        assert!(all.segments >= 4000);
+        let few = thin_lines([rows.as_slice()].into_iter(), map, 1.0, 1000);
+        assert!(few.segments <= 1000, "{}", few.segments);
+        // No gap of more than two pixels between the rows that are left.
+        let mut ys: Vec<f32> = few.runs.iter().flatten().map(|p| p.y).collect();
+        ys.sort_by(f32::total_cmp);
+        assert!(ys.windows(2).all(|w| w[1] - w[0] <= 2.0));
+        assert!(ys[0] <= -198.0 && ys[ys.len() - 1] >= -1.0);
+    }
 }
