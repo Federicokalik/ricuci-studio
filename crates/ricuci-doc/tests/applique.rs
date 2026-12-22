@@ -52,7 +52,10 @@ fn an_applique_takes_only_cut_contours() {
         ricuci_doc::validate::object(&ring(ContourRole::Add)),
         Err(CommandError::StitchNotAllowed(ObjectId(1)))
     );
-    assert_eq!(ricuci_doc::validate::object(&ring(ContourRole::Cut)), Ok(()));
+    assert_eq!(
+        ricuci_doc::validate::object(&ring(ContourRole::Cut)),
+        Ok(())
+    );
 }
 
 #[test]
@@ -61,7 +64,11 @@ fn the_cover_includes_half_the_border() {
     // Ring between radii 8 and 20, widened by 1.5 mm on both sides of each
     // ring: between 6.5 and 21.5.
     let expected = std::f64::consts::PI * (21.5 * 21.5 - 6.5 * 6.5);
-    assert!((cover.area() - expected).abs() / expected < 0.01, "{}", cover.area());
+    assert!(
+        (cover.area() - expected).abs() / expected < 0.01,
+        "{}",
+        cover.area()
+    );
 }
 
 #[test]
@@ -83,5 +90,8 @@ fn an_applique_survives_the_ric_file() {
     };
     let bytes = native::save(&doc, &meta).unwrap();
     assert_eq!(native::load(&bytes).unwrap(), doc);
-    assert_eq!(native::save(&native::load(&bytes).unwrap(), &meta).unwrap(), bytes);
+    assert_eq!(
+        native::save(&native::load(&bytes).unwrap(), &meta).unwrap(),
+        bytes
+    );
 }
