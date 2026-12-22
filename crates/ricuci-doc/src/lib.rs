@@ -31,6 +31,7 @@ pub mod auto;
 pub mod check;
 pub mod density;
 pub mod order;
+pub mod text;
 
 mod command;
 mod document;
