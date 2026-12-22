@@ -57,6 +57,13 @@ pub const MIN_TOLERANCE_MM: f64 = 0.01;
 /// beyond any hoop.
 pub const MAX_COORDINATE_MM: f64 = 2_000.0;
 
+/// Widest blanket stitch and widest border of an appliqué, mm: as the widest
+/// satin column of a document.
+pub const MAX_BORDER_WIDTH_MM: f64 = 50.0;
+
+/// Most work of one appliqué ([`applique_within`]).
+pub const APPLIQUE_WORK: u64 = zones::WORK_BUDGET as u64;
+
 /// Most stitches one object may give. The generators estimate the count from
 /// the shape and the parameters before they allocate anything.
 pub const MAX_STITCHES: u32 = 1_000_000;
@@ -338,7 +345,8 @@ pub enum StitchError {
     /// A region's contour is not closed.
     OpenRegion,
     /// The shape is larger than [`MAX_COORDINATE_MM`], or the shape with its
-    /// parameters would give more than [`MAX_STITCHES`] stitches.
+    /// parameters would give more than [`MAX_STITCHES`] stitches, or a stitch
+    /// beyond that coordinate.
     TooLarge,
     /// Placeholder of the P7 contracts (W0); removed at the end of the phase.
     NotImplemented,
@@ -485,12 +493,13 @@ pub fn satin_fill(
 pub fn blanket(path: &Path, params: &BlanketParams) -> Result<Vec<StitchPoint>, StitchError> {
     let length = check_path(path)?;
     at_least("width", params.width, MIN_STEP_MM)?;
+    at_most("width", params.width, MAX_BORDER_WIDTH_MM)?;
     at_least("spacing", params.spacing, MIN_STEP_MM)?;
     at_least("curve_tolerance", params.curve_tolerance, MIN_TOLERANCE_MM)?;
     let vertices = flatten_count(path, params.curve_tolerance * 0.1)? as f64;
     // Three stitches per tooth, three per vertex with a corner tooth.
     within_budget(3.0 * (length / params.spacing + vertices) + length / 2.5)?;
-    check_result(blanket::generate(path, params)?)
+    check_sideways(blanket::generate(path, params)?)
 }
 
 /// The passes of an appliqué on a closed region (ADR 0020, point 3), with a
@@ -502,8 +511,32 @@ pub fn blanket(path: &Path, params: &BlanketParams) -> Result<Vec<StitchPoint>, 
 ///
 /// As [`fill`]; [`StitchError::OpenRegion`] for an open ring.
 pub fn applique(region: &Region, params: &AppliqueParams) -> Result<Vec<StitchPoint>, StitchError> {
+    applique_within(region, params, APPLIQUE_WORK).0
+}
+
+/// As [`applique`], with at most `units` of work (up to [`APPLIQUE_WORK`],
+/// about half a second), and the units it took: they depend on the input
+/// only (ADR 0018). An appliqué that stops for lack of units is
+/// [`StitchError::TooLarge`] and took them all.
+pub fn applique_within(
+    region: &Region,
+    params: &AppliqueParams,
+    units: u64,
+) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
+    if let Err(error) = check_applique(region, params) {
+        return (Err(error), 0);
+    }
+    let units = units.min(APPLIQUE_WORK) as usize;
+    let mut budget = zones::Budget::new(units);
+    let result = applique::generate(region, params, &mut budget).and_then(check_sideways);
+    (result, (units - budget.left()) as u64)
+}
+
+/// The parameters and the size of an appliqué.
+fn check_applique(region: &Region, params: &AppliqueParams) -> Result<(), StitchError> {
     let (length, vertices) = check_region(region, 0.01)?;
     at_least("border_width", params.border_width, MIN_STEP_MM)?;
+    at_most("border_width", params.border_width, MAX_BORDER_WIDTH_MM)?;
     at_most("density", params.density, 1.0 / MIN_STEP_MM)?;
     // Placement and two rounds of tack-down, then the border: crossings and
     // underlay runs of a satin, or three stitches per tooth.
@@ -519,8 +552,7 @@ pub fn applique(region: &Region, params: &AppliqueParams) -> Result<Vec<StitchPo
         }
         None => 3.0 * (length / 2.5 + vertices),
     };
-    within_budget(lines + border)?;
-    check_result(applique::generate(region, params)?)
+    within_budget(lines + border)
 }
 
 /// Checks every contour of a region and returns an upper bound of their
@@ -544,6 +576,19 @@ fn check_result(points: Vec<StitchPoint>) -> Result<Vec<StitchPoint>, StitchErro
     } else {
         Ok(points)
     }
+}
+
+/// As [`check_result`], for stitches that leave the path sideways: none is
+/// beyond [`MAX_COORDINATE_MM`].
+fn check_sideways(points: Vec<StitchPoint>) -> Result<Vec<StitchPoint>, StitchError> {
+    let limit = StitchPoint::from_mm(Vec2::new(MAX_COORDINATE_MM, 0.0), Kind::Stitch).x;
+    if points
+        .iter()
+        .any(|p| !(-limit..=limit).contains(&p.x) || !(-limit..=limit).contains(&p.y))
+    {
+        return Err(StitchError::TooLarge);
+    }
+    check_result(points)
 }
 
 // Count the same subdivisions as the geometry flattener without allocating vertices.
