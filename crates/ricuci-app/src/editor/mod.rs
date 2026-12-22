@@ -41,6 +41,7 @@ use ricuci_doc::{
 };
 use ricuci_formats::Format;
 
+use crate::actions::{self, Disabled};
 use crate::mesh::{self, StitchMesh};
 
 /// Source of the generation numbers: every rebuilt mesh gets the next one, in
@@ -209,6 +210,24 @@ pub struct Editor {
     /// The box of the selection, which the overlay, the tools and the
     /// properties ask for at every frame.
     selection_box: RefCell<Option<SelectionBox>>,
+    /// Whether Unisci and Sottrai apply to the selection, which the command
+    /// list and the properties ask for at every frame.
+    joins: RefCell<Option<KeptJoins>>,
+}
+
+/// The answers of Unisci and Sottrai on a selection: why each is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Joins {
+    pub merge: Result<(), Disabled>,
+    pub subtract: Result<(), Disabled>,
+}
+
+/// The answers for the objects `ids` in the document of `generation`.
+#[derive(Debug)]
+struct KeptJoins {
+    generation: u64,
+    ids: Vec<ObjectId>,
+    joins: Joins,
 }
 
 /// The box of the objects `ids` in the document of `generation`.
@@ -265,6 +284,7 @@ impl Editor {
             optimal_order: None,
             outlines: RefCell::default(),
             selection_box: RefCell::default(),
+            joins: RefCell::default(),
         };
         editor.refresh();
         editor
@@ -544,6 +564,33 @@ impl Editor {
                 _ => object.bounds(),
             })
             .reduce(Bounds::union)
+    }
+
+    /// Whether Unisci and Sottrai apply to the selection, computed once per
+    /// generation and selection, as [`Self::bounds_of`].
+    pub(crate) fn joins(&self) -> Joins {
+        let ids = &self.selection;
+        let compute = || Joins {
+            merge: actions::merge_from_selection(&self.doc, ids).map(|_| ()),
+            subtract: actions::subtract_from_selection(&self.doc, ids).map(|_| ()),
+        };
+        if self.stale {
+            return compute();
+        }
+        let mut kept = self.joins.borrow_mut();
+        if let Some(kept) = kept.as_ref()
+            && kept.generation == self.generation
+            && kept.ids == *ids
+        {
+            return kept.joins;
+        }
+        let joins = compute();
+        *kept = Some(KeptJoins {
+            generation: self.generation,
+            ids: ids.clone(),
+            joins,
+        });
+        joins
     }
 
     /// The fonts the texts of the document can use (ADR 0019, point 10).
@@ -936,6 +983,35 @@ mod tests {
         assert_eq!(editor.bounds_of(editor.selection()), {
             editor.document().bounds_of(&ids[..11])
         });
+    }
+
+    #[test]
+    fn the_answers_of_the_joins_are_computed_once_per_generation() {
+        let (mut editor, ids) = squares(3);
+        let direct = |editor: &Editor| Joins {
+            merge: actions::merge_from_selection(&editor.doc, &editor.selection).map(|_| ()),
+            subtract: actions::subtract_from_selection(&editor.doc, &editor.selection).map(|_| ()),
+        };
+        editor.set_selection(ids[..2].to_vec());
+        let first = editor.joins();
+        assert_eq!(first, direct(&editor));
+
+        // A mark in the kept answers: the next calls do not compute.
+        let mark = Joins {
+            merge: Err(Disabled::NothingToRedo),
+            subtract: Err(Disabled::NothingToRedo),
+        };
+        editor.joins.borrow_mut().as_mut().unwrap().joins = mark;
+        assert_eq!(editor.joins(), mark);
+        editor.set_selection(ids.clone());
+        assert_eq!(editor.joins(), direct(&editor));
+        editor.joins.borrow_mut().as_mut().unwrap().joins = mark;
+        editor
+            .execute(Command::RemoveObjects { ids: vec![ids[2]] })
+            .unwrap();
+        assert_eq!(editor.joins(), direct(&editor));
+        editor.refresh();
+        assert_eq!(editor.joins(), direct(&editor));
     }
 
     #[test]
