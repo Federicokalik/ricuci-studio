@@ -62,7 +62,6 @@ fn needle_points(design: &MachineDesign) -> Vec<(i64, i64)> {
 }
 
 #[test]
-#[ignore = "P8 D"]
 fn parts_written_as_pes_and_dst_read_back_within_a_tenth() {
     let doc = design();
     let plan = split::split(&doc, &mut StitchCache::new(), &SplitOptions::default()).unwrap();

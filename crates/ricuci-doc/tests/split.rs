@@ -13,12 +13,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use ricuci_doc::machine::Command as Machine;
-use ricuci_doc::split::{self, Assignment, Part, Source, SplitOptions};
+use ricuci_doc::split::{
+    self, Assignment, Orientation, Part, Source, SplitError, SplitOptions, SplitProblem,
+};
 use ricuci_doc::{
-    BlockKind, BlockPoint, Command, Document, FillParams, History, MachineOutput, Node, NodeKind,
-    Object, ObjectBody, ObjectId, RunningParams, Shape, StitchCache, StitchSpec, Thread, Vec2,
+    AppliqueParams, BlockKind, BlockPoint, BuiltinFont, Command, Contour, ContourRole, Document,
+    FillParams, FontRef, History, MachineOutput, Node, NodeKind, Object, ObjectBody, ObjectId,
+    Placement, RunningParams, SatinFillParams, SatinParams, Shape, StitchCache, StitchSpec,
+    TextLayout, TextObject, TextSpec, TextStitch, Thread, Vec2,
 };
 
 const LEFT_LEAF: &str = "Foglia sinistra";
@@ -152,7 +157,6 @@ fn plan() -> (Document, split::SplitPlan) {
 }
 
 #[test]
-#[ignore = "P8 D"]
 fn the_layout_needs_two_turned_hoops() {
     let doc = design();
     let mut cache = StitchCache::new();
@@ -182,7 +186,6 @@ fn the_layout_needs_two_turned_hoops() {
 }
 
 #[test]
-#[ignore = "P8 D"]
 fn every_part_fits_its_hoop_and_its_offset_is_exact() {
     let (_, plan) = plan();
     assert_eq!(plan.parts.len(), 2);
@@ -204,7 +207,6 @@ fn every_part_fits_its_hoop_and_its_offset_is_exact() {
 }
 
 #[test]
-#[ignore = "P8 D"]
 fn whole_objects_recompose_exactly() {
     let (doc, plan) = plan();
     let original = doc.to_machine(&mut StitchCache::new());
@@ -232,7 +234,6 @@ fn whole_objects_recompose_exactly() {
 }
 
 #[test]
-#[ignore = "P8 D"]
 fn shared_marks_are_at_the_same_place_and_sewn_first() {
     let (_, plan) = plan();
     for part in &plan.parts {
@@ -268,7 +269,6 @@ fn shared_marks_are_at_the_same_place_and_sewn_first() {
 }
 
 #[test]
-#[ignore = "P8 D"]
 fn a_cut_fill_keeps_the_rows_of_the_whole_and_covers_it() {
     let (doc, plan) = plan();
     let original = doc.to_machine(&mut StitchCache::new());
@@ -308,7 +308,6 @@ fn a_cut_fill_keeps_the_rows_of_the_whole_and_covers_it() {
 }
 
 #[test]
-#[ignore = "P8 D"]
 fn every_stitch_of_a_cut_block_is_in_one_part() {
     let (doc, plan) = plan();
     let original = doc.to_machine(&mut StitchCache::new());
@@ -340,9 +339,638 @@ fn every_stitch_of_a_cut_block_is_in_one_part() {
 }
 
 #[test]
-#[ignore = "P8 D"]
 fn the_division_is_deterministic() {
     let (_, a) = plan();
     let (_, b) = plan();
     assert_eq!(a, b);
+}
+
+// Beyond the DoD: options, problems, empty cells, times.
+
+fn doc_of(objects: Vec<Object>) -> Document {
+    let mut doc = Document::new();
+    doc.next_id = objects.iter().map(|o| o.id.0 + 1).max().unwrap_or(0);
+    doc.objects = objects;
+    doc
+}
+
+fn fill_rect(id: u64, min: (f64, f64), max: (f64, f64)) -> Object {
+    shape_object(
+        ObjectId(id),
+        "Rettangolo",
+        0x0055_7F49,
+        Shape::rect(Vec2::new(min.0, min.1), Vec2::new(max.0, max.1)),
+        StitchSpec::Fill(FillParams::default()),
+    )
+}
+
+fn split_of(doc: &Document, options: &SplitOptions) -> split::SplitPlan {
+    split::split(doc, &mut StitchCache::new(), options).unwrap()
+}
+
+/// What holds for every division: the parts follow the preview, every record
+/// is in the hoop field, the ids are unique, the marks come first.
+fn assert_sound(name: &str, plan: &split::SplitPlan) {
+    let layout = &plan.layout;
+    assert_eq!(layout.cells.len(), layout.columns * layout.rows, "{name}");
+    for (i, cell) in layout.cells.iter().enumerate() {
+        assert_eq!(cell.index, i, "{name}");
+    }
+    let full: BTreeSet<usize> = layout
+        .assignment
+        .iter()
+        .flat_map(|(_, a)| match a {
+            Assignment::Whole(cell) => vec![*cell],
+            Assignment::Letters(cells) | Assignment::Cut(cells) => cells.clone(),
+            Assignment::Left => Vec::new(),
+        })
+        .collect();
+    let indices: Vec<usize> = plan.parts.iter().map(|p| p.cell.index).collect();
+    assert_eq!(indices, full.into_iter().collect::<Vec<_>>(), "{name}");
+    let half = layout.field_mm.map(|side| side * 5.0 + 0.5);
+    let mut previous: Option<&Part> = None;
+    for part in &plan.parts {
+        assert_eq!(part.cell, layout.cells[part.cell.index], "{name}");
+        let ids: BTreeSet<_> = part.document.objects.iter().map(|o| o.id).collect();
+        assert_eq!(ids.len(), part.document.objects.len(), "{name}");
+        assert!(ids.iter().all(|id| id.0 < part.document.next_id), "{name}");
+        let order: Vec<_> = part.sources.iter().map(|s| s.0).collect();
+        let objects: Vec<_> = part.document.objects.iter().map(|o| o.id).collect();
+        assert_eq!(order, objects, "{name}");
+        let output = part.document.to_machine(&mut StitchCache::new());
+        assert!(output.skipped.is_empty(), "{name}: {:?}", output.skipped);
+        let e = output.design.extents();
+        assert!(
+            e.min_x >= -half[0] && e.max_x <= half[0] && e.min_y >= -half[1] && e.max_y <= half[1],
+            "{name}, part {}: {e:?} in {half:?}",
+            part.cell.index
+        );
+        for mark in &part.marks {
+            assert!(mark.parts.contains(&part.cell.index), "{name}");
+            assert!(mark.parts.iter().all(|p| indices.contains(p)), "{name}");
+        }
+        let moved = previous.map_or(Vec2::ZERO, |p| part.cell.hoop_center - p.cell.hoop_center);
+        assert!(
+            (part.move_from_previous_mm - moved).length() < 1e-9,
+            "{name}"
+        );
+        previous = Some(part);
+    }
+}
+
+#[test]
+fn invalid_options_and_an_empty_document_are_errors() {
+    let doc = design();
+    let with = |change: fn(&mut SplitOptions)| {
+        let mut options = SplitOptions::default();
+        change(&mut options);
+        split::layout(&doc, &mut StitchCache::new(), &options)
+    };
+    for change in [
+        (|o| o.hoop_mm = [0.0, 180.0]) as fn(&mut SplitOptions),
+        |o| o.hoop_mm = [130.0, -1.0],
+        |o| o.hoop_mm = [f64::NAN, 180.0],
+        |o| o.hoop_mm = [f64::INFINITY, 180.0],
+    ] {
+        assert_eq!(with(change), Err(SplitError::InvalidOptions("hoop_mm")));
+    }
+    for change in [
+        (|o| o.overlap_mm = -0.1) as fn(&mut SplitOptions),
+        |o| o.overlap_mm = 30.1,
+        |o| o.overlap_mm = f64::NAN,
+        |o| {
+            o.hoop_mm = [39.0, 180.0];
+            o.overlap_mm = 30.0;
+        },
+    ] {
+        assert_eq!(with(change), Err(SplitError::InvalidOptions("overlap_mm")));
+    }
+    assert_eq!(
+        with(|o| {
+            o.hoop_mm = [15.0, 15.0];
+            o.overlap_mm = 0.0;
+        }),
+        Err(SplitError::TooManyParts)
+    );
+    let empty = Document::new();
+    let options = SplitOptions::default();
+    assert_eq!(
+        split::layout(&empty, &mut StitchCache::new(), &options),
+        Err(SplitError::Empty)
+    );
+    assert_eq!(
+        split::split(&empty, &mut StitchCache::new(), &options),
+        Err(SplitError::Empty)
+    );
+}
+
+#[test]
+fn a_design_that_fits_gives_one_part_without_marks() {
+    let doc = doc_of(vec![fill_rect(3, (200.0, 100.0), (260.0, 140.0))]);
+    let plan = split_of(&doc, &SplitOptions::default());
+    assert_sound("one hoop", &plan);
+    assert_eq!(plan.parts.len(), 1);
+    assert!(plan.layout.cuts.is_empty() && plan.layout.marks.is_empty());
+    let part = &plan.parts[0];
+    assert_eq!(part.sources, [(ObjectId(3), Source::Object(ObjectId(3)))]);
+    let output = part.document.to_machine(&mut StitchCache::new());
+    assert!(
+        output
+            .design
+            .records
+            .iter()
+            .all(|r| r.command != Machine::Stop)
+    );
+}
+
+/// Every option of the interface on the design of the DoD.
+#[test]
+fn every_option_gives_parts_that_fit() {
+    let doc = design();
+    for smart in [true, false] {
+        for overlap_mm in [0.0, 0.5, 3.0, 20.0, 30.0] {
+            for orientation in [
+                Orientation::Auto,
+                Orientation::Horizontal,
+                Orientation::Vertical,
+            ] {
+                let options = SplitOptions {
+                    overlap_mm,
+                    orientation,
+                    smart,
+                    basting: true,
+                    ..SplitOptions::default()
+                };
+                let name = format!("{options:?}");
+                let plan = split_of(&doc, &options);
+                assert_sound(&name, &plan);
+                assert!(plan.layout.problems.is_empty(), "{name}");
+                assert_eq!(plan.layout.marks.is_empty(), overlap_mm < 2.2, "{name}");
+                for part in &plan.parts {
+                    assert_eq!(part.sources[0].1, Source::Basting, "{name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn upright_hoops_need_three_parts_from_the_centre() {
+    let options = SplitOptions {
+        orientation: Orientation::Vertical,
+        ..SplitOptions::default()
+    };
+    let plan = split_of(&design(), &options);
+    assert!(!plan.layout.turned);
+    assert_eq!((plan.layout.columns, plan.layout.rows), (3, 1));
+    let columns: Vec<_> = plan.layout.cells.iter().map(|c| c.column).collect();
+    assert_eq!(columns, [1, 0, 2], "the centre, then the left one on a tie");
+    assert_eq!(plan.parts.len(), 3);
+}
+
+#[test]
+fn without_the_smart_cut_an_object_on_the_line_is_cut() {
+    // On the cut line, but it fits either hoop.
+    let mut doc = design();
+    doc.objects.push(fill_rect(50, (-3.0, 10.0), (4.0, 30.0)));
+    doc.next_id = 51;
+    let assignment = |smart: bool| {
+        let options = SplitOptions {
+            smart,
+            ..SplitOptions::default()
+        };
+        let plan = split_of(&doc, &options);
+        assert_sound("on the line", &plan);
+        let place = plan.layout.assignment.last().unwrap().1.clone();
+        (plan, place)
+    };
+    let (plan, place) = assignment(true);
+    assert!(matches!(place, Assignment::Whole(_)), "{place:?}");
+    assert!(
+        plan.layout.cuts[0].points.len() > 2,
+        "the line goes around it"
+    );
+    let (plan, place) = assignment(false);
+    assert_eq!(place, Assignment::Cut(vec![0, 1]));
+    assert_eq!(plan.layout.cuts[0].points.len(), 2);
+}
+
+#[test]
+fn an_applique_is_never_cut() {
+    let applique = |id: u64, half: f64| {
+        shape_object(
+            ObjectId(id),
+            "Appliqué",
+            0x00C0_392B,
+            Shape::ellipse(Vec2::ZERO, half, 20.0),
+            StitchSpec::Applique(AppliqueParams::default()),
+        )
+    };
+    for smart in [true, false] {
+        let options = SplitOptions {
+            smart,
+            ..SplitOptions::default()
+        };
+        // Too large for any hoop.
+        let doc = doc_of(vec![
+            applique(1, 120.0),
+            fill_rect(2, (-120.0, 25.0), (-100.0, 40.0)),
+        ]);
+        let plan = split_of(&doc, &options);
+        assert_sound("large appliqué", &plan);
+        assert_eq!(
+            plan.layout.problems,
+            [SplitProblem::TooLarge(ObjectId(1))],
+            "smart {smart}"
+        );
+        assert_eq!(plan.layout.assignment[0].1, Assignment::Left);
+        assert_eq!(plan.parts.len(), 1);
+        // On the line, whole in one part.
+        let doc = doc_of(vec![
+            applique(1, 3.0),
+            fill_rect(2, (-120.0, 25.0), (120.0, 40.0)),
+        ]);
+        let plan = split_of(&doc, &options);
+        assert_sound("appliqué on the line", &plan);
+        assert!(matches!(plan.layout.assignment[0].1, Assignment::Whole(_)));
+    }
+}
+
+fn text(id: u64, content: &str, height_mm: f64) -> Object {
+    Object {
+        id: ObjectId(id),
+        name: "Testo".into(),
+        thread: Some(Thread::rgb(0x001F_2E5A)),
+        body: ObjectBody::Text(TextObject {
+            spec: TextSpec {
+                text: content.into(),
+                font: FontRef::Builtin(BuiltinFont::BebasNeue),
+                height_mm,
+                spacing_mm: 2.0,
+                kerning: true,
+                layout: TextLayout::Line { curvature: 0.0 },
+                tie_letters: true,
+            },
+            stitch: TextStitch::Satin(SatinFillParams::default()),
+            placement: Placement {
+                origin: Vec2::ZERO,
+                angle_deg: 0.0,
+            },
+        }),
+    }
+}
+
+fn stitch_set(points: impl IntoIterator<Item = (f64, f64)>) -> BTreeSet<(i64, i64)> {
+    points.into_iter().map(rounded).collect()
+}
+
+#[test]
+fn a_wide_text_is_divided_by_letters() {
+    let doc = doc_of(vec![text(1, "RICUCI STUDIO", 50.0)]);
+    let original = doc.to_machine(&mut StitchCache::new());
+    let whole = stitch_set(
+        records_of(&original, ObjectId(1))
+            .iter()
+            .filter(|r| r.command == Machine::Stitch)
+            .map(|r| (r.x, r.y)),
+    );
+    for smart in [true, false] {
+        let options = SplitOptions {
+            smart,
+            ..SplitOptions::default()
+        };
+        let plan = split_of(&doc, &options);
+        assert_sound("text", &plan);
+        let Assignment::Letters(cells) = &plan.layout.assignment[0].1 else {
+            panic!("{:?}", plan.layout.assignment);
+        };
+        assert!(cells.len() >= 2);
+        // Letters are never cut: apart from the joins between them, which
+        // depend on the neighbours, the parts have the stitches of the whole.
+        let mut parts = BTreeSet::new();
+        for part in &plan.parts {
+            let output = part.document.to_machine(&mut StitchCache::new());
+            let own = stitch_set(stitches_from(part, &output, ObjectId(1)));
+            assert!(parts.is_disjoint(&own), "a letter is in one part");
+            parts.extend(own);
+        }
+        let same = whole.intersection(&parts).count();
+        assert!(
+            same * 100 >= whole.len() * 95,
+            "{same} of {} stitches",
+            whole.len()
+        );
+    }
+}
+
+#[test]
+fn a_letter_larger_than_the_hoop_is_a_problem() {
+    let doc = doc_of(vec![
+        text(1, "MM", 200.0),
+        fill_rect(2, (0.0, 0.0), (20.0, 20.0)),
+    ]);
+    let plan = split_of(&doc, &SplitOptions::default());
+    assert_sound("large letter", &plan);
+    assert_eq!(plan.layout.assignment[0].1, Assignment::Left);
+    assert_eq!(plan.layout.problems, [SplitProblem::TooLarge(ObjectId(1))]);
+}
+
+/// Two objects in opposite corners: the other two cells are empty.
+#[test]
+fn an_empty_cell_gives_no_part_and_no_marks() {
+    let options = SplitOptions {
+        orientation: Orientation::Horizontal,
+        ..SplitOptions::default()
+    };
+    let near = fill_rect(1, (-150.0, 60.0), (-110.0, 100.0));
+    let far = fill_rect(2, (110.0, -100.0), (150.0, -60.0));
+    let doc = doc_of(vec![near.clone(), far.clone()]);
+    let plan = split_of(&doc, &options);
+    assert_sound("two corners", &plan);
+    assert_eq!((plan.layout.columns, plan.layout.rows), (2, 2));
+    assert_eq!(plan.layout.cells.len(), 4, "the preview keeps every cell");
+    let indices: Vec<_> = plan.parts.iter().map(|p| p.cell.index).collect();
+    assert_eq!(indices, [0, 3], "cell indices, not positions");
+    assert_eq!(plan.layout.cuts.len(), 4);
+    assert!(
+        plan.layout.marks.is_empty(),
+        "no line between two full cells"
+    );
+    // From the first part to the second one, over the empty cells.
+    let step = plan.parts[1].move_from_previous_mm;
+    assert!(step.x > 100.0 && step.y < -50.0, "{step:?}");
+
+    // A third corner: marks only on the two lines between full cells.
+    let third = fill_rect(3, (110.0, 60.0), (150.0, 100.0));
+    let plan = split_of(&doc_of(vec![near, far, third]), &options);
+    assert_sound("three corners", &plan);
+    let indices: Vec<_> = plan.parts.iter().map(|p| p.cell.index).collect();
+    assert_eq!(indices, [0, 1, 3]);
+    let lines: BTreeSet<_> = plan
+        .layout
+        .marks
+        .iter()
+        .map(|m| (m.label, m.parts))
+        .collect();
+    assert_eq!(
+        lines.into_iter().collect::<Vec<_>>(),
+        [('A', [0, 1]), ('B', [1, 3])]
+    );
+    assert_eq!(plan.layout.marks.len(), 4);
+}
+
+/// Fills with a hole and a knockout, columns, closed lines and curves on a
+/// grid of four cells, with whole objects around the crossing of the lines.
+#[test]
+fn every_kind_of_object_is_cut_on_a_grid_of_four() {
+    let mut ring = shape_object(
+        ObjectId(1),
+        "Anello",
+        0x0055_7F49,
+        Shape::ellipse(Vec2::ZERO, 150.0, 105.0),
+        StitchSpec::Fill(FillParams::default()),
+    );
+    if let ObjectBody::Shape {
+        contours,
+        knockouts,
+        ..
+    } = &mut ring.body
+    {
+        contours.push(Contour {
+            shape: Shape::ellipse(Vec2::ZERO, 90.0, 60.0),
+            role: ContourRole::Cut,
+        });
+        knockouts.push(ObjectId(2));
+    }
+    let above = fill_rect(2, (-20.0, 70.0), (15.0, 95.0));
+    let column = shape_object(
+        ObjectId(3),
+        "Colonna",
+        0x00D8_738D,
+        Shape::ellipse(Vec2::ZERO, 80.0, 50.0),
+        StitchSpec::Satin(SatinParams::default()),
+    );
+    let line = shape_object(
+        ObjectId(4),
+        "Linea",
+        0x006B_4A2F,
+        Shape::ellipse(Vec2::ZERO, 70.0, 40.0),
+        StitchSpec::Running(RunningParams::default()),
+    );
+    let small = fill_rect(5, (-6.0, -25.0), (8.0, -10.0));
+    let doc = doc_of(vec![ring, above, column, line, small]);
+    for smart in [true, false] {
+        for overlap_mm in [1.0, 20.0, 30.0] {
+            let options = SplitOptions {
+                smart,
+                overlap_mm,
+                orientation: Orientation::Horizontal,
+                ..SplitOptions::default()
+            };
+            let name = format!("smart {smart}, overlap {overlap_mm}");
+            let plan = split_of(&doc, &options);
+            assert_sound(&name, &plan);
+            assert_eq!(plan.parts.len(), 4, "{name}");
+            for index in [0, 2, 3] {
+                assert_eq!(
+                    plan.layout.assignment[index].1,
+                    Assignment::Cut(vec![0, 1, 2, 3]),
+                    "{name}, object {index}"
+                );
+            }
+            // The pieces of the ring sew the same places as the whole, with
+            // its hole and its knockout: squares of 3 mm, or the next ones.
+            let original = doc.to_machine(&mut StitchCache::new());
+            let squares = |points: Vec<(f64, f64)>| -> BTreeSet<(i64, i64)> {
+                points
+                    .into_iter()
+                    .map(|p| ((p.0 / 30.0).floor() as i64, (p.1 / 30.0).floor() as i64))
+                    .collect()
+            };
+            let stitches = records_of(&original, ObjectId(1))
+                .iter()
+                .filter(|r| r.command == Machine::Stitch);
+            let whole = squares(stitches.map(|r| (r.x, r.y)).collect());
+            let pieces = squares(
+                plan.parts
+                    .iter()
+                    .flat_map(|part| {
+                        let output = part.document.to_machine(&mut StitchCache::new());
+                        stitches_from(part, &output, ObjectId(1))
+                    })
+                    .collect(),
+            );
+            for (a, b) in [(&whole, &pieces), (&pieces, &whole)] {
+                for &(x, y) in a {
+                    let near = (-1..=1).any(|dx| (-1..=1).any(|dy| b.contains(&(x + dx, y + dy))));
+                    assert!(near, "{name}: ring at {x}, {y}");
+                }
+            }
+            // The pieces cover the lines: a stitch of a piece within a
+            // stitch length of every stitch of the whole.
+            for id in [3, 4].map(ObjectId) {
+                let pieces: Vec<(f64, f64)> = plan
+                    .parts
+                    .iter()
+                    .flat_map(|part| {
+                        let output = part.document.to_machine(&mut StitchCache::new());
+                        stitches_from(part, &output, id)
+                    })
+                    .collect();
+                for r in records_of(&original, id)
+                    .iter()
+                    .filter(|r| r.command == Machine::Stitch)
+                {
+                    let near = pieces.iter().any(|p| {
+                        let (dx, dy) = (p.0 - r.x, p.1 - r.y);
+                        dx * dx + dy * dy <= 20.0 * 20.0
+                    });
+                    assert!(near, "{name}, object {id:?} at {}, {}", r.x, r.y);
+                }
+            }
+        }
+    }
+}
+
+/// A block of long stitches, jumps, trims and stops: nothing is lost, and
+/// the pieces have a tie at both ends.
+#[test]
+fn a_cut_block_keeps_its_commands_and_gets_ties() {
+    let point = |x: f64, y: f64, kind| BlockPoint {
+        pos: Vec2::new(x, y),
+        kind,
+    };
+    let mut points = vec![point(-130.0, 0.0, BlockKind::Jump)];
+    for i in 0..=26 {
+        points.push(point(-130.0 + 5.0 * f64::from(i), 0.0, BlockKind::Stitch));
+    }
+    points.push(point(0.0, 0.0, BlockKind::Stop));
+    for i in 0..=26 {
+        points.push(point(5.0 * f64::from(i), 4.0, BlockKind::Stitch));
+    }
+    points.push(point(130.0, 4.0, BlockKind::Trim));
+    points.push(point(-125.0, 10.0, BlockKind::Jump));
+    points.push(point(-120.0, 10.0, BlockKind::Stitch));
+    let block = Object {
+        id: ObjectId(1),
+        name: BLOCK.into(),
+        thread: Some(Thread::rgb(0x002E_4F8F)),
+        body: ObjectBody::StitchBlock {
+            points,
+            color_change_at: None,
+        },
+    };
+    let doc = doc_of(vec![block]);
+    let options = SplitOptions {
+        marks: false,
+        ..SplitOptions::default()
+    };
+    let plan = split_of(&doc, &options);
+    assert_sound("block", &plan);
+    assert_eq!(plan.parts.len(), 2);
+    let mut stops = 0;
+    for part in &plan.parts {
+        let ObjectBody::StitchBlock { points, .. } = &part.document.objects[0].body else {
+            panic!("a part has only blocks");
+        };
+        assert_eq!(points[0].kind, BlockKind::Jump);
+        stops += points.iter().filter(|p| p.kind == BlockKind::Stop).count();
+        // The tie at the start: 0.5, 1.0 and 0.5 mm from it.
+        let from = points[0].pos;
+        let first = points
+            .iter()
+            .position(|p| p.kind == BlockKind::Stitch && (p.pos - from).length() > 0.01);
+        let tie: Vec<f64> = points[first.unwrap()..][..3]
+            .iter()
+            .map(|p| ((p.pos - from).length() * 10.0).round() / 10.0)
+            .collect();
+        assert_eq!(tie, [0.5, 1.0, 0.5]);
+        // And at the end, back along the last stitch.
+        let stitches: Vec<Vec2> = points
+            .iter()
+            .filter(|p| p.kind == BlockKind::Stitch)
+            .map(|p| p.pos)
+            .collect();
+        let [end, a, b, c] = stitches[stitches.len() - 4..] else {
+            panic!("a run with a tie");
+        };
+        let tie = [a, b, c].map(|p| ((p - end).length() * 10.0).round() / 10.0);
+        assert_eq!(tie, [0.5, 1.0, 0.5]);
+    }
+    assert_eq!(stops, 1);
+}
+
+/// The hash of the parts of the DoD design: the same on every platform.
+#[test]
+fn the_parts_do_not_change() {
+    let (_, plan) = plan();
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for part in &plan.parts {
+        for r in part
+            .document
+            .to_machine(&mut StitchCache::new())
+            .design
+            .records
+        {
+            let record = [r.x.round() as i64, r.y.round() as i64, r.command as i64];
+            for byte in record.into_iter().flat_map(i64::to_le_bytes) {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    assert_eq!(h, PARTS, "{h:#x}");
+}
+
+const PARTS: u64 = 0xdaf9_ef92_b599_abbf;
+
+/// The best of five: other tests share the processor.
+fn best(mut run: impl FnMut()) -> Duration {
+    (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            run();
+            start.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn the_preview_of_a_thousand_objects_is_fast() {
+    let objects = (0..1000u32)
+        .map(|i| {
+            let (x, y) = (f64::from(i % 40) * 9.0, f64::from(i / 40) * 9.0);
+            fill_rect(u64::from(i), (x, y), (x + 7.0, y + 7.0))
+        })
+        .collect();
+    let doc = doc_of(objects);
+    let mut cache = StitchCache::new();
+    let options = SplitOptions::default();
+    let layout = split::layout(&doc, &mut cache, &options).unwrap();
+    assert!(layout.cells.len() >= 4);
+    assert!(
+        layout
+            .assignment
+            .iter()
+            .all(|(_, a)| matches!(a, Assignment::Whole(_)))
+    );
+    let time = best(|| {
+        split::layout(&doc, &mut cache, &options).unwrap();
+    });
+    println!("layout of 1000 objects: {time:?}");
+    if !cfg!(debug_assertions) {
+        assert!(time < Duration::from_millis(5), "{time:?}");
+    }
+}
+
+#[test]
+fn the_division_is_fast() {
+    let doc = design();
+    let time = best(|| {
+        split_of(&doc, &SplitOptions::default());
+    });
+    println!("split of the design: {time:?}");
+    if !cfg!(debug_assertions) {
+        assert!(time < Duration::from_millis(200), "{time:?}");
+    }
 }

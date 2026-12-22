@@ -30,6 +30,16 @@
 //!   line, at the same absolute place in both parts; sewn first in each part,
 //!   in their own colour block ([`MARK_THREAD`]), followed by a stop; the
 //!   first stitch of a cross is its centre.
+//!   A line with content on one side only has no marks. The arms are shorter
+//!   where the band is narrower than a cross; a band under 2 mm has no marks.
+//! - **Empty cells**: a cell that gets no object stays in
+//!   [`SplitLayout::cells`] and gives no part. Every index of a cell
+//!   ([`Assignment`], [`Mark::parts`], [`CutLine::between`]) is its
+//!   [`Cell::index`], not a position in [`SplitPlan::parts`].
+//! - **Hoop limits**: half of the seam is never more than half of the
+//!   overlap, so with an overlap under [`SEAM_MM`] the pieces overlap less.
+//!   Stitches of a cut piece that would pass the edge of the field (pull
+//!   compensation, width of a column) stop at it.
 //! - **Basting** (point 6): a long running rectangle around the content of
 //!   the part, sewn before the marks.
 //! - **Hooping order** (point 7): by rows, from the centre to the sides.
@@ -37,11 +47,22 @@
 //! - Same document and options, same parts, bit for bit (point 9); the
 //!   boolean work charges the budget of ADR 0018.
 
-use crate::document::Document;
-use crate::machine::Thread;
-use crate::object::ObjectId;
-use crate::stitching::StitchCache;
-use ricuci_geom::Vec2;
+use crate::area::{AREA_TOLERANCE_MM, KNOCKOUT_MITER_LIMIT, cover_box, cut_within, reaches, steps};
+use crate::document::{Document, HoopSize, MAX_DOCUMENT_STITCHES};
+use crate::export::DOC_WORK_UNITS;
+use crate::machine::{Command as Machine, Record, Thread};
+use crate::object::{
+    BlockKind, BlockPoint, Object, ObjectBody, ObjectId, Shape, StitchSpec, TextObject, TextStitch,
+};
+use crate::pick::segment_distance_squared;
+use crate::stitching::{Budget, Cover, Fingerprint, Outcome, StitchCache, Tasks, chain_pieces};
+use crate::text::Outline;
+use ricuci_geom::{Area, FillRule, Path, Region, Seg, Vec2, offset_within};
+use ricuci_stitch::{
+    FillParams, Kind, StitchError, StitchPoint, fill_anchored_within, fill_row_anchor,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// Overlap between two hoopings, default, mm.
 pub const DEFAULT_OVERLAP_MM: f64 = 10.0;
@@ -147,36 +168,41 @@ pub struct Cell {
     pub hoop_center: Vec2,
 }
 
-/// A cut line, design mm: a polyline from one side of the box to the other.
+/// A cut line between two neighbouring cells, design mm: a polyline from one
+/// end of their common side to the other, inside the box of the design.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CutLine {
-    /// Between these two cells (hooping indices).
+    /// Between these two cells ([`Cell::index`]), ascending.
     pub between: [usize; 2],
     /// The line.
     pub points: Vec<Vec2>,
 }
 
-/// Where an object goes.
+/// Where an object goes: the numbers are [`Cell::index`] values, not
+/// positions in [`SplitPlan::parts`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Assignment {
-    /// Whole, in this part.
+    /// Whole, in this cell.
     Whole(usize),
-    /// A text divided by letters: the parts it touches, ascending.
+    /// A text divided by letters: the cells that sew some, ascending.
     Letters(Vec<usize>),
-    /// Cut: the parts its pieces go to, ascending.
+    /// Cut: the cells its pieces go to, ascending. [`layout`] reads them from
+    /// the boxes; [`split`] leaves out those that get no stitches.
     Cut(Vec<usize>),
     /// Left out: see the problems.
     Left,
 }
 
-/// An alignment mark: a running cross in the overlap band.
+/// An alignment mark: a running cross in the overlap band of a cut line with
+/// content on both sides.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
-    /// Letter of the cut line, `A` for the first.
+    /// Letter of the cut line, `A` for the first line with marks (then
+    /// `B`…`Z`, `a`…`z`, and again from `A`).
     pub label: char,
     /// Centre of the cross, design mm, on a multiple of 0.1 mm.
     pub center: Vec2,
-    /// The two parts that sew it (hooping indices).
+    /// The two cells that sew it ([`Cell::index`]), ascending.
     pub parts: [usize; 2],
 }
 
@@ -225,15 +251,17 @@ pub enum Source {
     Basting,
 }
 
-/// One part: a file to sew in one hooping.
+/// One part: a file to sew in one hooping. Only a cell with content gives a
+/// part.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
-    /// The cell of the part.
+    /// The cell of the part: `cell.index` says which one it is.
     pub cell: Cell,
     /// From design coordinates to the part's: subtract this, in 0.1 mm
     /// (`hoop_center × 10`, exact).
     pub offset_01mm: [i64; 2],
-    /// How far the hoop moves from the previous part, mm (x right, y up);
+    /// How far the hoop moves from the previous part of
+    /// [`SplitPlan::parts`], mm (x right, y up);
     /// zero for the first.
     pub move_from_previous_mm: Vec2,
     /// The part, centred on its hoop, with the hoop of the options.
@@ -248,9 +276,10 @@ pub struct Part {
 /// A division with its parts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SplitPlan {
-    /// The preview the parts follow.
+    /// The preview the parts follow, with the cells that the pieces of the
+    /// cut objects really have.
     pub layout: SplitLayout,
-    /// The parts, in hooping order.
+    /// The parts, in hooping order: the cells with content only.
     pub parts: Vec<Part>,
 }
 
@@ -292,6 +321,8 @@ pub fn mark_thread() -> Thread {
 
 /// The light preview of the division of `doc` (point 8): grid, cut lines,
 /// assignment and marks from the boxes of the objects, without stitches.
+/// The boxes come from the stitches in `cache`; those that are missing are
+/// generated, as in the export.
 ///
 /// # Errors
 ///
@@ -301,8 +332,7 @@ pub fn layout(
     cache: &mut StitchCache,
     options: &SplitOptions,
 ) -> Result<SplitLayout, SplitError> {
-    let _ = (doc, cache, options);
-    Err(SplitError::NotImplemented)
+    Ok(plan(doc, cache, options)?.0)
 }
 
 /// The division of `doc` with the stitches of every part (module rules).
@@ -316,6 +346,1848 @@ pub fn split(
     cache: &mut StitchCache,
     options: &SplitOptions,
 ) -> Result<SplitPlan, SplitError> {
-    let _ = (doc, cache, options);
-    Err(SplitError::NotImplemented)
+    let (mut layout, grid, boxes) = plan(doc, cache, options)?;
+    let output = doc.to_machine(cache);
+    let spans: HashMap<ObjectId, &[Record]> = output
+        .spans
+        .iter()
+        .filter_map(|s| Some((s.id, output.design.records.get(s.records.clone())?)))
+        .collect();
+    let positions: HashMap<ObjectId, usize> = doc
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.id, i))
+        .collect();
+    let mut budget = Budget::new(DOC_WORK_UNITS);
+    let mut cutter = Cutter {
+        doc,
+        grid: &grid,
+        positions: &positions,
+        tasks: Tasks::new(&mut budget),
+        regions: vec![None; layout.cells.len()],
+    };
+    let mut builders: Vec<Builder<'_>> = layout
+        .cells
+        .iter()
+        .map(|cell| Builder::new(doc, &layout, cell))
+        .collect();
+    for (index, object) in doc.objects.iter().enumerate() {
+        let Some((_, assignment)) = layout.assignment.get_mut(index) else {
+            continue;
+        };
+        match assignment {
+            Assignment::Left => {}
+            Assignment::Whole(cell) => {
+                if let (Some(records), Some(builder)) =
+                    (spans.get(&object.id), builders.get_mut(*cell))
+                {
+                    builder.whole(object, records);
+                }
+            }
+            Assignment::Letters(cells) | Assignment::Cut(cells) => {
+                let pieces = match (&object.body, boxes.get(index).copied().flatten()) {
+                    (_, None) => Vec::new(),
+                    (ObjectBody::Shape { shape, stitch, .. }, Some(bounds)) => match stitch {
+                        StitchSpec::Fill(params) => {
+                            cutter.fill(cache, index, object, shape, params, bounds)?
+                        }
+                        StitchSpec::Running(_) | StitchSpec::Satin(_) => {
+                            cutter.line(shape, stitch)?
+                        }
+                        StitchSpec::Applique(_) => Vec::new(),
+                    },
+                    (ObjectBody::Text(text), Some(_)) => cutter.letters(cache, object, text)?,
+                    (ObjectBody::StitchBlock { points, .. }, Some(_)) => cutter.block(points),
+                };
+                let mut sewn = Vec::new();
+                for (cell, points) in pieces {
+                    if let Some(builder) = builders.get_mut(cell)
+                        && points.iter().any(|p| p.kind == BlockKind::Stitch)
+                    {
+                        builder.piece(object, &points);
+                        sewn.push(cell);
+                    }
+                }
+                if sewn.is_empty() {
+                    layout.problems.push(SplitProblem::NotStitched(object.id));
+                    *assignment = Assignment::Left;
+                } else {
+                    *cells = sewn;
+                }
+            }
+        }
+    }
+    layout.marks = grid.marks(&layout.cuts, &layout.assignment, options);
+
+    let mut parts: Vec<Part> = Vec::new();
+    for builder in builders.into_iter().filter(|b| !b.objects.is_empty()) {
+        let mut part = builder.finish(&layout, &grid, options);
+        if let Some(previous) = parts.last() {
+            let [ax, ay] = previous.offset_01mm;
+            let [bx, by] = part.offset_01mm;
+            part.move_from_previous_mm =
+                Vec2::new((bx - ax) as f64 / 10.0, (by - ay) as f64 / 10.0);
+        }
+        parts.push(part);
+    }
+    Ok(SplitPlan { layout, parts })
+}
+
+/// Smallest step of the grid (hoop field minus overlap), mm.
+const MIN_GRID_STEP_MM: f64 = 10.0;
+/// Room between a cut line and the whole object it goes around, mm.
+const DETOUR_ROOM_MM: f64 = 0.5;
+/// How far the outer cells reach past the box of the design, mm.
+const OUTSIDE_MM: f64 = 10.0;
+/// Arm of a mark, mm.
+const MARK_ARM_MM: f64 = 3.0;
+/// Shortest arm of a mark, mm: a narrower band has no marks.
+const MIN_MARK_ARM_MM: f64 = 1.0;
+/// Distance of a mark from the end of its cut line, mm.
+const MARK_INSET_MM: f64 = 8.0;
+/// Distance between the basting and the content, 0.1 mm.
+const BASTING_MARGIN: i64 = 50;
+/// Longest stitch of the basting, 0.1 mm.
+const BASTING_PITCH: i64 = 40;
+/// Length of a stitch of the ties of a cut block, 0.1 mm.
+const TIE: f64 = 5.0;
+/// Room for rounding when a box is compared with a hoop field, mm: half a
+/// machine unit, for a field that is not on the 0.1 mm grid.
+const FIT_MM: f64 = 0.051;
+/// Units of work of a generated stitch of a line or a column.
+const STITCH_WORK: u64 = 40;
+
+/// A point in design coordinates, 0.1 mm, y up.
+type Tenths = [i64; 2];
+
+fn tenths(p: Vec2) -> Tenths {
+    [(p.x * 10.0).round() as i64, (p.y * 10.0).round() as i64]
+}
+
+fn millimetres(p: Tenths) -> Vec2 {
+    Vec2::new(p[0] as f64 / 10.0, p[1] as f64 / 10.0)
+}
+
+/// Half of the hoop field on each axis, in whole 0.1 mm.
+fn half_field(field_mm: [f64; 2]) -> [i64; 2] {
+    field_mm.map(|side| (side * 5.0).floor() as i64)
+}
+
+/// `value` on the nearest multiple of 0.1 mm.
+fn on_grid(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+/// A box around the stitches of an object, 0.1 mm, y up.
+#[derive(Clone, Copy, Debug)]
+struct Extent {
+    min: Tenths,
+    max: Tenths,
+}
+
+impl Extent {
+    fn including(extent: Option<Self>, p: Tenths) -> Option<Self> {
+        Some(extent.map_or(Self { min: p, max: p }, |e| Self {
+            min: [e.min[0].min(p[0]), e.min[1].min(p[1])],
+            max: [e.max[0].max(p[0]), e.max[1].max(p[1])],
+        }))
+    }
+
+    fn rect(self) -> RectMm {
+        RectMm {
+            min: millimetres(self.min),
+            max: millimetres(self.max),
+        }
+    }
+}
+
+/// The box of the records of every object, `None` for one without stitches:
+/// the objects and the budget of [`Document::to_machine`], without the
+/// records.
+fn object_boxes(doc: &Document, cache: &mut StitchCache) -> Vec<Option<RectMm>> {
+    let mut budget = Budget::new(DOC_WORK_UNITS);
+    let _ = budget.spend(cache.lay_out(doc));
+    let positions: HashMap<ObjectId, usize> = doc
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.id, i))
+        .collect();
+    let mut tasks = Tasks::new(&mut budget);
+    let mut records = 0usize;
+    doc.objects
+        .iter()
+        .map(|object| {
+            if records > MAX_DOCUMENT_STITCHES {
+                return None;
+            }
+            let mut extent = None;
+            let mut sewn = false;
+            if let ObjectBody::StitchBlock { points, .. } = &object.body {
+                records += points.len();
+                for p in points {
+                    extent = Extent::including(extent, tenths(p.pos));
+                    sewn |= p.kind == BlockKind::Stitch;
+                }
+            } else {
+                let points = cache
+                    .stitches_at(doc, object, |id| positions.get(&id).copied(), &mut tasks)
+                    .ok()?;
+                records += points.len();
+                for p in points.iter() {
+                    extent = Extent::including(extent, [i64::from(p.x), -i64::from(p.y)]);
+                    sewn |= p.kind == Kind::Stitch;
+                }
+            }
+            extent.filter(|_| sewn).map(Extent::rect)
+        })
+        .collect()
+}
+
+/// The cells of the grid along one axis.
+#[derive(Clone, Debug)]
+struct Axis {
+    count: usize,
+    /// Centre of the first cell, on a multiple of 0.1 mm.
+    first: f64,
+    step: f64,
+}
+
+impl Axis {
+    /// The fewest cells whose hoop fields cover `min..max`, centred on it.
+    fn new(min: f64, max: f64, field: f64, overlap: f64) -> Result<Self, SplitError> {
+        let step = field - overlap;
+        let count = ((max - min - overlap) / step - 1e-9).ceil().max(1.0);
+        if count > MAX_PARTS as f64 {
+            return Err(SplitError::TooManyParts);
+        }
+        Ok(Self {
+            count: count as usize,
+            first: on_grid((min + max) / 2.0 - (count - 1.0) / 2.0 * step),
+            step,
+        })
+    }
+
+    fn center(&self, cell: usize) -> f64 {
+        self.first + cell as f64 * self.step
+    }
+
+    /// The line between `cell` and the next one.
+    fn line(&self, cell: usize) -> f64 {
+        self.first + (cell as f64 + 0.5) * self.step
+    }
+
+    /// The cell holding `value`; the outer cells have no outer side.
+    fn cell(&self, value: f64) -> usize {
+        (1..self.count)
+            .take_while(|&i| value >= self.line(i - 1))
+            .count()
+    }
+
+    /// The cell holding the whole of `min..max`.
+    fn holding(&self, min: f64, max: f64) -> Option<usize> {
+        let cell = self.cell((min + max) / 2.0);
+        ((cell == 0 || min >= self.line(cell - 1))
+            && (cell + 1 == self.count || max <= self.line(cell)))
+        .then_some(cell)
+    }
+
+    /// `cell` between `min` and `max`, the ends of the design.
+    fn span(&self, cell: usize, min: f64, max: f64) -> (f64, f64) {
+        (
+            if cell == 0 { min } else { self.line(cell - 1) },
+            if cell + 1 == self.count {
+                max
+            } else {
+                self.line(cell)
+            },
+        )
+    }
+}
+
+/// A cut line as a step function: its place across at each place along.
+#[derive(Clone, Debug)]
+struct Seam {
+    /// Its place on the grid.
+    base: f64,
+    /// Ends along the line.
+    from: f64,
+    to: f64,
+    /// `(along, across)`: across from there on; `base` before the first.
+    steps: Vec<(f64, f64)>,
+}
+
+impl Seam {
+    fn at(&self, along: f64) -> f64 {
+        let after = self.steps.partition_point(|s| s.0 <= along);
+        after
+            .checked_sub(1)
+            .and_then(|i| self.steps.get(i))
+            .map_or(self.base, |s| s.1)
+    }
+
+    /// The line from `from` to `to`, as `(along, across)`.
+    fn polyline(&self, from: f64, to: f64) -> Vec<(f64, f64)> {
+        let mut across = self.at(from);
+        let mut points = vec![(from, across)];
+        for &(along, next) in self.steps.iter().filter(|s| s.0 > from && s.0 < to) {
+            points.push((along, across));
+            points.push((along, next));
+            across = next;
+        }
+        points.push((to, across));
+        points
+    }
+
+    /// Bends the line around the whole objects `sides` (along from, along
+    /// to, side, before the line) by at most `reach`.
+    ///
+    /// A sweep along the line: the values of the open objects are kept in
+    /// order, so the work is `n log n`.
+    fn bend(&mut self, sides: &[(f64, f64, f64, bool)], reach: f64) {
+        let key = |side: f64| (side * 10.0).round() as i64;
+        let mut events: Vec<(f64, bool, i64, bool)> = Vec::with_capacity(2 * sides.len());
+        for &(from, to, side, before) in sides {
+            events.push((from, true, key(side), before));
+            events.push((to, false, key(side), before));
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Objects before the line push it on, those after it push it back.
+        let mut open: [BTreeMap<i64, usize>; 2] = [BTreeMap::new(), BTreeMap::new()];
+        let mut current = self.base;
+        let mut i = 0;
+        while let Some(&(along, ..)) = events.get(i) {
+            while let Some(&(at, enters, side, before)) = events.get(i)
+                && at == along
+            {
+                let held = &mut open[usize::from(before)];
+                if enters {
+                    *held.entry(side).or_default() += 1;
+                } else if let Some(count) = held.get_mut(&side) {
+                    *count -= 1;
+                    if *count == 0 {
+                        held.remove(&side);
+                    }
+                }
+                i += 1;
+            }
+            let low = open[1].last_key_value().map(|(k, _)| *k as f64 / 10.0);
+            let high = open[0].first_key_value().map(|(k, _)| *k as f64 / 10.0);
+            let across = match (low, high) {
+                (Some(low), None) => (low + DETOUR_ROOM_MM).min(self.base + reach),
+                (None, Some(high)) => (high - DETOUR_ROOM_MM).max(self.base - reach),
+                // Objects of both sides cross the line here: no way around.
+                _ => self.base,
+            };
+            if across != current {
+                self.steps.push((along, across));
+                current = across;
+            }
+        }
+    }
+}
+
+/// The grid of a division with its cut lines. Rows are counted from the
+/// bottom here, from the top in [`Cell::row`].
+#[derive(Clone, Debug)]
+struct Grid {
+    field: [f64; 2],
+    overlap: f64,
+    bounds: RectMm,
+    columns: Axis,
+    rows: Axis,
+    /// [`Cell::index`] of `row * columns + column`.
+    order: Vec<usize>,
+    /// Column and row of each [`Cell::index`].
+    places: Vec<(usize, usize)>,
+    /// Line on the right of each cell but the last column, by row.
+    vertical: Vec<Vec<Seam>>,
+    /// Line above each cell but the last row, by column.
+    horizontal: Vec<Vec<Seam>>,
+}
+
+/// Places from the centre to the sides, the first of a pair first.
+fn from_the_centre(count: usize) -> Vec<usize> {
+    let mut places: Vec<usize> = (0..count).collect();
+    places.sort_by_key(|&i| ((2 * i + 1).abs_diff(count), i));
+    places
+}
+
+impl Grid {
+    fn new(bounds: RectMm, field: [f64; 2], overlap: f64) -> Result<Self, SplitError> {
+        let columns = Axis::new(bounds.min.x, bounds.max.x, field[0], overlap)?;
+        let rows = Axis::new(bounds.min.y, bounds.max.y, field[1], overlap)?;
+        if columns.count * rows.count > MAX_PARTS {
+            return Err(SplitError::TooManyParts);
+        }
+        let mut places = Vec::new();
+        for from_top in from_the_centre(rows.count) {
+            for column in from_the_centre(columns.count) {
+                places.push((column, rows.count - 1 - from_top));
+            }
+        }
+        let mut order = vec![0; places.len()];
+        for (index, &(column, row)) in places.iter().enumerate() {
+            order[row * columns.count + column] = index;
+        }
+        let seams = |across: &Axis, along: &Axis, min: f64, max: f64| -> Vec<Vec<Seam>> {
+            (0..along.count)
+                .map(|i| {
+                    let (from, to) = along.span(i, min, max);
+                    (1..across.count)
+                        .map(|j| Seam {
+                            base: across.line(j - 1),
+                            from,
+                            to,
+                            steps: Vec::new(),
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        Ok(Self {
+            vertical: seams(&columns, &rows, bounds.min.y, bounds.max.y),
+            horizontal: seams(&rows, &columns, bounds.min.x, bounds.max.x),
+            field,
+            overlap,
+            bounds,
+            columns,
+            rows,
+            order,
+            places,
+        })
+    }
+
+    fn index(&self, column: usize, row: usize) -> usize {
+        self.order
+            .get(row * self.columns.count + column)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn hoop_center(&self, column: usize, row: usize) -> Vec2 {
+        Vec2::new(
+            on_grid(self.columns.center(column)),
+            on_grid(self.rows.center(row)),
+        )
+    }
+
+    fn cells(&self) -> Vec<Cell> {
+        let half = Vec2::new(self.columns.step / 2.0, self.rows.step / 2.0);
+        self.places
+            .iter()
+            .enumerate()
+            .map(|(index, &(column, row))| {
+                let center = Vec2::new(self.columns.center(column), self.rows.center(row));
+                Cell {
+                    index,
+                    column,
+                    row: self.rows.count - 1 - row,
+                    rect: RectMm {
+                        min: center - half,
+                        max: center + half,
+                    },
+                    hoop_center: self.hoop_center(column, row),
+                }
+            })
+            .collect()
+    }
+
+    /// Half of the seam of the cut pieces: they stay in the hoop field.
+    fn half_seam(&self) -> f64 {
+        (SEAM_MM / 2.0).min(self.overlap / 2.0)
+    }
+
+    /// `rect` is in the hoop field of the cell `index`.
+    fn fits(&self, index: usize, rect: &RectMm) -> bool {
+        self.places.get(index).is_some_and(|&(column, row)| {
+            let c = self.hoop_center(column, row);
+            let (x, y) = (self.field[0] / 2.0 + FIT_MM, self.field[1] / 2.0 + FIT_MM);
+            rect.min.x >= c.x - x
+                && rect.max.x <= c.x + x
+                && rect.min.y >= c.y - y
+                && rect.max.y <= c.y + y
+        })
+    }
+
+    /// The cell that takes `rect` whole: with `smart`, the one of its centre
+    /// if it fits the hoop there, then the nearest where it fits; without,
+    /// the cell that holds it.
+    fn whole(&self, rect: &RectMm, smart: bool) -> Option<usize> {
+        if !smart {
+            let column = self.columns.holding(rect.min.x, rect.max.x)?;
+            let row = self.rows.holding(rect.min.y, rect.max.y)?;
+            return Some(self.index(column, row));
+        }
+        let center = rect.center();
+        let own = self.index(self.columns.cell(center.x), self.rows.cell(center.y));
+        if self.fits(own, rect) {
+            return Some(own);
+        }
+        let distance = |index: usize| {
+            self.places.get(index).map_or(f64::INFINITY, |&(c, r)| {
+                (self.hoop_center(c, r) - center).length_squared()
+            })
+        };
+        (0..self.places.len())
+            .filter(|&i| self.fits(i, rect))
+            .min_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)))
+    }
+
+    /// Bends the cut lines around the whole objects (point 3).
+    fn bend(&mut self, whole: &[(RectMm, usize)]) {
+        // Inside the band with the seam, and never as far as the next line.
+        let step = self.columns.step.min(self.rows.step);
+        let reach = (self.overlap / 2.0 - self.half_seam()).min(step / 2.0 - 1.0);
+        if reach <= 0.0 {
+            return;
+        }
+        // Where two lines meet they are straight: they meet on the grid.
+        let guard = reach + 0.1;
+        let bend = |seams: &mut Vec<Vec<Seam>>, upright: bool| {
+            let last_along = seams.len().saturating_sub(1);
+            for (i, line) in seams.iter_mut().enumerate() {
+                for (j, seam) in line.iter_mut().enumerate() {
+                    let from = seam.from + if i == 0 { 0.0 } else { guard };
+                    let to = seam.to - if i == last_along { 0.0 } else { guard };
+                    let mut sides = Vec::new();
+                    for &(rect, cell) in whole {
+                        let Some(&(column, row)) = self.places.get(cell) else {
+                            continue;
+                        };
+                        let (place, low, high, start, end) = if upright {
+                            (column, rect.min.x, rect.max.x, rect.min.y, rect.max.y)
+                        } else {
+                            (row, rect.min.y, rect.max.y, rect.min.x, rect.max.x)
+                        };
+                        let before = place <= j;
+                        let side = if before { high } else { low };
+                        let crosses = if before {
+                            high > seam.base && low < seam.base + reach
+                        } else {
+                            low < seam.base && high > seam.base - reach
+                        };
+                        let (start, end) = (start.max(from), end.min(to));
+                        if crosses && start < end {
+                            sides.push((start, end, side, before));
+                        }
+                    }
+                    seam.bend(&sides, reach);
+                }
+            }
+        };
+        let (mut vertical, mut horizontal) = (self.vertical.clone(), self.horizontal.clone());
+        bend(&mut vertical, true);
+        bend(&mut horizontal, false);
+        self.vertical = vertical;
+        self.horizontal = horizontal;
+    }
+
+    /// The cell that owns `p`: every point of the plane has one.
+    fn owner(&self, p: Vec2) -> usize {
+        let (column, row) = (self.columns.cell(p.x), self.rows.cell(p.y));
+        let count = |seams: Option<&Vec<Seam>>, along: f64, across: f64| {
+            seams.map_or(0, |s| s.iter().filter(|s| across >= s.at(along)).count())
+        };
+        self.index(
+            count(self.vertical.get(row), p.y, p.x),
+            (0..self.rows.count - 1)
+                .filter(|&i| {
+                    self.horizontal
+                        .get(column)
+                        .and_then(|line| line.get(i))
+                        .is_some_and(|seam| p.y >= seam.at(p.x))
+                })
+                .count(),
+        )
+    }
+
+    /// The four sides of a cell as polylines, counter-clockwise from the
+    /// bottom left: the ring of the cell, open towards the outside of the
+    /// design by [`OUTSIDE_MM`].
+    fn ring(&self, column: usize, row: usize) -> Vec<Vec2> {
+        let out = OUTSIDE_MM;
+        let (x0, x1) = (self.bounds.min.x - out, self.bounds.max.x + out);
+        let (y0, y1) = (self.bounds.min.y - out, self.bounds.max.y + out);
+        let (left, right) = self.columns.span(column, x0, x1);
+        let (bottom, top) = self.rows.span(row, y0, y1);
+        let vertical = |j: Option<usize>| {
+            j.and_then(|j| self.vertical.get(row)?.get(j))
+                .map(|seam| seam.polyline(bottom, top))
+        };
+        let horizontal = |i: Option<usize>| {
+            i.and_then(|i| self.horizontal.get(column)?.get(i))
+                .map(|seam| seam.polyline(left, right))
+        };
+        let straight = |from: f64, to: f64, across: f64| vec![(from, across), (to, across)];
+        let sides = [
+            horizontal(row.checked_sub(1)).unwrap_or_else(|| straight(left, right, y0)),
+            vertical(Some(column)).unwrap_or_else(|| straight(bottom, top, x1)),
+            horizontal(Some(row)).unwrap_or_else(|| straight(left, right, y1)),
+            vertical(column.checked_sub(1)).unwrap_or_else(|| straight(bottom, top, x0)),
+        ];
+        // The end of a bent line on the outside is not on the grid: the
+        // corner takes each coordinate from the line across it.
+        let end = |side: &[(f64, f64)], last: bool| {
+            let point = if last { side.last() } else { side.first() };
+            point.map_or(0.0, |p| p.1)
+        };
+        let corners = [
+            Vec2::new(end(&sides[3], false), end(&sides[0], false)),
+            Vec2::new(end(&sides[1], false), end(&sides[0], true)),
+            Vec2::new(end(&sides[1], true), end(&sides[2], true)),
+            Vec2::new(end(&sides[3], true), end(&sides[2], false)),
+        ];
+        let mut ring: Vec<Vec2> = Vec::new();
+        for (k, side) in sides.iter().enumerate() {
+            ring.push(corners[k]);
+            let inner = side.get(1..side.len().saturating_sub(1)).unwrap_or(&[]);
+            let point = |&(along, across): &(f64, f64)| {
+                if k % 2 == 0 {
+                    Vec2::new(along, across)
+                } else {
+                    Vec2::new(across, along)
+                }
+            };
+            if k < 2 {
+                ring.extend(inner.iter().map(point));
+            } else {
+                ring.extend(inner.iter().rev().map(point));
+            }
+        }
+        ring
+    }
+
+    /// The cut lines, by row from the top, then by column: the upright ones
+    /// first. Each with whether it is upright and its seam.
+    fn seams(&self) -> Vec<([usize; 2], bool, &Seam)> {
+        let mut seams = Vec::new();
+        for row in (0..self.rows.count).rev() {
+            for (column, seam) in self.vertical.get(row).into_iter().flatten().enumerate() {
+                let (a, b) = (self.index(column, row), self.index(column + 1, row));
+                seams.push(([a.min(b), a.max(b)], true, seam));
+            }
+        }
+        for row in (1..self.rows.count).rev() {
+            for (column, line) in self.horizontal.iter().enumerate() {
+                if let Some(seam) = line.get(row - 1) {
+                    let (a, b) = (self.index(column, row - 1), self.index(column, row));
+                    seams.push(([a.min(b), a.max(b)], false, seam));
+                }
+            }
+        }
+        seams
+    }
+
+    fn cuts(&self) -> Vec<CutLine> {
+        self.seams()
+            .into_iter()
+            .map(|(between, upright, seam)| CutLine {
+                between,
+                points: seam
+                    .polyline(seam.from, seam.to)
+                    .into_iter()
+                    .map(|(along, across)| {
+                        if upright {
+                            Vec2::new(across, along)
+                        } else {
+                            Vec2::new(along, across)
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Arm of the marks, on a multiple of 0.1 mm; `None` when the band is
+    /// too narrow for a cross.
+    fn mark_arm(&self) -> Option<f64> {
+        let room = ((self.overlap / 2.0 - 0.1) * 10.0 + 1e-6).floor() / 10.0;
+        (room >= MIN_MARK_ARM_MM).then_some(room.min(MARK_ARM_MM))
+    }
+
+    /// The marks of the cut lines with content on both sides (point 5).
+    fn marks(
+        &self,
+        cuts: &[CutLine],
+        assignment: &[(ObjectId, Assignment)],
+        options: &SplitOptions,
+    ) -> Vec<Mark> {
+        let Some(arm) = self.mark_arm().filter(|_| options.marks) else {
+            return Vec::new();
+        };
+        let mut content = vec![false; self.places.len()];
+        for (_, assignment) in assignment {
+            let cells = match assignment {
+                Assignment::Whole(cell) => std::slice::from_ref(cell),
+                Assignment::Letters(cells) | Assignment::Cut(cells) => cells,
+                Assignment::Left => &[],
+            };
+            for &cell in cells {
+                if let Some(full) = content.get_mut(cell) {
+                    *full = true;
+                }
+            }
+        }
+        let full = |cell: usize| content.get(cell).copied().unwrap_or(false);
+        let mut labels = ('A'..='Z').chain('a'..='z').cycle();
+        let mut marks = Vec::new();
+        for (cut, (between, upright, seam)) in cuts.iter().zip(self.seams()) {
+            debug_assert_eq!(cut.between, between);
+            if !between.into_iter().all(full) {
+                continue;
+            }
+            let Some(label) = labels.next() else {
+                break;
+            };
+            let Some(&(column, row)) = self.places.get(between[0]) else {
+                continue;
+            };
+            let hoop = self.hoop_center(column, row);
+            let (hoop, field) = if upright {
+                (hoop.y, self.field[1])
+            } else {
+                (hoop.x, self.field[0])
+            };
+            // On a short line the two crosses keep a millimetre between them.
+            let middle = (seam.from + seam.to) / 2.0;
+            let half = ((seam.to - seam.from) / 2.0 - MARK_INSET_MM).max(arm + 0.5);
+            let limit = (field / 2.0 - arm - 0.1).max(0.0);
+            let room = (self.overlap / 2.0 - arm - 0.1).max(0.0);
+            for along in [middle - half, middle + half] {
+                let along = along.clamp(hoop - limit, hoop + limit);
+                let across = seam.at(along).clamp(seam.base - room, seam.base + room);
+                let (along, across) = (on_grid(along), on_grid(across));
+                marks.push(Mark {
+                    label,
+                    center: if upright {
+                        Vec2::new(across, along)
+                    } else {
+                        Vec2::new(along, across)
+                    },
+                    parts: between,
+                });
+            }
+        }
+        marks
+    }
+
+    /// The cells that `rect` meets, ascending, cut lines included.
+    fn meeting(&self, rect: &RectMm) -> Vec<usize> {
+        // How far a line goes back or on from its place on the grid.
+        let reach = |seam: Option<&Seam>, back: bool| {
+            seam.map_or(0.0, |s| {
+                s.steps
+                    .iter()
+                    .map(|&(_, across)| {
+                        if back {
+                            s.base - across
+                        } else {
+                            across - s.base
+                        }
+                    })
+                    .fold(0.0, f64::max)
+            })
+        };
+        let inside = |(column, row): (usize, usize)| {
+            let left = column.checked_sub(1);
+            let below = row.checked_sub(1);
+            let upright = |j: usize| self.vertical.get(row).and_then(|l| l.get(j));
+            let level = |i: usize| self.horizontal.get(column).and_then(|l| l.get(i));
+            left.is_none_or(|j| rect.max.x > self.columns.line(j) - reach(upright(j), true))
+                && (column + 1 == self.columns.count
+                    || rect.min.x < self.columns.line(column) + reach(upright(column), false))
+                && below.is_none_or(|i| rect.max.y > self.rows.line(i) - reach(level(i), true))
+                && (row + 1 == self.rows.count
+                    || rect.min.y < self.rows.line(row) + reach(level(row), false))
+        };
+        (0..self.places.len())
+            .filter(|&i| self.places.get(i).is_some_and(|&place| inside(place)))
+            .collect()
+    }
+
+    /// Where the segment from `a` to `b` crosses the cut lines, as fractions
+    /// of it, ascending, both ends included.
+    fn crossings(&self, a: Vec2, b: Vec2) -> Vec<f64> {
+        let mut at = vec![0.0, 1.0];
+        let d = b - a;
+        for (_, upright, seam) in self.seams() {
+            // In the frame of the line: along it and across it.
+            let (p, q) = if upright {
+                (Vec2::new(a.y, a.x), Vec2::new(d.y, d.x))
+            } else {
+                (a, d)
+            };
+            let (low, high) = seam
+                .steps
+                .iter()
+                .fold((seam.base, seam.base), |(l, h), s| (l.min(s.1), h.max(s.1)));
+            if p.y.max(p.y + q.y) < low || p.y.min(p.y + q.y) > high {
+                continue;
+            }
+            for w in seam
+                .polyline(seam.from - OUTSIDE_MM, seam.to + OUTSIDE_MM)
+                .windows(2)
+            {
+                let (from, to) = (Vec2::new(w[0].0, w[0].1), Vec2::new(w[1].0, w[1].1));
+                let side = to - from;
+                let den = q.cross(side);
+                if den == 0.0 {
+                    continue;
+                }
+                let t = (from - p).cross(side) / den;
+                let u = (from - p).cross(q) / den;
+                if t > 0.0 && t < 1.0 && (0.0..=1.0).contains(&u) {
+                    at.push(t);
+                }
+            }
+        }
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+        at
+    }
+
+    /// The runs of the segment from `a` to `b` in one cell each, as the cell
+    /// and the fractions where it starts and ends.
+    fn runs(&self, a: Vec2, b: Vec2) -> Vec<(usize, f64, f64)> {
+        let mut runs: Vec<(usize, f64, f64)> = Vec::new();
+        for w in self.crossings(a, b).windows(2) {
+            let owner = self.owner(a.lerp(b, (w[0] + w[1]) / 2.0));
+            match runs.last_mut() {
+                Some(run) if run.0 == owner => run.2 = w[1],
+                _ => runs.push((owner, w[0], w[1])),
+            }
+        }
+        runs
+    }
+}
+
+/// The size of the hoop field for an orientation, and whether it is turned
+/// against the catalogue.
+fn turned(hoop: [f64; 2], upright: bool) -> ([f64; 2], bool) {
+    let (short, long) = (hoop[0].min(hoop[1]), hoop[0].max(hoop[1]));
+    let field = if upright {
+        [short, long]
+    } else {
+        [long, short]
+    };
+    (field, field != hoop)
+}
+
+fn check(options: &SplitOptions) -> Result<(), SplitError> {
+    let [w, h] = options.hoop_mm;
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return Err(SplitError::InvalidOptions("hoop_mm"));
+    }
+    let overlap = options.overlap_mm;
+    if !(0.0..=MAX_OVERLAP_MM).contains(&overlap) || w.min(h) - overlap < MIN_GRID_STEP_MM {
+        return Err(SplitError::InvalidOptions("overlap_mm"));
+    }
+    Ok(())
+}
+
+/// The preview with the grid it is made on and the box of every object.
+type Planned = (SplitLayout, Grid, Vec<Option<RectMm>>);
+
+fn plan(
+    doc: &Document,
+    cache: &mut StitchCache,
+    options: &SplitOptions,
+) -> Result<Planned, SplitError> {
+    check(options)?;
+    let boxes = object_boxes(doc, cache);
+    let bounds = boxes
+        .iter()
+        .flatten()
+        .copied()
+        .reduce(|a, b| RectMm {
+            min: Vec2::new(a.min.x.min(b.min.x), a.min.y.min(b.min.y)),
+            max: Vec2::new(a.max.x.max(b.max.x), a.max.y.max(b.max.y)),
+        })
+        .ok_or(SplitError::Empty)?;
+    let (level, upright) = (
+        turned(options.hoop_mm, false),
+        turned(options.hoop_mm, true),
+    );
+    let grid_of = |field: [f64; 2]| Grid::new(bounds, field, options.overlap_mm);
+    let ((field_mm, turned), mut grid) = match options.orientation {
+        Orientation::Horizontal => (level, grid_of(level.0)?),
+        Orientation::Vertical => (upright, grid_of(upright.0)?),
+        Orientation::Auto => match (grid_of(level.0), grid_of(upright.0)) {
+            (Ok(a), Ok(b)) if b.places.len() < a.places.len() => (upright, b),
+            (Ok(a), _) => (level, a),
+            (Err(_), Ok(b)) => (upright, b),
+            (Err(error), Err(_)) => return Err(error),
+        },
+    };
+
+    let mut problems = Vec::new();
+    let mut whole = Vec::new();
+    let mut assignment: Vec<(ObjectId, Assignment)> = Vec::with_capacity(doc.objects.len());
+    for (object, rect) in doc.objects.iter().zip(&boxes) {
+        let place = match rect {
+            None => {
+                problems.push(SplitProblem::NotStitched(object.id));
+                Assignment::Left
+            }
+            Some(rect) => match grid.whole(rect, options.smart) {
+                Some(cell) => Assignment::Whole(cell),
+                None => divided(&grid, cache, object, rect, options.smart),
+            },
+        };
+        if let (Some(rect), Assignment::Whole(cell)) = (rect, &place) {
+            whole.push((*rect, *cell));
+        }
+        if rect.is_some() && place == Assignment::Left {
+            problems.push(SplitProblem::TooLarge(object.id));
+        }
+        assignment.push((object.id, place));
+    }
+    if options.smart {
+        grid.bend(&whole);
+    }
+    for ((_, place), rect) in assignment.iter_mut().zip(&boxes) {
+        if let (Assignment::Cut(cells), Some(rect)) = (place, rect) {
+            *cells = grid.meeting(rect);
+        }
+    }
+    let cuts = grid.cuts();
+    let layout = SplitLayout {
+        field_mm,
+        turned,
+        columns: grid.columns.count,
+        rows: grid.rows.count,
+        bounds,
+        cells: grid.cells(),
+        marks: grid.marks(&cuts, &assignment, options),
+        cuts,
+        assignment,
+        problems,
+    };
+    Ok((layout, grid, boxes))
+}
+
+/// Where an object that goes whole in no cell goes; [`Assignment::Left`]
+/// when it must not be cut. The cells of a cut object come later, with the
+/// cut lines.
+fn divided(
+    grid: &Grid,
+    cache: &mut StitchCache,
+    object: &Object,
+    rect: &RectMm,
+    smart: bool,
+) -> Assignment {
+    match &object.body {
+        ObjectBody::Text(text) => match cache.outline(object) {
+            Some(Ok(outline)) => {
+                letter_cells(grid, text, &outline).map_or(Assignment::Left, |cells| {
+                    let cells: BTreeSet<usize> = cells.into_iter().collect();
+                    Assignment::Letters(cells.into_iter().collect())
+                })
+            }
+            _ => Assignment::Left,
+        },
+        // Never cut, also without the smart cut: whole where it fits.
+        ObjectBody::Shape {
+            stitch: StitchSpec::Applique(_),
+            ..
+        } => (!smart)
+            .then(|| grid.whole(rect, true))
+            .flatten()
+            .map_or(Assignment::Left, Assignment::Whole),
+        _ => Assignment::Cut(Vec::new()),
+    }
+}
+
+/// The cell of each letter of a text, whole; `None` when a letter fits no
+/// hoop.
+fn letter_cells(grid: &Grid, text: &TextObject, outline: &Outline) -> Option<Vec<usize>> {
+    // The stitches go past the outline by the pull compensation.
+    let room = match &text.stitch {
+        TextStitch::Satin(p) => p.pull_comp,
+        TextStitch::Fill(p) => p.pull_comp,
+        TextStitch::Running(_) => 0.0,
+    };
+    let room = Vec2::new(room, room);
+    outline
+        .letters
+        .iter()
+        .map(|letter| {
+            let rect = RectMm {
+                min: letter.bounds.min - room,
+                max: letter.bounds.max + room,
+            };
+            grid.whole(&rect, true)
+        })
+        .collect()
+}
+
+/// The stitches of the pieces of an object: a cell and its records in design
+/// coordinates, ascending by cell.
+type Pieces = Vec<(usize, Vec<Sewn>)>;
+
+/// A record in design coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sewn {
+    at: Tenths,
+    kind: BlockKind,
+}
+
+impl Sewn {
+    const fn new(at: Tenths, kind: BlockKind) -> Self {
+        Self { at, kind }
+    }
+}
+
+impl From<&StitchPoint> for Sewn {
+    fn from(p: &StitchPoint) -> Self {
+        let kind = match p.kind {
+            Kind::Stitch => BlockKind::Stitch,
+            Kind::Jump => BlockKind::Jump,
+            Kind::Trim => BlockKind::Trim,
+            Kind::Stop => BlockKind::Stop,
+        };
+        Self::new([i64::from(p.x), -i64::from(p.y)], kind)
+    }
+}
+
+/// A cell as an area, and grown by half of the seam.
+#[derive(Clone, Debug)]
+struct CellArea {
+    own: Area,
+    grown: Area,
+}
+
+/// Cuts objects, on one budget of boolean work (ADR 0018).
+struct Cutter<'a, 'b> {
+    doc: &'a Document,
+    grid: &'a Grid,
+    positions: &'a HashMap<ObjectId, usize>,
+    tasks: Tasks<'b>,
+    regions: Vec<Option<Arc<CellArea>>>,
+}
+
+/// The result of a boolean task whose failure stops the division.
+fn done<T>(outcome: Outcome<T>) -> Result<T, SplitError> {
+    match outcome {
+        Ok(Ok(value)) => Ok(value),
+        _ => Err(SplitError::TooLarge),
+    }
+}
+
+/// The stitches of a piece; empty when the piece is too small for a stitch.
+fn stitches_of<T: Default>(result: Result<T, StitchError>) -> Result<T, SplitError> {
+    match result {
+        Ok(points) => Ok(points),
+        Err(StitchError::TooLarge) => Err(SplitError::TooLarge),
+        Err(_) => Ok(T::default()),
+    }
+}
+
+impl Cutter<'_, '_> {
+    fn spend(&mut self, units: u64) -> Result<(), SplitError> {
+        self.tasks
+            .budget
+            .spend(units)
+            .map_err(|_| SplitError::TooLarge)
+    }
+
+    fn region(&mut self, cell: usize) -> Result<Arc<CellArea>, SplitError> {
+        if let Some(Some(region)) = self.regions.get(cell) {
+            return Ok(Arc::clone(region));
+        }
+        let (column, row) = self.grid.places.get(cell).copied().unwrap_or_default();
+        let ring = self.grid.ring(column, row);
+        let seam = self.grid.half_seam();
+        let region = Arc::new(done(self.tasks.budget.task(&mut None, |work| {
+            let own = Area::from_rings_within(&[ring], FillRule::NonZero, work)?;
+            let grown = offset_within(&own, seam, KNOCKOUT_MITER_LIMIT, work)?;
+            Ok(CellArea { own, grown })
+        }))?);
+        if let Some(slot) = self.regions.get_mut(cell) {
+            *slot = Some(Arc::clone(&region));
+        }
+        Ok(region)
+    }
+
+    /// The connected areas a fill sews, each with the anchor of its rows:
+    /// the regions that the export gives to the engine.
+    fn sewn_areas(
+        &mut self,
+        cache: &mut StitchCache,
+        index: usize,
+        object: &Object,
+        shape: &Shape,
+        params: &FillParams,
+    ) -> Result<Vec<(Area, Vec2)>, SplitError> {
+        let ObjectBody::Shape {
+            contours,
+            knockouts,
+            ..
+        } = &object.body
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(cover) = done(self.tasks.cover(cache, index, object))? else {
+            return Ok(Vec::new());
+        };
+        if contours.is_empty() && knockouts.is_empty() {
+            let Some(path) = shape.to_path() else {
+                return Ok(Vec::new());
+            };
+            return Ok(fill_row_anchor(&Region::new(path), params)
+                .map(|anchor| vec![(cover.area.clone(), anchor)])
+                .unwrap_or_default());
+        }
+        // The live knockouts, as `StitchCache::stitches_at`.
+        let own = cache.bounds(object);
+        let mut cuts = Vec::new();
+        for id in knockouts {
+            let Some(above) = self.positions.get(id).copied().filter(|&i| i > index) else {
+                continue;
+            };
+            let knockout = &self.doc.objects[above];
+            if matches!(knockout.body, ObjectBody::StitchBlock { .. })
+                || !reaches(own, cover_box(knockout, cache.bounds(knockout)))
+            {
+                continue;
+            }
+            let overlap = self.doc.settings.overlap_mm;
+            if let Some(area) = done(self.tasks.shrunk(cache, above, knockout, overlap))? {
+                cuts.push(area);
+            }
+        }
+        let mut sewn = cover.area.clone();
+        for step in steps(cuts.iter().map(|cut| cut.vertex_count())) {
+            sewn = done(
+                self.tasks
+                    .budget
+                    .task(&mut None, |work| cut_within(&sewn, &cuts[step], work)),
+            )?;
+        }
+        Ok(sewn
+            .pieces
+            .into_iter()
+            .filter_map(|piece| {
+                let anchor = fill_row_anchor(&piece.to_region(), params).ok()?;
+                Some((
+                    Area {
+                        pieces: vec![piece],
+                    },
+                    anchor,
+                ))
+            })
+            .collect())
+    }
+
+    /// The pieces of a fill (point 4).
+    fn fill(
+        &mut self,
+        cache: &mut StitchCache,
+        index: usize,
+        object: &Object,
+        shape: &Shape,
+        params: &FillParams,
+        bounds: RectMm,
+    ) -> Result<Pieces, SplitError> {
+        let areas = self.sewn_areas(cache, index, object, shape, params)?;
+        let mut result = Vec::new();
+        for cell in self.grid.meeting(&bounds) {
+            let region = self.region(cell)?;
+            let mut runs = Vec::new();
+            for (area, anchor) in &areas {
+                let cut = done(self.tasks.budget.task(&mut None, |work| {
+                    area.intersection_within(&region.grown, work)
+                }))?;
+                for piece in cut.pieces {
+                    // A piece only in the seam belongs to the neighbour.
+                    let inside = piece.outer.iter().any(|&p| self.grid.owner(p) == cell);
+                    let piece = Area {
+                        pieces: vec![piece],
+                    };
+                    if !inside
+                        && done(self.tasks.budget.task(&mut None, |work| {
+                            piece.intersection_within(&region.own, work)
+                        }))?
+                        .is_empty()
+                    {
+                        continue;
+                    }
+                    for piece in &piece.pieces {
+                        let left = self.tasks.budget.left();
+                        let (points, spent) =
+                            fill_anchored_within(&piece.to_region(), params, *anchor, left);
+                        self.spend(spent)?;
+                        let points = stitches_of(points)?;
+                        if !points.is_empty() {
+                            runs.push(points);
+                        }
+                    }
+                }
+            }
+            result.push((cell, self.chained(cell, runs)?));
+        }
+        Ok(result)
+    }
+
+    /// The runs of one object in one cell, as the export joins them.
+    ///
+    /// The ends of the rows and the sides of a column can pass the cut by the
+    /// pull compensation or by half a width: in a narrow overlap they stop at
+    /// the edge of the hoop field.
+    fn chained(&self, cell: usize, runs: Vec<Vec<StitchPoint>>) -> Result<Vec<Sewn>, SplitError> {
+        let mut points = Vec::new();
+        chain_pieces(&mut points, runs, Some(self.doc.settings.trim_jump_mm))
+            .map_err(|_| SplitError::TooLarge)?;
+        let (column, row) = self.grid.places.get(cell).copied().unwrap_or_default();
+        let center = tenths(self.grid.hoop_center(column, row));
+        let half = half_field(self.grid.field);
+        Ok(points
+            .iter()
+            .map(|p| {
+                let Sewn { at, kind } = Sewn::from(p);
+                let at = [0, 1].map(|i| at[i].clamp(center[i] - half[i], center[i] + half[i]));
+                Sewn { at, kind }
+            })
+            .collect())
+    }
+
+    /// The pieces of a running stitch or of a satin column (point 4).
+    fn line(&mut self, shape: &Shape, stitch: &StitchSpec) -> Result<Pieces, SplitError> {
+        let Some(curve) = shape.to_path().and_then(Curve::new) else {
+            return Ok(Vec::new());
+        };
+        let mut by_cell: BTreeMap<usize, Vec<Vec<StitchPoint>>> = BTreeMap::new();
+        for (cell, path) in curve.pieces(self.grid, self.grid.half_seam()) {
+            let points = stitches_of(match stitch {
+                StitchSpec::Running(p) => ricuci_stitch::running(&path, p),
+                StitchSpec::Satin(p) => ricuci_stitch::satin_line(&path, p),
+                StitchSpec::Fill(_) | StitchSpec::Applique(_) => Ok(Vec::new()),
+            })?;
+            self.spend(STITCH_WORK * points.len() as u64)?;
+            if !points.is_empty() {
+                by_cell.entry(cell).or_default().push(points);
+            }
+        }
+        by_cell
+            .into_iter()
+            .map(|(cell, runs)| Ok((cell, self.chained(cell, runs)?)))
+            .collect()
+    }
+
+    /// The letters of a text, whole, in their cells: those of one cell are
+    /// sewn as a text of their own, so letters that touch are still united.
+    fn letters(
+        &mut self,
+        cache: &mut StitchCache,
+        object: &Object,
+        text: &TextObject,
+    ) -> Result<Pieces, SplitError> {
+        let Some(Ok(outline)) = cache.outline(object) else {
+            return Ok(Vec::new());
+        };
+        let Some(cells) = letter_cells(self.grid, text, &outline) else {
+            return Ok(Vec::new());
+        };
+        let mut result = Vec::new();
+        for cell in cells.iter().copied().collect::<BTreeSet<_>>() {
+            let part = Outline {
+                letters: outline
+                    .letters
+                    .iter()
+                    .zip(&cells)
+                    .filter(|(_, c)| **c == cell)
+                    .map(|(letter, _)| letter.clone())
+                    .collect(),
+                bounds: outline.bounds,
+                missing: Vec::new(),
+                vertices: outline.vertices,
+            };
+            let (area, groups) = done(
+                self.tasks
+                    .budget
+                    .task(&mut None, |work| part.groups_within(work)),
+            )?;
+            let cover = Cover {
+                groups,
+                ..Cover::new(area, Fingerprint(0))
+            };
+            let trim = self.doc.settings.trim_jump_mm;
+            let left = self.tasks.budget.left();
+            let (points, spent) = crate::text::stitches(text, &part, &cover, trim, left);
+            self.spend(spent)?;
+            let points = match points {
+                Ok(Ok(points)) => points,
+                Ok(Err(StitchError::TooLarge)) | Err(_) => return Err(SplitError::TooLarge),
+                Ok(Err(_)) => continue,
+            };
+            result.push((cell, points.iter().map(Sewn::from).collect()));
+        }
+        Ok(result)
+    }
+
+    /// The pieces of a stitch block (point 4): every stitch goes to the cell
+    /// that owns its start. One that would end outside the hoop field there
+    /// is divided on the cut line.
+    fn block(&self, points: &[BlockPoint]) -> Pieces {
+        let mut runs: Vec<(usize, Vec<Sewn>)> = Vec::new();
+        // The cell of the run that goes on, the last of `runs`.
+        let mut open: Option<usize> = None;
+        let mut at: Option<Tenths> = None;
+        for p in points {
+            let to = tenths(p.pos);
+            match p.kind {
+                BlockKind::Stitch => {
+                    let from = at.unwrap_or(to);
+                    let (a, b) = (millimetres(from), millimetres(to));
+                    let owner = self.grid.owner(a);
+                    let ends = if self.grid.fits(owner, &RectMm { min: b, max: b }) {
+                        vec![(owner, from, to)]
+                    } else {
+                        let cut = |t: f64| {
+                            if t >= 1.0 { to } else { tenths(a.lerp(b, t)) }
+                        };
+                        self.grid
+                            .runs(a, b)
+                            .into_iter()
+                            .map(|(cell, t0, t1)| (cell, cut(t0), cut(t1)))
+                            .collect()
+                    };
+                    for (cell, from, to) in ends {
+                        if open != Some(cell) {
+                            runs.push((cell, vec![Sewn::new(from, BlockKind::Jump)]));
+                            open = Some(cell);
+                        }
+                        if let Some((_, run)) = runs.last_mut() {
+                            run.push(Sewn::new(to, BlockKind::Stitch));
+                        }
+                    }
+                    at = Some(to);
+                }
+                BlockKind::Jump => {
+                    if open.is_some_and(|cell| cell == self.grid.owner(millimetres(to))) {
+                        if let Some((_, run)) = runs.last_mut() {
+                            run.push(Sewn::new(to, BlockKind::Jump));
+                        }
+                    } else {
+                        open = None;
+                    }
+                    at = Some(to);
+                }
+                // At the end of the last run, also when the needle has
+                // already moved to another cell.
+                BlockKind::Trim | BlockKind::Stop => {
+                    if let Some((_, run)) = runs.last_mut()
+                        && let Some(last) = run.last().copied()
+                        && (p.kind == BlockKind::Stop || last.kind != BlockKind::Trim)
+                    {
+                        run.push(Sewn::new(last.at, p.kind));
+                    }
+                }
+            }
+        }
+        let limit = self.doc.settings.trim_jump_mm * 10.0;
+        let mut by_cell: BTreeMap<usize, Vec<Sewn>> = BTreeMap::new();
+        for (cell, run) in runs {
+            let run = tied(run);
+            let piece = by_cell.entry(cell).or_default();
+            if let (Some(last), Some(first)) = (piece.last().copied(), run.first())
+                && last.kind != BlockKind::Trim
+            {
+                let dx = (first.at[0] - last.at[0]) as f64;
+                let dy = (first.at[1] - last.at[1]) as f64;
+                if dx * dx + dy * dy > limit * limit {
+                    piece.push(Sewn::new(last.at, BlockKind::Trim));
+                }
+            }
+            piece.extend(run);
+        }
+        by_cell.into_iter().collect()
+    }
+}
+
+/// The tie of a cut run at `p`: three stitches towards `next`, there and
+/// back. None of them is on `p`, which can be a stitch of the other part.
+fn tie(p: Tenths, next: Tenths) -> Vec<Sewn> {
+    let d = Vec2::new((next[0] - p[0]) as f64, (next[1] - p[1]) as f64);
+    let Some(unit) = d.normalized() else {
+        return Vec::new();
+    };
+    // Shorter on a short stitch: the tie stays on it.
+    let step = TIE.min(d.length() / 3.0).max(1.0);
+    [1.0, 2.0, 1.0]
+        .into_iter()
+        .map(|k| {
+            let v = unit * (step * k);
+            Sewn::new(
+                [p[0] + v.x.round() as i64, p[1] + v.y.round() as i64],
+                BlockKind::Stitch,
+            )
+        })
+        .collect()
+}
+
+/// `run`, a jump and what follows it, with a tie at both ends.
+fn tied(run: Vec<Sewn>) -> Vec<Sewn> {
+    let stitch = |s: &&Sewn| s.kind == BlockKind::Stitch;
+    let (Some(start), Some(end)) = (
+        run.first().map(|s| s.at),
+        run.iter().rposition(|s| s.kind == BlockKind::Stitch),
+    ) else {
+        return run;
+    };
+    let last = run[end].at;
+    let next = run.iter().filter(stitch).find(|s| s.at != start);
+    let before = run[..end].iter().rev().find(|s| s.at != last);
+    // After the jump, and after a stitch on the same point.
+    let head = if run
+        .get(1)
+        .is_some_and(|s| s.at == start && s.kind == BlockKind::Stitch)
+    {
+        2
+    } else {
+        1
+    };
+    let mut out = run[..head].to_vec();
+    out.extend(next.into_iter().flat_map(|next| tie(start, next.at)));
+    let end = (end + 1).max(head);
+    out.extend_from_slice(&run[head..end]);
+    out.extend(before.into_iter().flat_map(|before| tie(last, before.at)));
+    out.extend_from_slice(&run[end..]);
+    out
+}
+
+/// A path that can be cut at a distance along it, with its curves and nodes.
+struct Curve {
+    /// The segments, each from its start; the closing one included.
+    segments: Vec<(Vec2, Seg)>,
+    closed: bool,
+    /// The flattened path: position along the segments (segment number plus
+    /// parameter), distance along the path, point.
+    vertices: Vec<(f64, f64, Vec2)>,
+}
+
+/// Adds the flattened curve from `t0` to `t1`, without its start, with the
+/// tolerance test of `ricuci_geom::flatten`.
+fn flatten_curve(
+    [a, b, c, d]: [Vec2; 4],
+    (t0, t1): (f64, f64),
+    depth: u8,
+    out: &mut Vec<(f64, Vec2)>,
+) {
+    let near = |p: Vec2| segment_distance_squared(p, a, d) <= AREA_TOLERANCE_MM * AREA_TOLERANCE_MM;
+    if depth >= 32 || (near(b) && near(c)) {
+        out.push((t1, d));
+        return;
+    }
+    let ([a1, b1, c1, m], [_, b2, c2, d2]) = divide([a, b, c, d], 0.5);
+    let middle = (t0 + t1) / 2.0;
+    flatten_curve([a1, b1, c1, m], (t0, middle), depth + 1, out);
+    flatten_curve([m, b2, c2, d2], (middle, t1), depth + 1, out);
+}
+
+/// The two halves of a cubic at `t` (de Casteljau).
+fn divide([a, b, c, d]: [Vec2; 4], t: f64) -> ([Vec2; 4], [Vec2; 4]) {
+    let (ab, bc, cd) = (a.lerp(b, t), b.lerp(c, t), c.lerp(d, t));
+    let (abc, bcd) = (ab.lerp(bc, t), bc.lerp(cd, t));
+    let m = abc.lerp(bcd, t);
+    ([a, ab, abc, m], [m, bcd, cd, d])
+}
+
+impl Curve {
+    fn new(path: Path) -> Option<Self> {
+        if !path.is_finite() {
+            return None;
+        }
+        let mut segments = Vec::with_capacity(path.segs.len() + 1);
+        let mut start = path.start;
+        for seg in &path.segs {
+            segments.push((start, *seg));
+            start = seg.end();
+        }
+        if path.closed && start != path.start {
+            segments.push((start, Seg::Line(path.start)));
+        }
+        let mut vertices = vec![(0.0, 0.0, path.start)];
+        let (mut length, mut previous) = (0.0, path.start);
+        for (i, &(start, seg)) in segments.iter().enumerate() {
+            let mut flat = Vec::new();
+            match seg {
+                Seg::Line(end) => flat.push((1.0, end)),
+                Seg::Cubic(b, c, d) => flatten_curve([start, b, c, d], (0.0, 1.0), 0, &mut flat),
+            }
+            for (t, point) in flat {
+                length += previous.distance(point);
+                previous = point;
+                vertices.push((i as f64 + t, length, point));
+            }
+        }
+        (length > 0.0).then_some(Self {
+            segments,
+            closed: path.closed,
+            vertices,
+        })
+    }
+
+    fn length(&self) -> f64 {
+        self.vertices.last().map_or(0.0, |v| v.1)
+    }
+
+    /// Position along the segments at `distance`; on a closed path a
+    /// distance outside goes around.
+    fn position(&self, distance: f64) -> f64 {
+        let length = self.length();
+        let count = self.segments.len() as f64;
+        let (distance, turn) = if self.closed && distance < 0.0 {
+            (distance + length, -count)
+        } else if self.closed && distance > length {
+            (distance - length, count)
+        } else {
+            (distance.clamp(0.0, length), 0.0)
+        };
+        let after = self
+            .vertices
+            .partition_point(|v| v.1 < distance)
+            .clamp(1, self.vertices.len().saturating_sub(1).max(1));
+        let (Some(a), Some(b)) = (self.vertices.get(after - 1), self.vertices.get(after)) else {
+            return turn;
+        };
+        let span = b.1 - a.1;
+        let t = if span > 0.0 {
+            ((distance - a.1) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        turn + a.0 + (b.0 - a.0) * t
+    }
+
+    /// The path between two distances, with the nodes in between.
+    fn between(&self, from: f64, to: f64) -> Option<Path> {
+        let (from, to) = (self.position(from), self.position(to));
+        let count = self.segments.len() as i64;
+        let mut path: Option<Path> = None;
+        for k in from.floor() as i64..to.ceil() as i64 {
+            let (t0, t1) = ((from - k as f64).max(0.0), (to - k as f64).min(1.0));
+            if t1 - t0 < 1e-9 {
+                continue;
+            }
+            let &(start, seg) = self.segments.get(k.rem_euclid(count) as usize)?;
+            let (start, seg) = match seg {
+                Seg::Line(end) => {
+                    let last = if t1 >= 1.0 { end } else { start.lerp(end, t1) };
+                    (start.lerp(end, t0), Seg::Line(last))
+                }
+                Seg::Cubic(b, c, d) => {
+                    let mut curve = [start, b, c, d];
+                    if t1 < 1.0 {
+                        curve = divide(curve, t1).0;
+                    }
+                    if t0 > 0.0 {
+                        curve = divide(curve, t0 / t1).1;
+                    }
+                    let [a, b, c, d] = curve;
+                    (a, Seg::Cubic(b, c, d))
+                }
+            };
+            path.get_or_insert_with(|| Path {
+                start,
+                segs: Vec::new(),
+                closed: false,
+            })
+            .segs
+            .push(seg);
+        }
+        path
+    }
+
+    /// The pieces of the path in the cells of `grid`, in the order of the
+    /// path, each longer by `seam` at the ends where it is cut.
+    fn pieces(&self, grid: &Grid, seam: f64) -> Vec<(usize, Path)> {
+        let mut runs: Vec<(usize, f64, f64)> = Vec::new();
+        for w in self.vertices.windows(2) {
+            let ((_, from, a), (_, to, b)) = (w[0], w[1]);
+            if to <= from {
+                continue;
+            }
+            for (cell, t0, t1) in grid.runs(a, b) {
+                let (start, end) = (from + (to - from) * t0, from + (to - from) * t1);
+                match runs.last_mut() {
+                    Some(run) if run.0 == cell => run.2 = end,
+                    _ => runs.push((cell, start, end)),
+                }
+            }
+        }
+        let length = self.length();
+        if let [(cell, ..)] = runs[..] {
+            let mut whole = self.between(0.0, length);
+            if let Some(path) = &mut whole {
+                path.closed = self.closed;
+            }
+            return whole.map(|path| (cell, path)).into_iter().collect();
+        }
+        // The run through the start of a closed path is one piece.
+        if self.closed
+            && let (Some(first), Some(last)) = (runs.first().copied(), runs.last().copied())
+            && first.0 == last.0
+        {
+            runs[0].1 = last.1 - length;
+            runs.pop();
+        }
+        runs.into_iter()
+            .filter_map(|(cell, from, to)| Some((cell, self.between(from - seam, to + seam)?)))
+            .collect()
+    }
+}
+
+/// Makes the document of one part.
+struct Builder<'a> {
+    cell: &'a Cell,
+    offset: Tenths,
+    document: Document,
+    /// The content, with where it comes from and whether it starts a colour
+    /// also after a block with the same thread.
+    objects: Vec<(Object, Source, bool)>,
+}
+
+/// `at` in the coordinates of a part.
+fn moved(at: Tenths, offset: Tenths) -> Vec2 {
+    millimetres([at[0] - offset[0], at[1] - offset[1]])
+}
+
+impl<'a> Builder<'a> {
+    fn new(doc: &Document, layout: &SplitLayout, cell: &'a Cell) -> Self {
+        let [width, height] = layout.field_mm;
+        Self {
+            cell,
+            offset: tenths(cell.hoop_center),
+            document: Document {
+                objects: Vec::new(),
+                hoop: HoopSize::new(width, height),
+                info: doc.info.clone(),
+                settings: doc.settings,
+                production: doc.production.clone(),
+                next_id: doc.next_id,
+            },
+            objects: Vec::new(),
+        }
+    }
+
+    /// A new id of the document of the part.
+    fn new_id(&mut self) -> Option<ObjectId> {
+        let id = self.document.new_ids(1).pop()?;
+        self.document.next_id = id.0 + 1;
+        Some(id)
+    }
+
+    fn points(&self, records: &[Sewn]) -> Vec<BlockPoint> {
+        records
+            .iter()
+            .map(|r| BlockPoint {
+                pos: moved(r.at, self.offset),
+                kind: r.kind,
+            })
+            .collect()
+    }
+
+    fn push(&mut self, id: ObjectId, from: &Object, records: &[Sewn], change: bool) {
+        let points = self.points(records);
+        self.objects.push((
+            Object {
+                id,
+                name: from.name.clone(),
+                thread: from.thread.clone(),
+                body: ObjectBody::StitchBlock {
+                    points,
+                    color_change_at: None,
+                },
+            },
+            Source::Object(from.id),
+            change,
+        ));
+    }
+
+    /// An object with its own records.
+    fn whole(&mut self, object: &Object, records: &[Record]) {
+        let mut change = starts_colour(object);
+        let mut id = Some(object.id);
+        // A stop written as a colour change to the same thread (ADR 0020,
+        // point 4) starts another block.
+        for run in records.split(|r| r.command == Machine::ColorChange) {
+            let sewn: Vec<Sewn> = run
+                .iter()
+                .filter_map(|r| {
+                    let kind = match r.command {
+                        Machine::Stitch => BlockKind::Stitch,
+                        Machine::Jump => BlockKind::Jump,
+                        Machine::Trim => BlockKind::Trim,
+                        Machine::Stop => BlockKind::Stop,
+                        _ => return None,
+                    };
+                    let at = [r.x.round() as i64, -(r.y.round() as i64)];
+                    Some(Sewn::new(at, kind))
+                })
+                .collect();
+            if sewn.is_empty() {
+                continue;
+            }
+            let Some(id) = id.take().or_else(|| self.new_id()) else {
+                return;
+            };
+            self.push(id, object, &sewn, change);
+            change = true;
+        }
+    }
+
+    fn piece(&mut self, object: &Object, records: &[Sewn]) {
+        if let Some(id) = self.new_id() {
+            self.push(id, object, records, starts_colour(object));
+        }
+    }
+
+    /// Adds the basting and the marks before the content.
+    fn finish(mut self, layout: &SplitLayout, grid: &Grid, options: &SplitOptions) -> Part {
+        let marks: Vec<Mark> = layout
+            .marks
+            .iter()
+            .filter(|m| m.parts.contains(&self.cell.index))
+            .cloned()
+            .collect();
+        let mut first = Vec::new();
+        if options.basting {
+            first.push((self.basting(layout.field_mm), Source::Basting));
+        }
+        if let Some(arm) = grid.mark_arm().filter(|_| !marks.is_empty()) {
+            first.push((self.points(&crosses(&marks, arm)), Source::Marks));
+        }
+        let mut objects = Vec::new();
+        for (points, source) in first {
+            if let Some(id) = self.new_id() {
+                objects.push((
+                    Object {
+                        id,
+                        // The interface names it from its source.
+                        name: String::new(),
+                        thread: Some(mark_thread()),
+                        body: ObjectBody::StitchBlock {
+                            points,
+                            color_change_at: None,
+                        },
+                    },
+                    source,
+                    false,
+                ));
+            }
+        }
+        objects.append(&mut self.objects);
+        let mut sources = Vec::with_capacity(objects.len());
+        // Where the thread is after the objects so far.
+        let mut end = None;
+        for (mut object, source, change) in objects {
+            if let ObjectBody::StitchBlock {
+                points,
+                color_change_at,
+            } = &mut object.body
+            {
+                if change {
+                    *color_change_at = end;
+                }
+                end = points.last().map(|p| p.pos).or(end);
+            }
+            sources.push((object.id, source));
+            self.document.objects.push(object);
+        }
+        Part {
+            cell: self.cell.clone(),
+            offset_01mm: self.offset,
+            move_from_previous_mm: Vec2::ZERO,
+            document: self.document,
+            marks,
+            sources,
+        }
+    }
+
+    /// The basting rectangle, in the coordinates of the part.
+    fn basting(&self, field_mm: [f64; 2]) -> Vec<BlockPoint> {
+        let mut extent = None;
+        for (object, ..) in &self.objects {
+            if let ObjectBody::StitchBlock { points, .. } = &object.body {
+                for p in points {
+                    extent = Extent::including(extent, tenths(p.pos));
+                }
+            }
+        }
+        let Some(extent) = extent else {
+            return Vec::new();
+        };
+        let half = half_field(field_mm);
+        let low = |i: usize| (extent.min[i] - BASTING_MARGIN).max(-half[i]);
+        let high = |i: usize| (extent.max[i] + BASTING_MARGIN).min(half[i]);
+        let corners = [
+            [low(0), low(1)],
+            [high(0), low(1)],
+            [high(0), high(1)],
+            [low(0), high(1)],
+            [low(0), low(1)],
+        ];
+        let mut records = vec![
+            Sewn::new(corners[0], BlockKind::Jump),
+            Sewn::new(corners[0], BlockKind::Stitch),
+        ];
+        for w in corners.windows(2) {
+            run_to(&mut records, w[0], w[1], BASTING_PITCH);
+        }
+        records
+            .iter()
+            .map(|r| BlockPoint {
+                pos: millimetres(r.at),
+                kind: r.kind,
+            })
+            .collect()
+    }
+}
+
+/// The object was read after a colour change.
+fn starts_colour(object: &Object) -> bool {
+    matches!(
+        object.body,
+        ObjectBody::StitchBlock {
+            color_change_at: Some(_),
+            ..
+        }
+    )
+}
+
+/// Running stitches along an axis from `a` to `b`, up to `pitch` long.
+fn run_to(records: &mut Vec<Sewn>, a: Tenths, b: Tenths, pitch: i64) {
+    let length = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
+    let count = (length + pitch - 1) / pitch;
+    for k in 1..=count {
+        let at = [0, 1].map(|i| a[i] + (b[i] - a[i]) * k / count);
+        records.push(Sewn::new(at, BlockKind::Stitch));
+    }
+}
+
+/// The crosses of the marks of a part, then the stop: each starts and ends
+/// on its centre.
+fn crosses(marks: &[Mark], arm_mm: f64) -> Vec<Sewn> {
+    let arm = (arm_mm * 10.0).round() as i64;
+    let mut records: Vec<Sewn> = Vec::new();
+    for mark in marks {
+        let c = tenths(mark.center);
+        if let Some(last) = records.last().copied() {
+            records.push(Sewn::new(last.at, BlockKind::Trim));
+        }
+        records.push(Sewn::new(c, BlockKind::Jump));
+        records.push(Sewn::new(c, BlockKind::Stitch));
+        for [dx, dy] in [[arm, 0], [-arm, 0], [0, arm], [0, -arm]] {
+            let end = [c[0] + dx, c[1] + dy];
+            run_to(&mut records, c, end, 10);
+            run_to(&mut records, end, c, 10);
+        }
+    }
+    if let Some(last) = records.last().copied() {
+        records.push(Sewn::new(last.at, BlockKind::Stop));
+    }
+    records
 }
