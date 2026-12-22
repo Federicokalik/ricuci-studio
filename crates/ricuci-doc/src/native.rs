@@ -17,6 +17,9 @@
 //! - Reading is untrusted input: size limit first, then JSON, then the limits
 //!   of ADR 0013 and the ranges of the engine parameters. Unknown fields are
 //!   ignored. No panic on any input.
+//! - P7 (ADR 0019, ADR 0020): text objects (`"text"` body, font by reference,
+//!   never font bytes) and the appliqué stitch type; same major version. An
+//!   app of the P6 refuses a file with them (unknown variant).
 
 use std::fmt;
 
@@ -121,10 +124,15 @@ pub fn load(bytes: &[u8]) -> Result<Document, NativeError> {
 use crate::document::{DocSettings, HoopSize};
 use crate::machine::{DesignInfo, Thread};
 use crate::object::{
-    BlockKind, BlockPoint, Contour, ContourRole, Node, NodeKind, Object, ObjectBody, ObjectId,
-    Shape, StitchSpec,
+    BlockKind, BlockPoint, Contour, ContourRole, FontRef, Node, NodeKind, Object, ObjectBody,
+    ObjectId, Placement, Shape, StitchSpec, TextObject, TextSpec, TextStitch,
 };
-use ricuci_stitch::{FillParams, RunningParams, SatinParams, Vec2};
+use ricuci_stitch::{
+    AppliqueBorder, AppliqueMethod, AppliqueParams, FillParams, RunningParams, SatinFillParams,
+    SatinParams, Vec2,
+};
+use ricuci_text::catalog::SourceId;
+use ricuci_text::{BuiltinFont, FontDigest, TextLayout};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -171,6 +179,132 @@ enum BodyFile {
         points: Vec<PointFile>,
         color_change_at: Option<VecFile>,
     },
+    // P7 (ADR 0019).
+    Text(TextFile),
+}
+#[derive(Serialize, Deserialize)]
+struct TextFile {
+    text: String,
+    font: FontFile,
+    height_mm: f64,
+    spacing_mm: f64,
+    kerning: bool,
+    layout: LayoutFile,
+    tie_letters: bool,
+    stitch: TextStitchFile,
+    origin: VecFile,
+    angle_deg: f64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FontFile {
+    Builtin(BuiltinFile),
+    Library {
+        source: SourceFile,
+        key: String,
+        family: String,
+        url: String,
+        sha256: DigestFile,
+    },
+    Local {
+        family: String,
+        sha256: DigestFile,
+    },
+}
+/// A built-in font by its stable id; an unknown id does not load.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+struct BuiltinFile(BuiltinFont);
+impl TryFrom<String> for BuiltinFile {
+    type Error = String;
+    fn try_from(id: String) -> Result<Self, String> {
+        BuiltinFont::from_id(&id)
+            .map(Self)
+            .ok_or_else(|| format!("unknown built-in font `{id}`"))
+    }
+}
+impl From<BuiltinFile> for String {
+    fn from(f: BuiltinFile) -> Self {
+        f.0.id().to_owned()
+    }
+}
+/// A font library by its stable id.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+struct SourceFile(SourceId);
+impl TryFrom<String> for SourceFile {
+    type Error = String;
+    fn try_from(id: String) -> Result<Self, String> {
+        SourceId::from_id(&id)
+            .map(Self)
+            .ok_or_else(|| format!("unknown font library `{id}`"))
+    }
+}
+impl From<SourceFile> for String {
+    fn from(f: SourceFile) -> Self {
+        f.0.id().to_owned()
+    }
+}
+/// SHA-256, 64 lower-case hexadecimal digits.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+struct DigestFile(FontDigest);
+impl TryFrom<String> for DigestFile {
+    type Error = String;
+    fn try_from(hex: String) -> Result<Self, String> {
+        FontDigest::from_hex(&hex)
+            .map(Self)
+            .ok_or_else(|| "malformed font digest".to_owned())
+    }
+}
+impl From<DigestFile> for String {
+    fn from(f: DigestFile) -> Self {
+        f.0.to_hex()
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LayoutFile {
+    Line { curvature: f64 },
+    Monogram,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TextStitchFile {
+    Satin(SatinFillFile),
+    Fill(FillFile),
+    Running(RunningFile),
+}
+#[derive(Serialize, Deserialize)]
+struct SatinFillFile {
+    density: f64,
+    underlay: bool,
+    pull_comp: f64,
+    split_mm: Option<f64>,
+    /// Written only when it is not zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    angle_deg: f64,
+}
+#[derive(Serialize, Deserialize)]
+struct AppliqueFile {
+    method: AppliqueMethodFile,
+    border: AppliqueBorderFile,
+    border_width: f64,
+    density: f64,
+    auto_stops: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AppliqueMethodFile {
+    TrimInHoop,
+    PreCut,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AppliqueBorderFile {
+    Satin,
+    Blanket,
+    Zigzag,
 }
 #[derive(Serialize, Deserialize)]
 struct ContourFile {
@@ -209,6 +343,8 @@ enum StitchFile {
     Running(RunningFile),
     Satin(SatinFile),
     Fill(FillFile),
+    // P7 (ADR 0020).
+    Applique(AppliqueFile),
 }
 #[derive(Serialize, Deserialize)]
 struct VecFile {
@@ -300,6 +436,11 @@ struct SettingsFile {
     #[serde(default)]
     auto_merge: bool,
 }
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature serde asks for.
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
 fn default_overlap_mm() -> f64 {
     DocSettings::default().overlap_mm
 }
@@ -513,6 +654,7 @@ impl From<Object> for ObjectFile {
                     points: points.into_iter().map(Into::into).collect(),
                     color_change_at: color_change_at.map(Into::into),
                 },
+                ObjectBody::Text(t) => BodyFile::Text(t.into()),
             },
         }
     }
@@ -542,6 +684,7 @@ impl From<ObjectFile> for Object {
                     points: points.into_iter().map(Into::into).collect(),
                     color_change_at: color_change_at.map(Into::into),
                 },
+                BodyFile::Text(t) => ObjectBody::Text(t.into()),
             },
         }
     }
@@ -626,6 +769,7 @@ impl From<StitchSpec> for StitchFile {
             StitchSpec::Running(p) => Self::Running(p.into()),
             StitchSpec::Satin(p) => Self::Satin(p.into()),
             StitchSpec::Fill(p) => Self::Fill(p.into()),
+            StitchSpec::Applique(p) => Self::Applique(p.into()),
         }
     }
 }
@@ -635,6 +779,143 @@ impl From<StitchFile> for StitchSpec {
             StitchFile::Running(p) => Self::Running(p.into()),
             StitchFile::Satin(p) => Self::Satin(p.into()),
             StitchFile::Fill(p) => Self::Fill(p.into()),
+            StitchFile::Applique(p) => Self::Applique(p.into()),
+        }
+    }
+}
+impl From<TextObject> for TextFile {
+    fn from(t: TextObject) -> Self {
+        Self {
+            text: t.spec.text,
+            font: match t.spec.font {
+                FontRef::Builtin(f) => FontFile::Builtin(BuiltinFile(f)),
+                FontRef::Library {
+                    source,
+                    key,
+                    family,
+                    url,
+                    digest,
+                } => FontFile::Library {
+                    source: SourceFile(source),
+                    key,
+                    family,
+                    url,
+                    sha256: DigestFile(digest),
+                },
+                FontRef::Local { family, digest } => FontFile::Local {
+                    family,
+                    sha256: DigestFile(digest),
+                },
+            },
+            height_mm: t.spec.height_mm,
+            spacing_mm: t.spec.spacing_mm,
+            kerning: t.spec.kerning,
+            layout: match t.spec.layout {
+                TextLayout::Line { curvature } => LayoutFile::Line { curvature },
+                TextLayout::Monogram => LayoutFile::Monogram,
+            },
+            tie_letters: t.spec.tie_letters,
+            stitch: match t.stitch {
+                TextStitch::Satin(p) => TextStitchFile::Satin(SatinFillFile {
+                    density: p.density,
+                    underlay: p.underlay,
+                    pull_comp: p.pull_comp,
+                    split_mm: p.split_mm,
+                    angle_deg: p.angle_deg,
+                }),
+                TextStitch::Fill(p) => TextStitchFile::Fill(p.into()),
+                TextStitch::Running(p) => TextStitchFile::Running(p.into()),
+            },
+            origin: t.placement.origin.into(),
+            angle_deg: t.placement.angle_deg,
+        }
+    }
+}
+impl From<TextFile> for TextObject {
+    fn from(t: TextFile) -> Self {
+        Self {
+            spec: TextSpec {
+                text: t.text,
+                font: match t.font {
+                    FontFile::Builtin(f) => FontRef::Builtin(f.0),
+                    FontFile::Library {
+                        source,
+                        key,
+                        family,
+                        url,
+                        sha256,
+                    } => FontRef::Library {
+                        source: source.0,
+                        key,
+                        family,
+                        url,
+                        digest: sha256.0,
+                    },
+                    FontFile::Local { family, sha256 } => FontRef::Local {
+                        family,
+                        digest: sha256.0,
+                    },
+                },
+                height_mm: t.height_mm,
+                spacing_mm: t.spacing_mm,
+                kerning: t.kerning,
+                layout: match t.layout {
+                    LayoutFile::Line { curvature } => TextLayout::Line { curvature },
+                    LayoutFile::Monogram => TextLayout::Monogram,
+                },
+                tie_letters: t.tie_letters,
+            },
+            stitch: match t.stitch {
+                TextStitchFile::Satin(p) => TextStitch::Satin(SatinFillParams {
+                    density: p.density,
+                    underlay: p.underlay,
+                    pull_comp: p.pull_comp,
+                    split_mm: p.split_mm,
+                    angle_deg: p.angle_deg,
+                }),
+                TextStitchFile::Fill(p) => TextStitch::Fill(p.into()),
+                TextStitchFile::Running(p) => TextStitch::Running(p.into()),
+            },
+            placement: Placement {
+                origin: t.origin.into(),
+                angle_deg: t.angle_deg,
+            },
+        }
+    }
+}
+impl From<AppliqueParams> for AppliqueFile {
+    fn from(v: AppliqueParams) -> Self {
+        Self {
+            method: match v.method {
+                AppliqueMethod::TrimInHoop => AppliqueMethodFile::TrimInHoop,
+                AppliqueMethod::PreCut => AppliqueMethodFile::PreCut,
+            },
+            border: match v.border {
+                AppliqueBorder::Satin => AppliqueBorderFile::Satin,
+                AppliqueBorder::Blanket => AppliqueBorderFile::Blanket,
+                AppliqueBorder::Zigzag => AppliqueBorderFile::Zigzag,
+            },
+            border_width: v.border_width,
+            density: v.density,
+            auto_stops: v.auto_stops,
+        }
+    }
+}
+impl From<AppliqueFile> for AppliqueParams {
+    fn from(v: AppliqueFile) -> Self {
+        Self {
+            method: match v.method {
+                AppliqueMethodFile::TrimInHoop => AppliqueMethod::TrimInHoop,
+                AppliqueMethodFile::PreCut => AppliqueMethod::PreCut,
+            },
+            border: match v.border {
+                AppliqueBorderFile::Satin => AppliqueBorder::Satin,
+                AppliqueBorderFile::Blanket => AppliqueBorder::Blanket,
+                AppliqueBorderFile::Zigzag => AppliqueBorder::Zigzag,
+            },
+            border_width: v.border_width,
+            density: v.density,
+            auto_stops: v.auto_stops,
         }
     }
 }

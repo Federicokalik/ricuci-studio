@@ -22,6 +22,7 @@ use crate::document::Document;
 use crate::object::{
     Bounds, ContourRole, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec,
 };
+use crate::stitching::StitchCache;
 use ricuci_geom::flatten;
 
 /// The line a mirror reflects across.
@@ -155,6 +156,24 @@ impl Object {
                     };
                 }
             }
+            ObjectBody::Text(text) => {
+                // ADR 0019, point 7: move, rotate, scale proportionally.
+                let placement = &mut text.placement;
+                match *op {
+                    TransformOp::Translate(_) => {}
+                    TransformOp::Rotate { deg, .. } => {
+                        placement.angle_deg = (placement.angle_deg + deg).rem_euclid(360.0);
+                    }
+                    TransformOp::Scale { sx, sy, .. } if sx == sy => {
+                        text.spec.height_mm *= sx;
+                        text.spec.spacing_mm *= sx;
+                    }
+                    TransformOp::Scale { .. } | TransformOp::Mirror { .. } => {
+                        return Err(CommandError::TextTransform(self.id));
+                    }
+                }
+                placement.origin = op.apply_point(placement.origin);
+            }
             ObjectBody::StitchBlock {
                 points,
                 color_change_at,
@@ -174,7 +193,8 @@ impl Object {
 
     /// Bounding box of what the object sews: the curve of a shape and of its
     /// added contours (satin width included), the records of a block. `None`
-    /// for an empty object.
+    /// for an empty object, and for a text: its outlines need the font
+    /// ([`Document::bounds_of_with`]).
     #[must_use]
     pub fn bounds(&self) -> Option<Bounds> {
         let (points, width): (Vec<Vec2>, f64) = match &self.body {
@@ -195,11 +215,13 @@ impl Object {
                 }
                 let width = match stitch {
                     StitchSpec::Satin(p) => p.width / 2.0,
+                    StitchSpec::Applique(p) => p.border_width / 2.0,
                     _ => 0.0,
                 };
                 (points, width)
             }
             ObjectBody::StitchBlock { points, .. } => (points.iter().map(|p| p.pos).collect(), 0.0),
+            ObjectBody::Text(_) => return None,
         };
         let mut bounds = Bounds::point(*points.first()?);
         for p in points {
@@ -222,7 +244,16 @@ impl Document {
             .reduce(Bounds::union)
     }
 
-    /// Bounding box of every object.
+    /// As [`Self::bounds_of`], texts included, with the fonts and the
+    /// outlines of `cache`.
+    #[must_use]
+    pub fn bounds_of_with(&self, cache: &StitchCache, ids: &[ObjectId]) -> Option<Bounds> {
+        ids.iter()
+            .filter_map(|&id| cache.peek_bounds(self.object(id)?))
+            .reduce(Bounds::union)
+    }
+
+    /// Bounding box of every object, texts left out.
     #[must_use]
     pub fn bounds(&self) -> Option<Bounds> {
         self.objects

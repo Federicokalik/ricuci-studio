@@ -27,7 +27,8 @@ pub mod overlay;
 pub mod select;
 pub mod tools;
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,11 +36,12 @@ use ricuci_doc::auto::{self, AutoEffect};
 use ricuci_doc::check::{self, Issue};
 use ricuci_doc::density::DensityGrid;
 use ricuci_doc::{
-    Command, CommandError, CommandKind, DocSettings, Document, History, MachineOutput, Object,
-    ObjectId, StitchCache, StitchError, Thread,
+    Bounds, Command, CommandError, CommandKind, DocSettings, Document, History, MachineOutput,
+    Object, ObjectBody, ObjectId, StitchCache, StitchError, Thread, Vec2,
 };
 use ricuci_formats::Format;
 
+use crate::actions::{self, Disabled};
 use crate::mesh::{self, StitchMesh};
 
 /// Source of the generation numbers: every rebuilt mesh gets the next one, in
@@ -164,6 +166,12 @@ pub struct Editor {
     cache: StitchCache,
     selection: Vec<ObjectId>,
     selected_node: Option<NodeRef>,
+    /// A text the user asked to edit with a double click (the app opens the
+    /// Lettering page with it).
+    open_text: Option<ObjectId>,
+    /// A font the user asked to download again from the properties (the app
+    /// passes it to the font libraries).
+    redownload: Option<ricuci_doc::FontRef>,
     /// Active tool.
     pub tool: Tool,
     /// Simple or Expert.
@@ -197,6 +205,37 @@ pub struct Editor {
     /// Order with the fewest colour changes and the generation it was
     /// computed for (the Sequence panel asks for it at every frame).
     optimal_order: Option<(u64, Arc<Vec<ObjectId>>)>,
+    /// Outlines the overlay draws, ready in the design.
+    outlines: RefCell<overlay::OutlineCache>,
+    /// The box of the selection, which the overlay, the tools and the
+    /// properties ask for at every frame.
+    selection_box: RefCell<Option<SelectionBox>>,
+    /// Whether Unisci and Sottrai apply to the selection, which the command
+    /// list and the properties ask for at every frame.
+    joins: RefCell<Option<KeptJoins>>,
+}
+
+/// The answers of Unisci and Sottrai on a selection: why each is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Joins {
+    pub merge: Result<(), Disabled>,
+    pub subtract: Result<(), Disabled>,
+}
+
+/// The answers for the objects `ids` in the document of `generation`.
+#[derive(Debug)]
+struct KeptJoins {
+    generation: u64,
+    ids: Vec<ObjectId>,
+    joins: Joins,
+}
+
+/// The box of the objects `ids` in the document of `generation`.
+#[derive(Debug)]
+struct SelectionBox {
+    generation: u64,
+    ids: Vec<ObjectId>,
+    bounds: Option<Bounds>,
 }
 
 impl Default for Editor {
@@ -223,6 +262,8 @@ impl Editor {
             cache: StitchCache::new(),
             selection: Vec::new(),
             selected_node: None,
+            open_text: None,
+            redownload: None,
             tool: Tool::default(),
             mode: Mode::default(),
             panels: PanelStyle::default(),
@@ -241,6 +282,9 @@ impl Editor {
             issues: Vec::new(),
             density: None,
             optimal_order: None,
+            outlines: RefCell::default(),
+            selection_box: RefCell::default(),
+            joins: RefCell::default(),
         };
         editor.refresh();
         editor
@@ -421,6 +465,148 @@ impl Editor {
         self.selected_node = node.filter(|n| self.selection.contains(&n.object));
     }
 
+    /// Asks the app to open the Lettering page on the text `id`.
+    pub fn request_open_text(&mut self, id: ObjectId) {
+        self.open_text = Some(id);
+    }
+
+    /// The text to open in the Lettering page, once.
+    pub fn take_open_text(&mut self) -> Option<ObjectId> {
+        self.open_text.take()
+    }
+
+    /// Asks the app to download `font` again (a missing font of a text).
+    pub fn request_redownload(&mut self, font: ricuci_doc::FontRef) {
+        self.redownload = Some(font);
+    }
+
+    /// The font to download again, once.
+    pub fn take_redownload(&mut self) -> Option<ricuci_doc::FontRef> {
+        self.redownload.take()
+    }
+
+    /// The flattened outlines of the letters of the text `id`, in the design
+    /// (mm, y up); empty for another object or a missing font.
+    #[must_use]
+    pub fn text_rings(&self, id: ObjectId) -> Vec<Vec<Vec2>> {
+        self.doc
+            .object(id)
+            .map(|object| self.cache.text_rings(object))
+            .unwrap_or_default()
+    }
+
+    /// The outline of `object`, an object of the document, for the overlay:
+    /// flattened within `tolerance` mm, made once and kept until the object
+    /// changes.
+    pub(crate) fn outline(&self, object: &Object, tolerance: f64) -> Option<Arc<overlay::Outline>> {
+        self.outlines.borrow_mut().get(
+            object,
+            tolerance,
+            (!self.stale).then_some(self.generation),
+            || self.doc.bounds_of_with(&self.cache, &[object.id]).is_some(),
+            || self.cache.text_rings(object),
+        )
+    }
+
+    /// The topmost object under `point`, texts included
+    /// ([`Document::pick_with`]).
+    #[must_use]
+    pub fn pick(&self, point: Vec2, tolerance: f64) -> Option<ObjectId> {
+        self.doc.pick_with(&self.cache, point, tolerance)
+    }
+
+    /// The objects whose box is inside `area`, texts included
+    /// ([`Document::pick_rect_with`]).
+    #[must_use]
+    pub fn pick_rect(&self, area: Bounds) -> Vec<ObjectId> {
+        self.doc.pick_rect_with(&self.cache, area)
+    }
+
+    /// The box of the objects `ids`, texts included
+    /// ([`Document::bounds_of_with`]). The box of the selection is computed
+    /// once per generation; while the document is ahead of its generation (a
+    /// gesture before the refresh) it is computed at each call.
+    #[must_use]
+    pub fn bounds_of(&self, ids: &[ObjectId]) -> Option<Bounds> {
+        if self.stale || ids != self.selection {
+            return self.compute_bounds(ids);
+        }
+        let mut kept = self.selection_box.borrow_mut();
+        if let Some(kept) = kept.as_ref()
+            && kept.generation == self.generation
+            && kept.ids == ids
+        {
+            return kept.bounds;
+        }
+        let bounds = self.compute_bounds(ids);
+        *kept = Some(SelectionBox {
+            generation: self.generation,
+            ids: ids.to_vec(),
+            bounds,
+        });
+        bounds
+    }
+
+    /// The box of `ids`, with one pass over the document: a search of the
+    /// document for each of many objects would be quadratic.
+    fn compute_bounds(&self, ids: &[ObjectId]) -> Option<Bounds> {
+        if ids.len() < 8 {
+            return self.doc.bounds_of_with(&self.cache, ids);
+        }
+        let wanted: HashSet<ObjectId> = ids.iter().copied().collect();
+        self.doc
+            .objects
+            .iter()
+            .filter(|object| wanted.contains(&object.id))
+            .filter_map(|object| match object.body {
+                // Only the stitch cache knows the letters.
+                ObjectBody::Text(_) => self.doc.bounds_of_with(&self.cache, &[object.id]),
+                _ => object.bounds(),
+            })
+            .reduce(Bounds::union)
+    }
+
+    /// Whether Unisci and Sottrai apply to the selection, computed once per
+    /// generation and selection, as [`Self::bounds_of`].
+    pub(crate) fn joins(&self) -> Joins {
+        let ids = &self.selection;
+        let compute = || Joins {
+            merge: actions::merge_from_selection(&self.doc, ids).map(|_| ()),
+            subtract: actions::subtract_from_selection(&self.doc, ids).map(|_| ()),
+        };
+        if self.stale {
+            return compute();
+        }
+        let mut kept = self.joins.borrow_mut();
+        if let Some(kept) = kept.as_ref()
+            && kept.generation == self.generation
+            && kept.ids == *ids
+        {
+            return kept.joins;
+        }
+        let joins = compute();
+        *kept = Some(KeptJoins {
+            generation: self.generation,
+            ids: ids.clone(),
+            joins,
+        });
+        joins
+    }
+
+    /// The fonts the texts of the document can use (ADR 0019, point 10).
+    #[must_use]
+    pub fn fonts(&self) -> &ricuci_doc::FontLibrary {
+        self.cache.fonts()
+    }
+
+    /// Adds a downloaded or local font (ADR 0021): the texts that waited for
+    /// it get their stitches at the next refresh.
+    pub fn add_font(&mut self, font: ricuci_doc::Font) -> ricuci_doc::FontDigest {
+        let digest = self.cache.add_font(font);
+        self.stale = true;
+        digest
+    }
+
     /// Rebuilds the export and the mesh if the document changed since the last
     /// call. Returns `true` when it did.
     pub fn refresh(&mut self) -> bool {
@@ -430,6 +616,7 @@ impl Editor {
         self.stale = false;
         let output = self.doc.to_machine(&mut self.cache);
         self.cache.retain(&self.doc);
+        self.outlines.get_mut().retain(&self.doc.objects);
         self.mesh = Arc::new(mesh::build_from(&output, &self.doc));
         self.errors = output
             .skipped
@@ -484,7 +671,8 @@ impl Editor {
     ///
     /// [`CommandError::Empty`] when no correction applies.
     pub fn fix_all(&mut self) -> Result<(), CommandError> {
-        let command = check::fix_all(&self.doc, &self.issues).ok_or(CommandError::Empty)?;
+        let command = check::fix_all_with(&self.doc, &self.issues, self.cache.fonts())
+            .ok_or(CommandError::Empty)?;
         self.execute_as(command, CommandKind::FixAll)
     }
 
@@ -545,6 +733,25 @@ impl Editor {
         };
         self.execute_as(addition.command, kind)?;
         Ok(addition.effect)
+    }
+
+    /// Adds `objects` in their order at the end of the sewing order, each as
+    /// [`Self::add_object`] would, in one step: a monogram with its frame.
+    ///
+    /// # Errors
+    ///
+    /// The error of the command; nothing changes.
+    pub fn add_objects(&mut self, objects: Vec<Object>) -> Result<(), CommandError> {
+        let mut scratch = self.doc.clone();
+        let mut history = History::new();
+        let mut commands = Vec::with_capacity(objects.len());
+        for object in objects {
+            let index = scratch.objects.len();
+            let addition = auto::on_add(&scratch, index, object, &mut self.cache);
+            history.execute(&mut scratch, addition.command.clone())?;
+            commands.push(addition.command);
+        }
+        self.execute_as(Command::Batch(commands), CommandKind::Add)
     }
 
     /// Generation of the current mesh: changes at every rebuild.
@@ -709,6 +916,127 @@ mod tests {
         editor.set_settings(settings).unwrap();
         assert!(!editor.document().settings.auto_holes);
         assert!(editor.density().counts.is_empty() || editor.density().cell_mm > 0.0);
+    }
+
+    /// An editor with `count` squares of 2 mm in a row, one each 3 mm.
+    fn squares(count: usize) -> (Editor, Vec<ObjectId>) {
+        use ricuci_doc::{Shape, StitchKind, StitchSpec};
+        let mut editor = Editor::new();
+        let ids = editor.document().new_ids(count);
+        let objects = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let x = i as f64 * 3.0;
+                Object {
+                    id,
+                    name: format!("q{i}"),
+                    thread: None,
+                    body: ObjectBody::shape(
+                        Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 2.0, 2.0)),
+                        StitchSpec::default_for(StitchKind::Running),
+                    ),
+                }
+            })
+            .collect();
+        editor
+            .execute(Command::AddObjects { index: 0, objects })
+            .unwrap();
+        editor.refresh();
+        (editor, ids)
+    }
+
+    #[test]
+    fn the_box_of_the_selection_is_computed_once_per_generation() {
+        let (mut editor, ids) = squares(12);
+        editor.set_selection(ids.clone());
+        let expected = editor.document().bounds_of(&ids);
+        assert!(expected.is_some());
+        assert_eq!(editor.bounds_of(&ids), expected);
+
+        // A mark in the kept box: the next calls give it back, so they do not
+        // compute.
+        let mark = Some(Bounds {
+            min: Vec2::new(-1.0, -1.0),
+            max: Vec2::new(1.0, 1.0),
+        });
+        editor.selection_box.borrow_mut().as_mut().unwrap().bounds = mark;
+        assert_eq!(editor.bounds_of(&ids), mark);
+        assert!(!editor.refresh());
+        assert_eq!(editor.bounds_of(editor.selection()), mark);
+        // Other objects do not take its place.
+        let few = [ids[2], ids[3]];
+        assert_eq!(editor.bounds_of(&few), editor.document().bounds_of(&few));
+        assert_eq!(editor.bounds_of(&ids), mark);
+
+        // Another selection, then another generation: computed again.
+        editor.set_selection(ids[..10].to_vec());
+        let ten = editor.document().bounds_of(&ids[..10]);
+        assert_eq!(editor.bounds_of(&ids[..10]), ten);
+        editor.set_selection(ids.clone());
+        assert_eq!(editor.bounds_of(&ids), expected);
+        editor.selection_box.borrow_mut().as_mut().unwrap().bounds = mark;
+        editor
+            .execute(Command::RemoveObjects { ids: vec![ids[11]] })
+            .unwrap();
+        editor.refresh();
+        assert_eq!(editor.bounds_of(editor.selection()), {
+            editor.document().bounds_of(&ids[..11])
+        });
+    }
+
+    #[test]
+    fn the_answers_of_the_joins_are_computed_once_per_generation() {
+        let (mut editor, ids) = squares(3);
+        let direct = |editor: &Editor| Joins {
+            merge: actions::merge_from_selection(&editor.doc, &editor.selection).map(|_| ()),
+            subtract: actions::subtract_from_selection(&editor.doc, &editor.selection).map(|_| ()),
+        };
+        editor.set_selection(ids[..2].to_vec());
+        let first = editor.joins();
+        assert_eq!(first, direct(&editor));
+
+        // A mark in the kept answers: the next calls do not compute.
+        let mark = Joins {
+            merge: Err(Disabled::NothingToRedo),
+            subtract: Err(Disabled::NothingToRedo),
+        };
+        editor.joins.borrow_mut().as_mut().unwrap().joins = mark;
+        assert_eq!(editor.joins(), mark);
+        editor.set_selection(ids.clone());
+        assert_eq!(editor.joins(), direct(&editor));
+        editor.joins.borrow_mut().as_mut().unwrap().joins = mark;
+        editor
+            .execute(Command::RemoveObjects { ids: vec![ids[2]] })
+            .unwrap();
+        assert_eq!(editor.joins(), direct(&editor));
+        editor.refresh();
+        assert_eq!(editor.joins(), direct(&editor));
+    }
+
+    #[test]
+    fn the_box_of_the_selection_follows_a_gesture() {
+        use ricuci_doc::TransformOp;
+        let (mut editor, ids) = squares(9);
+        editor.set_selection(ids.clone());
+        let before = editor.bounds_of(&ids).unwrap();
+        for step in 1..4 {
+            let delta = Vec2::new(f64::from(step) * 5.0, 1.0);
+            editor
+                .preview(Command::Transform {
+                    ids: ids.clone(),
+                    op: TransformOp::Translate(delta),
+                })
+                .unwrap();
+            // Before the refresh of the frame and after it.
+            assert_eq!(editor.bounds_of(&ids).unwrap().min, before.min + delta);
+            editor.refresh();
+            assert_eq!(editor.bounds_of(&ids).unwrap().min, before.min + delta);
+        }
+        editor.cancel();
+        assert_eq!(editor.bounds_of(&ids), Some(before));
+        editor.refresh();
+        assert_eq!(editor.bounds_of(&ids), Some(before));
     }
 
     #[test]

@@ -36,7 +36,10 @@
 //! | [`Rule::ColorChanges`] | an order with fewer colour changes exists that keeps every pair of overlapping objects | warning | that order |
 //! | [`Rule::OutsideHoop`] | a record outside the hoop | error | the design moved to the centre, if it fits |
 //! | [`Rule::SeparateTwins`] | fills with the same thread and parameters that touch, with no overlapping object sewn between them | information | merge |
-//! | [`Rule::NotStitched`] | the engine refused an object, also for the document budget | error | none |
+//! | [`Rule::NotStitched`] | the engine refused an object, also for the document budget; a missing font has its own rule | error | none |
+//! | [`Rule::SmallText`] | a text lower than the minimum height of its font | warning | that height |
+//! | [`Rule::MissingFont`] | the font of a text is not in the library of the cache | error | none |
+//! | [`Rule::MissingGlyphs`] | the font has no glyph for some characters of a text: they are skipped | warning | none |
 //! | [`Rule::Unfinished`] | the budget of the check ran out | information | none |
 //!
 //! - [`fix_all`]: at most [`MAX_FIX_PASSES`] passes, on one budget of
@@ -44,7 +47,10 @@
 //!   corrections of one check that still apply, then checks again. The
 //!   knockouts of a layers correction are added to those the fill has then;
 //!   a correction that replaces what an earlier one of the same pass
-//!   changed (records of a block, a merge) waits for the next pass.
+//!   changed (records of a block, a merge) waits for the next pass. It has
+//!   the built-in fonts only; [`fix_all_with`] takes the others too. A text
+//!   whose font is missing there keeps the sewing order and the twins as
+//!   they are ([`crate::order`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,9 +61,13 @@ use ricuci_stitch::{FillParams, StitchError};
 use crate::command::Command;
 use crate::document::Document;
 use crate::export::MachineOutput;
-use crate::object::{Bounds, Object, ObjectBody, ObjectId, StitchSpec};
+use crate::fonts::FontLibrary;
+use crate::object::{
+    Bounds, FontRef, Object, ObjectBody, ObjectId, StitchSpec, TextSpec, TextStitch,
+};
 use crate::order::{BoxPairs, Geometry, Spent, common_box};
 use crate::stitching::{Budget, Cover, StitchCache};
+use crate::text::MISSING_FONT;
 use crate::transform::TransformOp;
 
 /// Units of boolean work of one check, about 0.7 s in a release build
@@ -96,13 +106,21 @@ pub enum Rule {
     SeparateTwins,
     /// Objects without stitches.
     NotStitched,
+    /// A text lower than the minimum height of its font (ADR 0019,
+    /// point 5): a warning, with «Porta a N mm».
+    SmallText,
+    /// A text whose font is not available (a library or local font not in
+    /// the [`crate::FontLibrary`]): no stitches.
+    MissingFont,
+    /// Characters of a text that its font does not have: they are skipped.
+    MissingGlyphs,
     /// The check stopped some rules: the design needs too much work.
     Unfinished,
 }
 
 impl Rule {
     /// Every rule, in the order of the issues.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Layers,
         Self::WideSatin,
         Self::JumpWithoutTrim,
@@ -110,6 +128,9 @@ impl Rule {
         Self::OutsideHoop,
         Self::SeparateTwins,
         Self::NotStitched,
+        Self::SmallText,
+        Self::MissingFont,
+        Self::MissingGlyphs,
         Self::Unfinished,
     ];
 }
@@ -169,6 +190,23 @@ pub enum Detail {
         /// Why the engine refused the object.
         error: StitchError,
     },
+    /// [`Rule::SmallText`].
+    SmallText {
+        /// Capital height of the text, mm.
+        height_mm: f64,
+        /// Minimum height of its font, mm.
+        min_mm: f64,
+    },
+    /// [`Rule::MissingFont`].
+    MissingFont {
+        /// Family name of the missing font.
+        family: String,
+    },
+    /// [`Rule::MissingGlyphs`].
+    MissingGlyphs {
+        /// The characters, in order, without repetitions.
+        chars: Vec<char>,
+    },
     /// [`Rule::Unfinished`].
     Unfinished {
         /// The rules that stopped, in the order of [`Rule::ALL`].
@@ -188,6 +226,9 @@ impl Detail {
             Self::OutsideHoop { .. } => Rule::OutsideHoop,
             Self::SeparateTwins { .. } => Rule::SeparateTwins,
             Self::NotStitched { .. } => Rule::NotStitched,
+            Self::SmallText { .. } => Rule::SmallText,
+            Self::MissingFont { .. } => Rule::MissingFont,
+            Self::MissingGlyphs { .. } => Rule::MissingGlyphs,
             Self::Unfinished { .. } => Rule::Unfinished,
         }
     }
@@ -205,6 +246,12 @@ pub enum NoFix {
     /// The block would have more than [`crate::MAX_BLOCK_POINTS`] records
     /// with the trims.
     TooManyPoints,
+    /// The font must be downloaded again or chosen anew: the app offers it,
+    /// the check cannot (no network in the core, ADR 0021).
+    FontMissing,
+    /// The font has no glyph for these characters: another font, or other
+    /// characters.
+    GlyphsMissing,
 }
 
 /// One finding of the check.
@@ -259,8 +306,7 @@ fn check_in(
     cache: &mut StitchCache,
     budget: &mut Budget,
 ) -> Vec<Issue> {
-    let bounds: Vec<Option<Bounds>> = doc.objects.iter().map(|o| cache.bounds(o)).collect();
-    let pairs = BoxPairs::of(&bounds);
+    let (bounds, pairs) = BoxPairs::of_document(doc, cache);
     let mut issues = Vec::new();
     let mut unfinished = Vec::new();
     {
@@ -279,12 +325,18 @@ fn check_in(
     jump_without_trim(doc, output, &mut issues);
     outside_hoop(doc, output, &mut issues);
     not_stitched(doc, output, &mut issues);
+    texts(doc, cache, &bounds, &mut issues);
     if !unfinished.is_empty() {
         issues.push(Issue {
             detail: Detail::Unfinished { rules: unfinished },
             severity: Severity::Info,
             objects: Vec::new(),
-            at: doc.bounds().map_or(Vec2::ZERO, |b| b.center()),
+            at: bounds
+                .iter()
+                .flatten()
+                .copied()
+                .reduce(Bounds::union)
+                .map_or(Vec2::ZERO, |b| b.center()),
             fix: None,
             no_fix: Some(NoFix::TooMuchWork),
         });
@@ -311,9 +363,20 @@ fn check_in(
 /// module contract).
 #[must_use]
 pub fn fix_all(doc: &Document, issues: &[Issue]) -> Option<Command> {
+    fix_all_in(doc, issues, StitchCache::new())
+}
+
+/// As [`fix_all`], with the downloaded and local fonts of `fonts` for the
+/// texts of the checks after the first.
+#[must_use]
+pub fn fix_all_with(doc: &Document, issues: &[Issue], fonts: &FontLibrary) -> Option<Command> {
+    fix_all_in(doc, issues, StitchCache::with_fonts(fonts.clone()))
+}
+
+/// [`fix_all`] on a new `cache`, which holds the fonts.
+fn fix_all_in(doc: &Document, issues: &[Issue], mut cache: StitchCache) -> Option<Command> {
     let mut scratch = doc.clone();
     let mut applied = Vec::new();
-    let mut cache = StitchCache::new();
     let mut budget = Budget::new(CHECK_WORK_UNITS);
     let mut reorder = false;
     let mut current: Vec<Issue> = Vec::new();
@@ -344,8 +407,7 @@ pub fn fix_all(doc: &Document, issues: &[Issue]) -> Option<Command> {
         current = check_in(&scratch, &output, &mut cache, &mut budget);
     }
     if reorder {
-        let bounds: Vec<Option<Bounds>> = scratch.objects.iter().map(|o| cache.bounds(o)).collect();
-        let pairs = BoxPairs::of(&bounds);
+        let pairs = BoxPairs::of_document(&scratch, &mut cache).1;
         let order = crate::order::order_of(
             &mut Geometry::new(&scratch, &mut cache, &mut budget),
             &pairs,
@@ -447,6 +509,7 @@ fn written_ids(command: &Command, out: &mut Vec<ObjectId>) {
         | Command::SetContours { id, .. }
         | Command::SetKnockouts { id, .. }
         | Command::SetBlockPoints { id, .. }
+        | Command::SetText { id, .. }
         | Command::Rename { id, .. } => out.push(*id),
         Command::AddObjects { objects, .. } | Command::ReplaceObjects { objects } => {
             out.extend(objects.iter().map(|o| o.id));
@@ -456,8 +519,13 @@ fn written_ids(command: &Command, out: &mut Vec<ObjectId>) {
     }
 }
 
+/// Where the marker of `object` goes: the middle of its box; for a text, the
+/// middle of its baseline, which needs no font.
 fn center_of(object: &Object) -> Vec2 {
-    object.bounds().map_or(Vec2::ZERO, |b| b.center())
+    match &object.body {
+        ObjectBody::Text(text) => text.placement.origin,
+        _ => object.bounds().map_or(Vec2::ZERO, |b| b.center()),
+    }
 }
 
 fn wide_satin(doc: &Document, issues: &mut Vec<Issue>) {
@@ -528,7 +596,8 @@ fn outside_hoop(doc: &Document, output: &MachineOutput, issues: &mut Vec<Issue>)
 }
 
 fn not_stitched(doc: &Document, output: &MachineOutput, issues: &mut Vec<Issue>) {
-    for skipped in output.skipped.iter().take(MAX_ISSUES_PER_RULE) {
+    let refused = output.skipped.iter().filter(|s| s.error != MISSING_FONT);
+    for skipped in refused.take(MAX_ISSUES_PER_RULE) {
         issues.push(Issue {
             detail: Detail::NotStitched {
                 error: skipped.error.clone(),
@@ -539,6 +608,83 @@ fn not_stitched(doc: &Document, output: &MachineOutput, issues: &mut Vec<Issue>)
             fix: None,
             no_fix: Some(NoFix::EngineRefused),
         });
+    }
+}
+
+/// The rules of the texts: minimum height, missing font, missing characters
+/// (ADR 0019, points 5, 6 and 10). `bounds` are the boxes of the objects.
+fn texts(
+    doc: &Document,
+    cache: &mut StitchCache,
+    bounds: &[Option<Bounds>],
+    issues: &mut Vec<Issue>,
+) {
+    let (mut small, mut no_font, mut no_glyphs) = (0, 0, 0);
+    for (object, bounds) in doc.objects.iter().zip(bounds) {
+        let ObjectBody::Text(text) = &object.body else {
+            continue;
+        };
+        let mut report = |count: &mut usize, detail, severity, fix, no_fix| {
+            if *count < MAX_ISSUES_PER_RULE {
+                *count += 1;
+                issues.push(Issue {
+                    detail,
+                    severity,
+                    objects: vec![object.id],
+                    at: bounds.map_or_else(|| center_of(object), |b| b.center()),
+                    fix,
+                    no_fix,
+                });
+            }
+        };
+        let Some(font) = cache.fonts().get(&text.spec.font) else {
+            let family = match &text.spec.font {
+                FontRef::Builtin(font) => font.info().family,
+                FontRef::Library { family, .. } | FontRef::Local { family, .. } => family.clone(),
+            };
+            report(
+                &mut no_font,
+                Detail::MissingFont { family },
+                Severity::Error,
+                None,
+                Some(NoFix::FontMissing),
+            );
+            continue;
+        };
+        let min_mm = font.info().min_height_mm;
+        let height_mm = text.spec.height_mm;
+        if height_mm < min_mm {
+            // A font too thin for any height a text can have: no correction.
+            let fits = min_mm <= crate::validate::MAX_TEXT_HEIGHT_MM;
+            let fix = fits.then(|| Command::SetText {
+                id: object.id,
+                spec: TextSpec {
+                    height_mm: min_mm,
+                    ..text.spec.clone()
+                },
+                stitch: text.stitch,
+            });
+            report(
+                &mut small,
+                Detail::SmallText { height_mm, min_mm },
+                Severity::Warning,
+                fix,
+                (!fits).then_some(NoFix::EngineRefused),
+            );
+        }
+        if let Some(Ok(outline)) = cache.outline(object)
+            && !outline.missing.is_empty()
+        {
+            report(
+                &mut no_glyphs,
+                Detail::MissingGlyphs {
+                    chars: outline.missing.clone(),
+                },
+                Severity::Warning,
+                None,
+                Some(NoFix::GlyphsMissing),
+            );
+        }
     }
 }
 
@@ -640,13 +786,11 @@ fn layer_issue(
             });
         }
     }
-    let is_fill = matches!(
-        upper.body,
-        ObjectBody::Shape {
-            stitch: StitchSpec::Fill(_),
-            ..
-        }
-    );
+    let is_fill = match &upper.body {
+        ObjectBody::Shape { stitch, .. } => matches!(stitch, StitchSpec::Fill(_)),
+        ObjectBody::Text(text) => matches!(text.stitch, TextStitch::Fill(_)),
+        ObjectBody::StitchBlock { .. } => false,
+    };
     if overlaps.is_empty() || (!is_fill && overlaps.len() == 1) {
         return Ok(None);
     }
@@ -887,7 +1031,27 @@ fn jump_without_trim(doc: &Document, output: &MachineOutput, issues: &mut Vec<Is
                     points: fixed,
                 })
             }
-            ObjectBody::Shape { .. }
+            // The trims between the letters are off: on, and with the
+            // default distance when the one of the document is longer.
+            ObjectBody::Text(text) if !text.spec.tie_letters => {
+                let tie = Command::SetText {
+                    id: jumps.id,
+                    spec: TextSpec {
+                        tie_letters: true,
+                        ..text.spec.clone()
+                    },
+                    stitch: text.stitch,
+                };
+                let default = crate::document::DocSettings::default().trim_jump_mm;
+                if doc.settings.trim_jump_mm > default {
+                    let mut settings = doc.settings;
+                    settings.trim_jump_mm = default;
+                    Some(Command::Batch(vec![tie, Command::SetSettings { settings }]))
+                } else {
+                    Some(tie)
+                }
+            }
+            ObjectBody::Shape { .. } | ObjectBody::Text(_)
                 if doc.settings.trim_jump_mm
                     > crate::document::DocSettings::default().trim_jump_mm =>
             {
@@ -895,7 +1059,7 @@ fn jump_without_trim(doc: &Document, output: &MachineOutput, issues: &mut Vec<Is
                 settings.trim_jump_mm = crate::document::DocSettings::default().trim_jump_mm;
                 Some(Command::SetSettings { settings })
             }
-            ObjectBody::Shape { .. } => None,
+            ObjectBody::Shape { .. } | ObjectBody::Text(_) => None,
         };
         let too_many = fix.is_none() && matches!(object.body, ObjectBody::StitchBlock { .. });
         issues.push(Issue {

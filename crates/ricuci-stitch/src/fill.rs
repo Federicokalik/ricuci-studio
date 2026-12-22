@@ -228,7 +228,7 @@ const FIT_HULL_LIMIT: usize = 64;
 
 /// Distance from `p` to the segment from `a` to `b`, computed as in
 /// `ricuci_geom::reduce_vertices`.
-fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+pub(crate) fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let d = b - a;
     let l = d.length_squared();
     if l == 0.0 {
@@ -298,7 +298,7 @@ impl Hull {
 /// the points is at a vertex of their hull. The rows of a zone are monotone
 /// in y, so the hull grows in constant amortised time, and the work is
 /// linear in the points (at most [`FIT_HULL_LIMIT`] checks per point).
-fn fit_chain(
+pub(crate) fn fit_chain(
     points: &[Vec2],
     tolerance: f64,
     budget: &mut zones::Budget,
@@ -588,7 +588,7 @@ pub(crate) fn generate(region: &Region, p: &FillParams) -> Result<Vec<StitchPoin
 
 /// The fill of `region`, with its work counted against `budget`
 /// (ADR 0018): past it, [`StitchError::TooLarge`].
-fn generate_within(
+pub(crate) fn generate_within(
     region: &Region,
     p: &FillParams,
     budget: &mut zones::Budget,

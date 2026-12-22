@@ -5,19 +5,21 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::time::Instant;
+
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use ricuci_app::camera::ZOOM_100;
 use ricuci_app::canvas::{self, DEFAULT_HOOP_MM};
-use ricuci_app::editor::{Editor, NodeRef, ShapeKind, Tool};
+use ricuci_app::editor::{Editor, Mode, NodeRef, ShapeKind, Tool};
 use ricuci_app::i18n::{tr, tr_args};
 use ricuci_app::threads;
 use ricuci_app::view::ViewMode;
 use ricuci_app::{RicuciApp, StartOptions};
 use ricuci_doc::machine::Command as Machine;
 use ricuci_doc::{
-    Bounds, Command, CommandKind, ContourRole, NodeKind, Object, ObjectBody, ObjectId, Shape,
+    Bounds, Command, CommandKind, ContourRole, Node, NodeKind, Object, ObjectBody, ObjectId, Shape,
     StitchKind, StitchSpec, Thread, Vec2,
 };
 
@@ -1133,4 +1135,223 @@ fn merge_and_subtract_run_from_the_palette_and_are_off_with_a_reason() {
     let subtract = harness.get_by_label(tr("command.subtract"));
     assert!(subtract.accesskit_node().is_disabled());
     harness.get_by_label(tr("command.reason_refusal_exactly_two"));
+}
+
+const RELEASE: bool = !cfg!(debug_assertions);
+
+/// `count` stars of `nodes` nodes, named «r0», «r1» and so on: small and in
+/// rows of a hundred, or large and nearly over each other. The threads are the
+/// first `colours` of the palette, in turn.
+fn add_stars(
+    harness: &mut Harness<'static, RicuciApp>,
+    count: usize,
+    nodes: usize,
+    colours: usize,
+) -> Vec<ObjectId> {
+    let ids = harness.state().editor().document().new_ids(count);
+    let small = nodes < 100;
+    let radii = if small { [0.9, 0.7] } else { [36.0, 28.0] };
+    let objects = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let center = if small {
+                Vec2::new((i % 100) as f64 - 50.0, (i / 100) as f64 - 45.0)
+            } else {
+                Vec2::new(i as f64 * 0.1, 0.0)
+            };
+            let nodes = (0..nodes)
+                .map(|n| {
+                    let angle = n as f64 / nodes as f64 * std::f64::consts::TAU;
+                    let radius = radii[n % 2];
+                    let offset = Vec2::new(angle.cos() * radius, angle.sin() * radius);
+                    Node::new(center + offset, NodeKind::Auto)
+                })
+                .collect();
+            Object {
+                id,
+                name: format!("r{i}"),
+                thread: Some(threads::thread(i % colours)),
+                body: ObjectBody::shape(
+                    Shape {
+                        nodes,
+                        closed: true,
+                    },
+                    StitchSpec::default_for(StitchKind::Running),
+                ),
+            }
+        })
+        .collect();
+    harness
+        .state_mut()
+        .editor_mut()
+        .execute(Command::AddObjects { index: 0, objects })
+        .unwrap();
+    harness.run();
+    ids
+}
+
+fn open_sequence(harness: &mut Harness<'static, RicuciApp>) {
+    harness.state_mut().editor_mut().mode = Mode::Expert;
+    harness.run();
+    harness.get_by_label(tr("panel.sequence")).click();
+    harness.run();
+}
+
+/// The rows the Sequenza tab draws, by their «Sposta … dopo» button: the
+/// number of the object and the box of the button.
+fn sequence_rows(harness: &Harness<'static, RicuciApp>) -> Vec<(usize, Rect)> {
+    let pattern = tr_args("sequence.move_down_name", &[("name", "|")]);
+    let (before, after) = pattern.split_once('|').unwrap();
+    let mut rows: Vec<(usize, Rect)> = harness
+        .query_all_by_label_contains(before)
+        .filter_map(|node| {
+            let label = node.accesskit_node().label()?;
+            let name = label.strip_prefix(before)?.strip_suffix(after)?;
+            Some((name.strip_prefix('r')?.parse().ok()?, node.rect()))
+        })
+        .collect();
+    rows.sort_by_key(|row| row.0);
+    rows
+}
+
+fn wheel(harness: &mut Harness<'static, RicuciApp>, pos: Pos2, delta: f32) {
+    harness.event(Event::PointerMoved(pos));
+    harness.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, delta),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    for _ in 0..12 {
+        harness.step();
+    }
+}
+
+#[test]
+fn the_sequence_draws_only_the_rows_in_view() {
+    let count = 300;
+    let mut harness = harness();
+    let ids = add_stars(&mut harness, count, 4, 1);
+    open_sequence(&mut harness);
+    // A window of 700 points has room for less than twenty rows; a few more
+    // are drawn above and below.
+    let first = sequence_rows(&harness);
+    assert!((5..30).contains(&first.len()), "{} rows", first.len());
+    assert_eq!(first[0].0, 0);
+
+    // One after the other, at the same distance.
+    let step = first[1].1.top() - first[0].1.top();
+    for pair in first.windows(2) {
+        assert_eq!(pair[1].0, pair[0].0 + 1);
+        assert!((pair[1].1.top() - pair[0].1.top() - step).abs() < 0.1);
+    }
+
+    // The end of the list is where the height of all the rows puts it.
+    let over = first[3].1.center() - egui::vec2(100.0, 0.0);
+    wheel(&mut harness, over, -1.0e6);
+    let last = sequence_rows(&harness);
+    assert!((5..30).contains(&last.len()), "{} rows", last.len());
+    assert_eq!(last.last().unwrap().0, count - 1);
+    let bottom = last.last().unwrap().1.bottom();
+    assert!((600.0..700.0).contains(&bottom), "last row at {bottom}");
+
+    // A click there selects that object, and moves it.
+    let (index, button) = last[last.len() - 4];
+    click(&mut harness, button.center() - egui::vec2(100.0, 0.0));
+    harness.run();
+    assert_eq!(harness.state().editor().selection(), &[ids[index]]);
+    click(&mut harness, button.center());
+    harness.run();
+    let editor = harness.state().editor();
+    assert_eq!(editor.document().index_of(ids[index]), Some(index + 1));
+    assert_eq!(editor.undo_kind(), Some(CommandKind::Reorder));
+
+    wheel(&mut harness, over, 1.0e6);
+    assert_eq!(sequence_rows(&harness)[0], first[0]);
+}
+
+#[test]
+fn tab_reaches_the_rows_out_of_view() {
+    let mut harness = harness();
+    let _ = add_stars(&mut harness, 120, 4, 1);
+    open_sequence(&mut harness);
+    let drawn = sequence_rows(&harness).len();
+    let label = tr_args("sequence.move_down_name", &[("name", "r0")]);
+    harness.get_by_label(&label).focus();
+    harness.run();
+    // Three stops in each row: the object, before and after.
+    let target = drawn + 10;
+    for _ in 0..3 * target {
+        harness.key_press(Key::Tab);
+        for _ in 0..3 {
+            harness.step();
+        }
+    }
+    let label = tr_args(
+        "sequence.move_down_name",
+        &[("name", &format!("r{target}"))],
+    );
+    assert!(harness.get_by_label(&label).accesskit_node().is_focused());
+}
+
+/// The best of a few still frames, interface and tessellation, ms.
+fn still_ms(harness: &mut Harness<'static, RicuciApp>, name: &str) -> f64 {
+    let mut best = [f64::MAX; 2];
+    for _ in 0..8 {
+        let start = Instant::now();
+        harness.step();
+        let interface = start.elapsed().as_secs_f64() * 1e3;
+        let output = harness.output();
+        let (shapes, scale) = (output.shapes.clone(), output.pixels_per_point);
+        let start = Instant::now();
+        let _ = harness.ctx.tessellate(shapes, scale);
+        let tessellation = start.elapsed().as_secs_f64() * 1e3;
+        if interface + tessellation < best[0] + best[1] {
+            best = [interface, tessellation];
+        }
+    }
+    println!("{name}: {:.1} + {:.1} ms", best[0], best[1]);
+    best[0] + best[1]
+}
+
+#[test]
+fn many_shapes_still_and_selected_draw_within_a_frame() {
+    let cases = if RELEASE {
+        [(39, 5_000, 1), (9_000, 4, 1), (9_000, 4, 2)]
+    } else {
+        [(2, 100, 1), (40, 4, 1), (40, 4, 2)]
+    };
+    let mut slow = Vec::new();
+    for (count, nodes, colours) in cases {
+        let mut harness = harness();
+        let ids = add_stars(&mut harness, count, nodes, colours);
+        for tab in [None, Some("panel.properties"), Some("panel.sequence")] {
+            harness.state_mut().editor_mut().clear_selection();
+            if let Some(tab) = tab {
+                harness.state_mut().editor_mut().mode = Mode::Expert;
+                harness.run();
+                harness.get_by_label(tr(tab)).click();
+            }
+            harness.run();
+            for selected in [false, true] {
+                if selected {
+                    harness.state_mut().editor_mut().set_selection(ids.clone());
+                    harness.run();
+                }
+                let tab = tab.unwrap_or("simple");
+                let name =
+                    format!("{count} x {nodes}, {colours} colours, {tab}, selected {selected}");
+                let ms = still_ms(&mut harness, &name);
+                // The target is 16 ms (13 ms measured at worst); the test
+                // fails at three frames so that a loaded machine does not
+                // fail it, while the old costs (190 to 360 ms) still do.
+                if RELEASE && ms >= 48.0 {
+                    slow.push(format!("{name}: {ms:.1} ms"));
+                }
+            }
+        }
+    }
+    assert!(slow.is_empty(), "over 48 ms: {slow:?}");
 }

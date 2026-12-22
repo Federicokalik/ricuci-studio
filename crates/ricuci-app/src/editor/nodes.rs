@@ -603,7 +603,7 @@ pub(crate) fn interact(
                 ),
             };
         }
-        if let Some(id) = editor.document().pick(press, tolerance) {
+        if let Some(id) = editor.pick(press, tolerance) {
             if !editor.is_selected(id) {
                 editor.set_selection(vec![id]);
             }
@@ -637,7 +637,7 @@ pub(crate) fn interact(
             }));
             return true;
         }
-        if let Some(id) = editor.document().pick(click, tolerance) {
+        if let Some(id) = editor.pick(click, tolerance) {
             let already = editor.selection().len() == 1 && editor.selection()[0] == id;
             if already {
                 if editor.selected_node().is_some() {

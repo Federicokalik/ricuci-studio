@@ -12,7 +12,7 @@ use crate::editor::{Editor, NodeRef};
 use super::nodes;
 use super::tools::{
     Gesture, GestureKind, Handle, PointerInput, PreviewState, ToolState, ctrl_down, hit_handle,
-    scale_handles_allowed, selection_bounds, set_preview, single_shape, snap_point, tolerance_mm,
+    scale_handles_allowed, set_preview, single_shape, snap_point, tolerance_mm,
 };
 
 /// The current drag point of a gesture.
@@ -247,7 +247,7 @@ fn continue_gesture(editor: &mut Editor, input: &PointerInput, state: &mut ToolS
                 min: ModelVec2::new(start.x.min(current.x), start.y.min(current.y)),
                 max: ModelVec2::new(start.x.max(current.x), start.y.max(current.y)),
             };
-            let picked = editor.document().pick_rect(bounds);
+            let picked = editor.pick_rect(bounds);
             if additive {
                 let mut ids = editor.selection().to_vec();
                 for id in picked {
@@ -297,7 +297,8 @@ pub(crate) fn interact(
         };
         let current = input.pointer_model.unwrap_or(press);
 
-        if let (Some(bounds), Some(press_pos)) = (selection_bounds(editor), input.press_origin)
+        if let (Some(bounds), Some(press_pos)) =
+            (editor.bounds_of(editor.selection()), input.press_origin)
             && let Some(handle) = hit_handle(
                 bounds,
                 camera,
@@ -353,7 +354,7 @@ pub(crate) fn interact(
             return true;
         }
 
-        if let Some(id) = editor.document().pick(press, tolerance) {
+        if let Some(id) = editor.pick(press, tolerance) {
             if !editor.is_selected(id) {
                 if input.modifiers.shift {
                     editor.toggle_selection(id);
@@ -390,6 +391,21 @@ pub(crate) fn interact(
         return true;
     }
 
+    // A double click on a text opens it in the Lettering page.
+    if input.double_clicked
+        && let Some(click) = input.click_model
+        && let Some(id) = editor.pick(click, tolerance)
+        && matches!(
+            editor.document().object(id).map(|o| &o.body),
+            Some(ricuci_doc::ObjectBody::Text(_))
+        )
+    {
+        editor.set_selection(vec![id]);
+        editor.set_selected_node(None);
+        editor.request_open_text(id);
+        return true;
+    }
+
     if input.clicked
         && let Some(click) = input.click_model
     {
@@ -403,7 +419,7 @@ pub(crate) fn interact(
             }));
             return true;
         }
-        if let Some(id) = editor.document().pick(click, tolerance) {
+        if let Some(id) = editor.pick(click, tolerance) {
             if input.modifiers.shift {
                 editor.toggle_selection(id);
             } else {

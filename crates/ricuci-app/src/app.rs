@@ -15,7 +15,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 use ricuci_doc::auto::AutoEffect;
 use ricuci_doc::native::{self, NativeError, SaveMeta};
-use ricuci_doc::{Command, CommandKind, Object};
+use ricuci_doc::{Command, CommandError, CommandKind, Object};
 use ricuci_formats::{Format, ReadError, UnsupportedReason, WRITABLE, WarningCode, WriteError};
 
 use crate::actions::{self, Action};
@@ -28,9 +28,11 @@ use crate::editor::tools::AddNotice;
 use crate::editor::{Editor, Mode, PanelStyle, Tool};
 use crate::files::{self, FileError, FileEvent, FileFailure, Files};
 use crate::fonts;
+use crate::fonts_online::FontsOnline;
 use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
+use crate::pages::{self, Page};
 use crate::palette::{self, PaletteState};
 use crate::panels::check;
 use crate::panels::layout::{self, RightTab};
@@ -277,6 +279,10 @@ pub struct RicuciApp {
     check_reveal: bool,
     files: Files,
     message: Option<MessageState>,
+    /// What the window shows: the editor or a page (P7).
+    pub(crate) page: Page,
+    /// The fonts of the libraries and of the computer (ADR 0021).
+    pub fonts_online: FontsOnline,
 }
 
 impl RicuciApp {
@@ -365,6 +371,8 @@ impl RicuciApp {
             check_reveal: false,
             files: Files::new(),
             message: None,
+            page: Page::Editor,
+            fonts_online: FontsOnline::new(),
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
@@ -422,6 +430,10 @@ impl RicuciApp {
                 let mut editor =
                     Editor::from_document(opened.document, opened.file_name, opened.format);
                 editor.new_thread = threads::thread(0);
+                // The downloaded and local fonts of its texts first: the
+                // message counts their stitches too.
+                self.fonts_online.load_cached(&mut editor);
+                editor.refresh();
                 let stats = editor.mesh().stats;
                 let stitches = format::counted(stats.stitches, format::Counted::Stitches);
                 let colors = format::counted(stats.colors, format::Counted::Colors);
@@ -587,15 +599,32 @@ impl RicuciApp {
                 true
             }
             Err(err) => {
-                log::error!("command failed: {err}");
-                self.message = Some(MessageState::new(
-                    tr("message.command_failed").to_owned(),
-                    true,
-                    Vec::new(),
-                ));
+                self.show_command_error(&err);
                 false
             }
         }
+    }
+
+    /// Tells the user that a change of the design failed, and why when the
+    /// reason is theirs to fix (too many texts, ADR 0019).
+    pub(crate) fn show_command_error(&mut self, err: &CommandError) {
+        log::error!("command failed: {err}");
+        let text = match err {
+            CommandError::InvalidParameter("too many texts") => tr_args(
+                "message.too_many_texts",
+                &[
+                    ("texts", &ricuci_doc::MAX_TEXTS.to_string()),
+                    ("characters", &ricuci_doc::MAX_TEXT_CHARACTERS.to_string()),
+                ],
+            ),
+            _ => tr("message.command_failed").to_owned(),
+        };
+        self.message = Some(MessageState::new(text, true, Vec::new()));
+    }
+
+    /// Saves the cut shape of an appliqué (the page «Appliqué guidato»).
+    pub(crate) fn save_cut_svg(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.files.save_svg(ctx, file_name, bytes);
     }
 
     fn show_save_native_failed(&mut self, reason: &str) {
@@ -742,19 +771,31 @@ impl RicuciApp {
         self.smooth_zoom = canvas::smooth_zoom(ui);
         self.poll_files(&ctx);
         self.poll_dropped(&ctx);
-
-        if self.editor.panels == PanelStyle::Docked {
-            self.show_docked(ui, &palette);
-        } else {
-            self.show_floating(ui, &palette, &ctx);
+        if let Some(font) = self.editor.take_redownload() {
+            self.fonts_online.redownload(&font);
         }
+        self.fonts_online.poll(&ctx, &mut self.editor);
 
-        if !self.palette.open && self.unsaved.is_none() {
-            self.handle_shortcuts(&ctx);
+        match self.page {
+            Page::Editor => {
+                if self.editor.panels == PanelStyle::Docked {
+                    self.show_docked(ui, &palette);
+                } else {
+                    self.show_floating(ui, &palette, &ctx);
+                }
+                if !self.palette.open && self.unsaved.is_none() && !self.fonts_online.is_open() {
+                    self.handle_shortcuts(&ctx);
+                }
+            }
+            Page::Lettering => pages::lettering::show(ui, self, &palette),
+            Page::Applique => pages::applique::show(ui, self, &palette),
         }
         let entries = palette::entries(self);
         if let Some(action) = palette::show(&ctx, &mut self.palette, &entries) {
             action.run(self, &ctx);
+        }
+        if let Some(chosen) = self.fonts_online.show(&ctx, &palette) {
+            self.editor.add_font(chosen.font);
         }
         self.show_unsaved_modal(&ctx, &palette);
 
@@ -778,6 +819,9 @@ impl RicuciApp {
             show_issues,
         };
         let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
+        if self.editor.take_open_text().is_some() {
+            self.page = crate::pages::Page::Lettering;
+        }
         self.viewport = output.viewport;
         self.cursor_mm = output.cursor_mm;
         if output.toggle_density {
@@ -853,7 +897,9 @@ impl RicuciApp {
             .frame(shell_frame(p, Margin::symmetric(0, 8)))
             .show(ui, |ui| {
                 ui.set_width(tools_w);
-                layout::tool_bar(ui, p, &mut self.editor);
+                if let Some(page) = layout::tool_bar(ui, p, &mut self.editor) {
+                    self.page = page;
+                }
             });
 
         egui::Panel::right("right_panel")
@@ -944,7 +990,9 @@ impl RicuciApp {
                 );
                 ui.add_space(layout::TOOLS_PADDING);
                 ui.set_width(rect.width());
-                layout::tool_bar(ui, p, &mut self.editor);
+                if let Some(page) = layout::tool_bar(ui, p, &mut self.editor) {
+                    self.page = page;
+                }
             });
 
         // The right panel card.
@@ -1082,6 +1130,9 @@ impl RicuciApp {
                         self.save_then = None;
                         let reason = file_error_text(error);
                         self.show_save_native_failed(reason);
+                    }
+                    FileFailure::SaveCut { error } => {
+                        self.show_save_native_failed(file_error_text(error));
                     }
                 },
             }
@@ -1592,6 +1643,12 @@ impl RicuciApp {
             if consume_plain(i, Key::D) {
                 actions_to_run.push(Action::ToggleDensity);
             }
+            if consume_plain(i, Key::T) {
+                actions_to_run.push(Action::OpenLettering);
+            }
+            if consume_plain(i, Key::P) {
+                actions_to_run.push(Action::OpenApplique);
+            }
             for (key, view) in [
                 (Key::Num1, ViewMode::Realistic),
                 (Key::Num2, ViewMode::Stitches),
@@ -1858,7 +1915,8 @@ impl eframe::App for RicuciApp {
         {
             let attach: std::sync::Arc<files::ParentHook> =
                 std::sync::Arc::new(move |dialog| dialog.set_parent(window.as_ref()));
-            self.files.set_parent(attach);
+            self.files.set_parent(std::sync::Arc::clone(&attach));
+            self.fonts_online.set_parent(attach);
             self.parent_installed = true;
         }
         self.handle_close_request(ui.ctx());

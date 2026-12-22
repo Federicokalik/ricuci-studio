@@ -359,7 +359,7 @@ pub fn ctrl_down(modifiers: Modifiers) -> bool {
 /// The bounding box of the selection, if any.
 #[must_use]
 pub fn selection_bounds(editor: &Editor) -> Option<Bounds> {
-    editor.document().bounds_of(editor.selection())
+    editor.bounds_of(editor.selection())
 }
 
 /// Scale handles exist only when every selected object is a vector shape:
@@ -602,7 +602,7 @@ pub fn interact(
     {
         input
             .hover_model
-            .and_then(|m| editor.document().pick(m, tolerance_mm(camera)))
+            .and_then(|m| editor.pick(m, tolerance_mm(camera)))
     } else {
         None
     };

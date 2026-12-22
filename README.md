@@ -5,11 +5,11 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P6 «Geometria booleana e controllo cucitura» completata il
-> 2026-12-19: forme concave e con buchi, fori e unione automatici, Unisci e
-> Sottrai, controllo cucitura con correzione in un clic e mappa densità, sul
-> desktop e nel browser. Prossima fase: P7, lettering e appliqué (vedi
-> [ROADMAP](docs/ROADMAP.md)).
+> **Stato:** P7 «Lettering e appliqué» completata il 2026-12-22: testo
+> dritto, ad arco e monogrammi con cornice, sei caratteri inclusi più
+> Google Fonts, Fontsource e font dal computer, appliqué guidato con le soste
+> della macchina, sul desktop e nel browser. Prossima fase: P8, produzione
+> (vedi [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
 

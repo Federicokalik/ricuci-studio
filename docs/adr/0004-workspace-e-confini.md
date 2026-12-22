@@ -17,6 +17,8 @@ diverse.
   - `crates/ricuci-stitch`: motore di punti;
   - `crates/ricuci-formats`: formati macchina;
   - `crates/ricuci-doc`: modello del documento e comandi;
+  - `crates/ricuci-text`: font e testo ricamabile (aggiunto dall'ADR 0019,
+    2026-12-22);
   - `crates/ricuci-app`: interfaccia;
   - `xtask/`: strumenti di sviluppo e gate.
 - `ricuci-geom` e `ricuci-stitch` usano solo `std`.

@@ -14,9 +14,10 @@ use std::path::Path;
 use cargo_metadata::{CargoOpt, DependencyKind, MetadataCommand};
 
 /// The crates without UI and without platform I/O.
-pub const CORE: [&str; 4] = [
+pub const CORE: [&str; 5] = [
     "ricuci-geom",
     "ricuci-stitch",
+    "ricuci-text",
     "ricuci-formats",
     "ricuci-doc",
 ];

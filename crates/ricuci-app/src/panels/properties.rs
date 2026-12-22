@@ -10,12 +10,14 @@
 //!   the Expert mode; the node kind with the Nodes tool.
 //! - A shape without stitches shows why (`Editor::stitch_error`).
 
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Label, Layout, RichText, Ui};
 use ricuci_doc::{
-    Bounds, Command, CommandKind, FillParams, NodeKind, ObjectBody, ObjectId, Quality,
-    RunningParams, SatinParams, Shape, StitchKind, StitchSpec, Thread, TransformOp, Vec2,
+    Bounds, Command, CommandKind, Document, FillParams, FontRef, NodeKind, Object, ObjectBody,
+    ObjectId, Quality, RunningParams, SatinFillParams, SatinParams, Shape, StitchCache, StitchKind,
+    StitchSpec, TextLayout, TextSpec, TextStitch, Thread, TransformOp, Vec2,
 };
 
 use crate::actions;
@@ -34,6 +36,7 @@ const MAX_COORD_MM: f64 = 2_000.0;
 #[derive(Debug, Clone)]
 struct PropsState {
     gesture: Gesture,
+    text_gesture: Gesture,
     custom_rgb: [u8; 3],
 }
 
@@ -41,6 +44,7 @@ impl Default for PropsState {
     fn default() -> Self {
         Self {
             gesture: Gesture::default(),
+            text_gesture: Gesture::default(),
             custom_rgb: [0xD9, 0x4F, 0x45],
         }
     }
@@ -55,6 +59,7 @@ pub fn show(ui: &mut egui::Ui, editor: &mut Editor) {
         .data(|data| data.get_temp::<PropsState>(state_id))
         .unwrap_or_default();
     state.gesture.sync(editor);
+    state.text_gesture.sync(editor);
     let _ = editor.refresh();
 
     let selection = editor.selection().to_vec();
@@ -68,6 +73,7 @@ pub fn show(ui: &mut egui::Ui, editor: &mut Editor) {
     }
 
     state.gesture.sync(editor);
+    state.text_gesture.sync(editor);
     let _ = editor.refresh();
     ui.data_mut(|data| data.insert_temp(state_id, state));
 }
@@ -78,10 +84,14 @@ pub(crate) fn commit_pending(ui: &mut Ui, editor: &mut Editor) {
     let state_id = egui::Id::unique("ricuci_properties_state");
     if let Some(mut state) = ui.data(|data| data.get_temp::<PropsState>(state_id)) {
         state.gesture.sync(editor);
+        state.text_gesture.sync(editor);
         if state.gesture.is_active() {
             state.gesture.finish(editor);
-            ui.data_mut(|data| data.insert_temp(state_id, state));
         }
+        if state.text_gesture.is_active() {
+            state.text_gesture.finish(editor);
+        }
+        ui.data_mut(|data| data.insert_temp(state_id, state));
     }
 }
 
@@ -223,12 +233,13 @@ fn selected_state(
         let mut kinds = Vec::new();
         let mut shape_specs = Vec::new();
         let mut has_block = false;
+        let mut has_text = false;
+        let mut text_count = 0usize;
+        let mut text_target = None;
         let mut any_open = false;
         let mut has_contours = false;
-        for id in selection {
-            let Some(obj) = doc.object(*id) else {
-                continue;
-            };
+        for obj in objects_of(doc, selection) {
+            let id = &obj.id;
             names.push(obj.name.clone());
             threads.push(obj.thread.clone());
             match &obj.body {
@@ -251,6 +262,15 @@ fn selected_state(
                     kinds.push(None);
                     has_block = true;
                 }
+                // P7 slice L: the text section of the properties.
+                ObjectBody::Text(text) => {
+                    kinds.push(None);
+                    has_text = true;
+                    text_count += 1;
+                    if selection.len() == 1 {
+                        text_target = Some((*id, text.spec.clone(), text.stitch));
+                    }
+                }
             }
         }
         DocSnapshot {
@@ -261,6 +281,9 @@ fn selected_state(
             kinds,
             shape_specs,
             has_block,
+            has_text,
+            all_text: text_count == selection.len(),
+            text_target,
             any_open,
             has_contours,
         }
@@ -268,8 +291,8 @@ fn selected_state(
     if snapshot.names.is_empty() {
         return;
     }
-    let bounds = editor.document().bounds_of(selection);
-    let all_blocks = snapshot.kinds.iter().all(Option::is_none);
+    let bounds = editor.bounds_of(selection);
+    let all_blocks = snapshot.kinds.iter().all(Option::is_none) && !snapshot.has_text;
     let common_kind = snapshot
         .kinds
         .first()
@@ -316,7 +339,16 @@ fn selected_state(
         &snapshot.names,
         &mut state.gesture,
     );
-    show_meta(ui, p, editor, selection, common_kind, all_blocks, bounds);
+    show_meta(
+        ui,
+        p,
+        editor,
+        selection,
+        common_kind,
+        all_blocks,
+        snapshot.all_text,
+        bounds,
+    );
 
     // Unisci and Sottrai on a multiple selection (Expert).
     if editor.mode == Mode::Expert && selection.len() > 1 {
@@ -328,9 +360,19 @@ fn selected_state(
 
     // Error boxes of the stitches.
     let mut errors = Vec::new();
-    for id in selection {
-        if let Some(err) = editor.stitch_error(*id) {
-            errors.push(format::stitch_error_text(err));
+    let failed: Vec<ObjectId> = selection
+        .iter()
+        .copied()
+        .filter(|&id| editor.stitch_error(id).is_some())
+        .collect();
+    for obj in objects_of(editor.document(), &failed) {
+        if let Some(err) = editor.stitch_error(obj.id) {
+            // The text section shows a missing font and its «Scarica di nuovo».
+            let missing_font =
+                matches!(obj.body, ObjectBody::Text(_)) && *err == ricuci_doc::text::MISSING_FONT;
+            if !missing_font {
+                errors.push(format::stitch_error_text(err));
+            }
         }
     }
     for message in errors {
@@ -342,7 +384,7 @@ fn selected_state(
     ui.add_space(10.0);
 
     // Position and size.
-    let geo = geo_fields(bounds, snapshot.has_block);
+    let geo = geo_fields(bounds, snapshot.has_block || snapshot.has_text);
     ui.columns(4, |cols| {
         let [c0, c1, c2, c3] = cols else {
             return;
@@ -398,6 +440,8 @@ fn selected_state(
     });
     if snapshot.has_block {
         widgets::muted_text(ui, p, tr("props.scale_block_reason"));
+    } else if snapshot.has_text {
+        widgets::muted_text(ui, p, tr("props.text_scale_reason"));
     } else if bounds.is_none() {
         widgets::muted_text(ui, p, tr("props.no_geometry_reason"));
     }
@@ -419,82 +463,96 @@ fn selected_state(
     ui.separator();
     ui.add_space(10.0);
 
-    // Stitch type.
-    show_stitch_type(ui, p, editor, &snapshot, common_kind, &mut state.gesture);
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(10.0);
-
-    // Column width (satin).
-    if common_kind == Some(StitchKind::Satin) && !snapshot.has_block {
-        let width = common_field(&snapshot.shape_specs, |spec| match spec {
-            StitchSpec::Satin(params) => Some(params.width),
-            _ => None,
-        });
-        let shown_width = spec_slider(
+    if let Some((text_id, spec, stitch)) = snapshot.text_target.clone() {
+        show_text_section(
             ui,
             p,
             editor,
-            &mut state.gesture,
-            &snapshot.shape_specs,
-            tr("props.column_width"),
-            width,
-            2.0,
-            1.0..=10.0,
-            0.1,
-            1,
-            tr("props.mm_unit"),
-            |spec, value| match spec {
-                StitchSpec::Satin(params) => StitchSpec::Satin(SatinParams {
-                    width: value,
-                    ..params
-                }),
-                other => other,
-            },
+            text_id,
+            &spec,
+            stitch,
+            &mut state.text_gesture,
         );
-        if shown_width > 7.0 {
-            ui.add(
-                Label::new(
-                    RichText::new(tr("props.column_width_warning"))
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(p.warn),
-                )
-                .wrap(),
+    } else {
+        // Stitch type.
+        show_stitch_type(ui, p, editor, &snapshot, common_kind, &mut state.gesture);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(10.0);
+
+        // Column width (satin).
+        if common_kind == Some(StitchKind::Satin) && !snapshot.has_block {
+            let width = common_field(&snapshot.shape_specs, |spec| match spec {
+                StitchSpec::Satin(params) => Some(params.width),
+                _ => None,
+            });
+            let shown_width = spec_slider(
+                ui,
+                p,
+                editor,
+                &mut state.gesture,
+                &snapshot.shape_specs,
+                tr("props.column_width"),
+                width,
+                2.0,
+                1.0..=10.0,
+                0.1,
+                1,
+                tr("props.mm_unit"),
+                |spec, value| match spec {
+                    StitchSpec::Satin(params) => StitchSpec::Satin(SatinParams {
+                        width: value,
+                        ..params
+                    }),
+                    other => other,
+                },
             );
+            if shown_width > 7.0 {
+                ui.add(
+                    Label::new(
+                        RichText::new(tr("props.column_width_warning"))
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.warn),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(10.0);
         }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(10.0);
-    }
 
-    // Quality.
-    show_quality(
-        ui,
-        p,
-        editor,
-        &snapshot.shape_specs,
-        quality_common,
-        snapshot.has_block,
-        &mut state.gesture,
-    );
+        // Quality.
+        show_quality(
+            ui,
+            p,
+            editor,
+            &snapshot.shape_specs,
+            quality_common,
+            snapshot.has_block,
+            &mut state.gesture,
+        );
 
-    // Expert parameters.
-    if editor.mode == Mode::Expert
-        && !snapshot.has_block
-        && let Some(kind) = common_kind
-    {
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(10.0);
-        match kind {
-            StitchKind::Running => {
-                show_running_expert(ui, p, editor, &snapshot.shape_specs, &mut state.gesture)
-            }
-            StitchKind::Satin => {
-                show_satin_expert(ui, p, editor, &snapshot.shape_specs, &mut state.gesture)
-            }
-            StitchKind::Fill => {
-                show_fill_expert(ui, p, editor, &snapshot.shape_specs, &mut state.gesture)
+        // Expert parameters.
+        if editor.mode == Mode::Expert
+            && !snapshot.has_block
+            && let Some(kind) = common_kind
+        {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(10.0);
+            match kind {
+                StitchKind::Running => {
+                    show_running_expert(ui, p, editor, &snapshot.shape_specs, &mut state.gesture)
+                }
+                StitchKind::Satin => {
+                    show_satin_expert(ui, p, editor, &snapshot.shape_specs, &mut state.gesture)
+                }
+                StitchKind::Fill => {
+                    show_fill_expert(ui, p, editor, &snapshot.shape_specs, &mut state.gesture)
+                }
+                // P7 slice P: the appliqué page edits these parameters.
+                StitchKind::Applique => {}
             }
         }
     }
@@ -508,6 +566,33 @@ fn selected_state(
     }
 }
 
+/// The objects `ids` of `doc`, in the order of `ids`. Ids in the order of the
+/// document are found on the way; the others go through an index, since a
+/// search of the document for each would be quadratic.
+fn objects_of<'a>(doc: &'a Document, ids: &[ObjectId]) -> Vec<&'a Object> {
+    if ids.len() < 8 {
+        return ids.iter().filter_map(|&id| doc.object(id)).collect();
+    }
+    let mut index: Option<HashMap<ObjectId, usize>> = None;
+    let mut next = 0;
+    let mut found = Vec::with_capacity(ids.len());
+    for id in ids {
+        if doc.objects.get(next).is_none_or(|object| object.id != *id) {
+            let index = index.get_or_insert_with(|| {
+                let places = doc.objects.iter().enumerate();
+                places.map(|(place, object)| (object.id, place)).collect()
+            });
+            let Some(&place) = index.get(id) else {
+                continue;
+            };
+            next = place;
+        }
+        found.extend(doc.objects.get(next));
+        next += 1;
+    }
+    found
+}
+
 struct DocSnapshot {
     total: usize,
     index: usize,
@@ -516,6 +601,9 @@ struct DocSnapshot {
     kinds: Vec<Option<StitchKind>>,
     shape_specs: Vec<(ObjectId, StitchSpec)>,
     has_block: bool,
+    has_text: bool,
+    all_text: bool,
+    text_target: Option<(ObjectId, TextSpec, TextStitch)>,
     any_open: bool,
     has_contours: bool,
 }
@@ -542,12 +630,10 @@ fn show_name(
     let response = ui.add(field).accessible_name(tr("props.name"));
     if response.changed() {
         let mut commands = Vec::new();
-        for id in selection {
-            if let Some(obj) = editor.document().object(*id)
-                && obj.name != buffer
-            {
+        for obj in objects_of(editor.document(), selection) {
+            if obj.name != buffer {
                 commands.push(Command::Rename {
-                    id: *id,
+                    id: obj.id,
                     name: buffer.clone(),
                 });
             }
@@ -563,6 +649,7 @@ fn show_name(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_meta(
     ui: &mut Ui,
     p: &Palette,
@@ -570,10 +657,13 @@ fn show_meta(
     selection: &[ObjectId],
     common_kind: Option<StitchKind>,
     all_blocks: bool,
+    all_text: bool,
     bounds: Option<Bounds>,
 ) {
     let kind_text = if let Some(kind) = common_kind {
         widgets::stitch_kind_name(kind).to_uppercase()
+    } else if all_text {
+        tr("stitch.text").to_uppercase()
     } else if all_blocks {
         widgets::block_name().to_uppercase()
     } else {
@@ -603,6 +693,260 @@ fn show_meta(
     );
 }
 
+/// Text properties of the single selected text (ADR 0019): text, font and
+/// its state, height, curvature, spacing, stitch type; one step of Undo per
+/// gesture, «Modifica nella pagina Testo» and «Converti in forme».
+fn show_text_section(
+    ui: &mut Ui,
+    p: &Palette,
+    editor: &mut Editor,
+    id: ObjectId,
+    spec: &TextSpec,
+    stitch: TextStitch,
+    gesture: &mut Gesture,
+) {
+    widgets::caption(ui, p, tr("props.text"));
+    let mut buffer = spec.text.clone();
+    let field = egui::TextEdit::singleline(&mut buffer)
+        .id(ui.make_persistent_id("ricuci_props_text_field"))
+        .desired_width(ui.available_width())
+        .font(FontId::new(15.0, FontFamily::Proportional));
+    let response = ui.add(field).accessible_name(tr("props.text"));
+    if response.changed() && buffer != spec.text {
+        let next = TextSpec {
+            text: buffer.clone(),
+            ..spec.clone()
+        };
+        gesture.preview(
+            editor,
+            Command::SetText {
+                id,
+                spec: next,
+                stitch,
+            },
+            CommandKind::Text,
+        );
+    }
+    let ended = response.lost_focus()
+        || (response.changed() && !response.has_focus() && !response.is_pointer_button_down_on());
+    if ended {
+        gesture.finish(editor);
+    }
+    ui.add_space(6.0);
+
+    // Font: name and state.
+    let present = editor.fonts().get(&spec.font).is_some();
+    let family = match &spec.font {
+        FontRef::Builtin(font) => font.info().family,
+        FontRef::Library { family, .. } | FontRef::Local { family, .. } => family.clone(),
+    };
+    let status = if present {
+        match &spec.font {
+            FontRef::Builtin(_) => tr("props.font_status_builtin"),
+            FontRef::Library { .. } => tr("props.font_status_library"),
+            FontRef::Local { .. } => tr("props.font_status_local"),
+        }
+    } else {
+        tr("props.font_status_missing")
+    };
+    widgets::caption(ui, p, tr("props.font"));
+    let font_label = tr_args("props.font_value", &[("name", &family), ("status", status)]);
+    ui.add(
+        Label::new(
+            RichText::new(font_label)
+                .font(FontId::new(12.0, FontFamily::Monospace))
+                .color(p.ink2),
+        )
+        .wrap(),
+    );
+    if !present && matches!(spec.font, FontRef::Library { .. }) {
+        let label = tr("props.redownload");
+        if ui
+            .add(theme::small_button(label))
+            .accessible_name(label)
+            .clicked()
+        {
+            editor.request_redownload(spec.font.clone());
+        }
+    }
+    ui.add_space(6.0);
+
+    // Height.
+    widgets::caption(ui, p, tr("props.text_height"));
+    let mut height = spec.height_mm;
+    let response = ui
+        .add(
+            egui::DragValue::new(&mut height)
+                .speed(0.1)
+                .range(4.0..=60.0)
+                .custom_formatter(|n, _| {
+                    tr_args("props.mm_value", &[("value", &format::length(n))])
+                })
+                .custom_parser(widgets::parse_number)
+                .update_while_editing(true),
+        )
+        .accessible_name(tr("props.text_height"));
+    if response.changed() && (height - spec.height_mm).abs() > 1e-9 {
+        let clamped = height.clamp(4.0, 60.0);
+        let next = TextSpec {
+            height_mm: clamped,
+            ..spec.clone()
+        };
+        gesture.preview(
+            editor,
+            Command::SetText {
+                id,
+                spec: next,
+                stitch,
+            },
+            CommandKind::Text,
+        );
+    }
+    if widgets::drag_value_ended(&response) {
+        gesture.finish(editor);
+    }
+
+    // Curvature (straight or arc only).
+    if let TextLayout::Line { curvature } = spec.layout {
+        widgets::caption(ui, p, tr("props.text_curvature"));
+        let mut percent = curvature * 100.0;
+        let response = ui
+            .add(
+                egui::DragValue::new(&mut percent)
+                    .speed(1.0)
+                    .range(-100.0..=100.0)
+                    .custom_formatter(|n, _| {
+                        tr_args("props.percent_value", &[("value", &format::number(n, 0))])
+                    })
+                    .custom_parser(widgets::parse_number)
+                    .update_while_editing(true),
+            )
+            .accessible_name(tr("props.text_curvature"));
+        if response.changed() && ((percent / 100.0) - curvature).abs() > 1e-9 {
+            let next = TextSpec {
+                layout: TextLayout::Line {
+                    curvature: (percent / 100.0).clamp(-1.0, 1.0),
+                },
+                ..spec.clone()
+            };
+            gesture.preview(
+                editor,
+                Command::SetText {
+                    id,
+                    spec: next,
+                    stitch,
+                },
+                CommandKind::Text,
+            );
+        }
+        if widgets::drag_value_ended(&response) {
+            gesture.finish(editor);
+        }
+    }
+
+    // Spacing.
+    widgets::caption(ui, p, tr("props.text_spacing"));
+    let mut spacing = spec.spacing_mm;
+    let response = ui
+        .add(
+            egui::DragValue::new(&mut spacing)
+                .speed(0.1)
+                .range(-6.0..=20.0)
+                .custom_formatter(|n, _| {
+                    tr_args("props.mm_value", &[("value", &format::length(n))])
+                })
+                .custom_parser(widgets::parse_number)
+                .update_while_editing(true),
+        )
+        .accessible_name(tr("props.text_spacing"));
+    if response.changed() && (spacing - spec.spacing_mm).abs() > 1e-9 {
+        let next = TextSpec {
+            spacing_mm: spacing.clamp(-6.0, 20.0),
+            ..spec.clone()
+        };
+        gesture.preview(
+            editor,
+            Command::SetText {
+                id,
+                spec: next,
+                stitch,
+            },
+            CommandKind::Text,
+        );
+    }
+    if widgets::drag_value_ended(&response) {
+        gesture.finish(editor);
+    }
+
+    // Stitch type.
+    ui.add_space(6.0);
+    widgets::caption(ui, p, tr("props.stitch_type"));
+    let width = ((ui.available_width() - 12.0) / 3.0).max(40.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (label, choice) in [
+            (tr("lettering.stitch_satin"), 0u8),
+            (tr("lettering.stitch_fill"), 1),
+            (tr("lettering.stitch_run"), 2),
+        ] {
+            let selected = matches!(
+                (choice, stitch),
+                (0, TextStitch::Satin(_)) | (1, TextStitch::Fill(_)) | (2, TextStitch::Running(_))
+            );
+            let response = ui
+                .add_sized(
+                    [width, theme::SMALL_BUTTON_HEIGHT],
+                    theme::small_button(label).selected(selected),
+                )
+                .accessible_name(label);
+            if response.clicked() && !selected {
+                let next = match choice {
+                    0 => TextStitch::Satin(SatinFillParams::default()),
+                    1 => TextStitch::Fill(FillParams::default()),
+                    _ => TextStitch::Running(RunningParams::default()),
+                };
+                let _ = widgets::run_direct(
+                    editor,
+                    gesture,
+                    Command::SetText {
+                        id,
+                        spec: spec.clone(),
+                        stitch: next,
+                    },
+                    CommandKind::Text,
+                );
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    let edit_label = tr("props.edit_in_page");
+    if ui
+        .add(theme::small_button(edit_label))
+        .accessible_name(edit_label)
+        .clicked()
+    {
+        gesture.finish(editor);
+        editor.request_open_text(id);
+        ui.ctx().request_repaint();
+    }
+    let convert_label = tr("props.convert_to_shapes");
+    let can_convert = editor.fonts().get(&spec.font).is_some() && !spec.text.trim().is_empty();
+    if ui
+        .add_enabled(can_convert, theme::small_button(convert_label))
+        .accessible_name(convert_label)
+        .clicked()
+    {
+        let command = {
+            let mut cache = StitchCache::with_fonts(editor.fonts().clone());
+            ricuci_doc::text::to_shapes(&mut cache, editor.document(), id)
+        };
+        if let Some(command) = command {
+            let _ = widgets::run_direct(editor, gesture, command, CommandKind::Edit);
+        }
+    }
+}
+
 /// Unisci and Sottrai buttons on a multiple selection in the Expert mode,
 /// with the reason when they are off.
 fn show_boolean_actions(
@@ -612,8 +956,8 @@ fn show_boolean_actions(
     selection: &[ObjectId],
     gesture: &mut Gesture,
 ) {
-    let merge = actions::merge_from_selection(editor.document(), selection);
-    let subtract = actions::subtract_from_selection(editor.document(), selection);
+    let joins = editor.joins();
+    let (merge, subtract) = (joins.merge, joins.subtract);
     let width = ((ui.available_width() - 6.0) / 2.0).max(40.0);
     let mut run_merge = false;
     let mut run_subtract = false;
@@ -661,10 +1005,12 @@ fn show_boolean_actions(
     if let Err(reason) = &subtract {
         widgets::muted_text(ui, p, reason.text());
     }
-    if run_merge && let Ok(command) = merge {
+    if run_merge && let Ok(command) = actions::merge_from_selection(editor.document(), selection) {
         let _ = widgets::run_direct(editor, gesture, command, CommandKind::Merge);
     }
-    if run_subtract && let Ok(command) = subtract {
+    if run_subtract
+        && let Ok(command) = actions::subtract_from_selection(editor.document(), selection)
+    {
         let _ = widgets::run_direct(editor, gesture, command, CommandKind::Subtract);
     }
 }
@@ -975,6 +1321,7 @@ fn stitch_icon(kind: StitchKind) -> &'static data::Icon {
         StitchKind::Running => &data::STITCH_RUNNING,
         StitchKind::Satin => &data::STITCH_SATIN,
         StitchKind::Fill => &data::STITCH_FILL,
+        StitchKind::Applique => &data::LINK_APPLIQUE,
     }
 }
 
@@ -1657,4 +2004,40 @@ fn show_node(
         apply_node_kind(editor, gesture, node_ref, value);
     }
     widgets::muted_text(ui, p, tr("props.node_hint"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn objects_come_in_the_order_of_the_ids() {
+        let mut doc = Document::new();
+        let ids = doc.new_ids(20);
+        for &id in &ids {
+            doc.objects.push(Object {
+                id,
+                name: String::new(),
+                thread: None,
+                body: ObjectBody::StitchBlock {
+                    points: Vec::new(),
+                    color_change_at: None,
+                },
+            });
+        }
+        let check = |wanted: Vec<ObjectId>| {
+            let found: Vec<ObjectId> = objects_of(&doc, &wanted).iter().map(|o| o.id).collect();
+            assert_eq!(found, wanted);
+        };
+        check(ids.clone());
+        check(ids.iter().rev().copied().collect());
+        check(ids[5..15].to_vec());
+        check(ids.iter().step_by(2).copied().collect());
+        check(ids[..3].to_vec());
+        // An object that is not there is left out.
+        let gone = doc.objects.remove(9).id;
+        let found: Vec<ObjectId> = objects_of(&doc, &ids).iter().map(|o| o.id).collect();
+        assert_eq!(found.len(), 19);
+        assert!(!found.contains(&gone));
+    }
 }

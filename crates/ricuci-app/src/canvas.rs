@@ -56,10 +56,6 @@ const OVERLAY_MARGIN_PT: f32 = 12.0;
 const BENCH_ZOOM_PERIOD_S: f64 = 3.0;
 /// Period of the orbit of the benchmark camera, in seconds.
 const BENCH_ORBIT_PERIOD_S: f64 = 4.0;
-/// A zoom step smaller than this (natural logarithm of the factor) is a
-/// continuous gesture, as a trackpad pinch: it applies at once. Larger steps,
-/// as a mouse wheel notch, are eased.
-const CONTINUOUS_ZOOM_LN: f32 = 0.03;
 
 /// State of the canvas that lives across frames.
 #[derive(Debug)]
@@ -70,6 +66,10 @@ pub struct CanvasState {
     pub view: ViewMode,
     /// Frame the hoop in the viewport at the next frame.
     pub fit_pending: bool,
+    /// The viewport and the camera of the last automatic fit, while the user
+    /// has not moved the view: a viewport that changes size (the first
+    /// frames of the web page, a resized window) is framed again.
+    auto_fit: Option<(egui::Vec2, Camera)>,
     /// Frame times for the counter.
     pub frame_stats: FrameStats,
     /// Whether the frame counter is shown (development mode only).
@@ -88,6 +88,7 @@ impl Default for CanvasState {
             camera: Camera::new(),
             view: ViewMode::default(),
             fit_pending: true,
+            auto_fit: None,
             frame_stats: FrameStats::new(),
             show_counter: true,
             bench: None,
@@ -250,10 +251,20 @@ pub fn show(
     let time = ui.input(|i| i.time);
 
     let free = free_area(viewport, scene.free);
-    if std::mem::take(&mut state.fit_pending) {
+    let refit = state
+        .auto_fit
+        .is_some_and(|(size, camera)| size != viewport.size() && camera == state.camera);
+    if std::mem::take(&mut state.fit_pending) || refit {
         state
             .camera
             .fit_in(fit_rect(hoop_mm), viewport, free, FIT_MARGIN_PT);
+        state.auto_fit = Some((viewport.size(), state.camera));
+    } else if state
+        .auto_fit
+        .is_some_and(|(_, camera)| camera != state.camera)
+    {
+        // The user moved the view: it stays where they put it.
+        state.auto_fit = None;
     }
 
     // Before painting, so that the frame shows the view the input just asked for.
@@ -745,12 +756,14 @@ fn interact(
         )
     });
 
+    // egui already spreads a wheel step over a few frames; the camera follows
+    // the sum, so steps that come while it moves add up smoothly.
     if (zoom_delta - 1.0).abs() > f32::EPSILON {
         let anchor = response.hover_pos().unwrap_or_else(|| viewport.center());
-        if !smooth || zoom_delta.ln().abs() < CONTINUOUS_ZOOM_LN {
-            camera.zoom_about(zoom_delta, anchor, viewport);
-        } else {
+        if smooth {
             camera.zoom_about_smooth(zoom_delta, anchor, viewport);
+        } else {
+            camera.zoom_about(zoom_delta, anchor, viewport);
         }
     }
 
@@ -762,6 +775,13 @@ fn interact(
         || ((space_down || pan_tool) && response.dragged_by(PointerButton::Primary));
     if panning {
         camera.pan_by(response.drag_delta());
+    }
+    // Let go while moving: the view glides on and slows down.
+    let released = response.drag_stopped_by(PointerButton::Middle)
+        || ((space_down || pan_tool) && response.drag_stopped_by(PointerButton::Primary));
+    if smooth && released {
+        let velocity = ui.input(|i| i.pointer.velocity());
+        camera.fling(velocity);
     }
 }
 

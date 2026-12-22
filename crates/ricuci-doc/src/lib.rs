@@ -13,6 +13,8 @@
 //!   ([`area`]), automatic holes and merges ([`auto`]), the sewing check
 //!   ([`check`]), the order with fewest colour changes ([`order`]) and the
 //!   density map ([`density`]).
+//! - P7: text objects (ADR 0019) with the fonts of [`FontLibrary`], the
+//!   appliqué stitch type and its cut shape ([`applique`], ADR 0020).
 //!
 //! Rules (ADR 0004, ADR 0006):
 //! - the object is the source of truth; stitches are derived;
@@ -23,15 +25,18 @@
 pub mod machine;
 pub mod native;
 
+pub mod applique;
 pub mod area;
 pub mod auto;
 pub mod check;
 pub mod density;
 pub mod order;
+pub mod text;
 
 mod command;
 mod document;
 mod export;
+mod fonts;
 mod history;
 mod import;
 mod object;
@@ -44,22 +49,29 @@ pub mod validate;
 pub use command::{Command, CommandError, CommandKind};
 pub use document::{
     DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_CONTOURS, MAX_DOCUMENT_STITCHES,
-    MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
+    MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS, MAX_TEXT_CHARACTERS,
+    MAX_TEXTS,
 };
 pub use export::{DOC_WORK_UNITS, MachineOutput, ObjectSpan, SkippedObject};
+pub use fonts::FontLibrary;
 pub use history::History;
 pub use import::ImportError;
 pub use machine::{DesignInfo, Extents, Hoop, MachineDesign, Record, Thread};
 pub use object::{
-    BlockKind, BlockPoint, Bounds, Contour, ContourRole, Node, NodeKind, Object, ObjectBody,
-    ObjectId, Quality, Shape, StitchKind, StitchSpec,
+    BlockKind, BlockPoint, Bounds, Contour, ContourRole, FontRef, Node, NodeKind, Object,
+    ObjectBody, ObjectId, Placement, Quality, Shape, StitchKind, StitchSpec, TextObject, TextSpec,
+    TextStitch,
 };
 pub use pick::{NodeHit, NodePart};
 pub use stitching::{Fingerprint, MAX_CACHED_VERTICES, StitchCache, Stitched};
 pub use transform::{MirrorAxis, TransformOp};
 
 pub use ricuci_geom::{Area, BooleanError, Path, Piece, Ring, Seg, Vec2, Vertex, flatten};
-pub use ricuci_stitch::{FillParams, RunningParams, SatinParams, StitchError, StitchPoint};
+pub use ricuci_stitch::{
+    AppliqueBorder, AppliqueMethod, AppliqueParams, BlanketParams, FillParams, RunningParams,
+    SatinFillParams, SatinParams, StitchError, StitchPoint,
+};
+pub use ricuci_text::{BuiltinFont, Font, FontDigest, TextLayout};
 
 /// Colours of the blocks whose thread the file does not give, as `0xRRGGBB`.
 /// Our own set: distinct on both themes, in this order (ADR 0012).

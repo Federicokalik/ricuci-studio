@@ -26,7 +26,7 @@
 
 use std::collections::HashSet;
 
-use ricuci_geom::{Seg, Vec2};
+use ricuci_geom::{Path, Seg, Vec2};
 use ricuci_stitch::{MAX_COORDINATE_MM, MIN_STEP_MM, MIN_TOLERANCE_MM};
 
 use crate::area::AREA_TOLERANCE_MM;
@@ -34,10 +34,12 @@ use crate::area::AREA_TOLERANCE_MM;
 use crate::command::CommandError;
 use crate::document::{
     DocSettings, Document, MAX_BLOCK_POINTS, MAX_CONTOURS, MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES,
-    MAX_OBJECT_NODES, MAX_OBJECTS,
+    MAX_OBJECT_NODES, MAX_OBJECTS, MAX_TEXT_CHARACTERS, MAX_TEXTS,
 };
 use crate::machine::{DesignInfo, Thread};
-use crate::object::{NodeKind, Object, ObjectBody, Shape, StitchSpec};
+use crate::object::{
+    ContourRole, FontRef, NodeKind, Object, ObjectBody, Shape, StitchSpec, TextObject, TextStitch,
+};
 
 /// Most vertices of a shape object, its contours included, with the curves
 /// flattened at [`AREA_TOLERANCE_MM`] (P6 security review): the covers and
@@ -58,6 +60,15 @@ pub const MAX_OFFSET_MM: f64 = 10.0;
 
 /// Largest running stitch length and fill pitch, mm.
 pub const MAX_PITCH_MM: f64 = 50.0;
+
+/// Smallest capital height of a text, mm (ADR 0019).
+pub const MIN_TEXT_HEIGHT_MM: f64 = 0.5;
+
+/// Largest capital height of a text, mm.
+pub const MAX_TEXT_HEIGHT_MM: f64 = 500.0;
+
+/// Largest spacing between letters, in either direction, mm.
+pub const MAX_TEXT_SPACING_MM: f64 = 100.0;
 
 fn point(p: Vec2) -> Result<(), CommandError> {
     if p.x.is_finite()
@@ -139,6 +150,15 @@ pub fn stitch(spec: &StitchSpec) -> Result<(), CommandError> {
             }
             positive_at_most("density", p.density, max_density)
         }
+        StitchSpec::Applique(p) => {
+            within(
+                "border_width",
+                p.border_width,
+                MIN_STEP_MM,
+                MAX_SATIN_WIDTH_MM,
+            )?;
+            positive_at_most("density", p.density, max_density)
+        }
         StitchSpec::Fill(p) => {
             positive_at_most("density", p.density, max_density)?;
             if !(p.angle_deg.is_finite() && p.angle_deg >= 0.0 && p.angle_deg < 180.0) {
@@ -207,6 +227,13 @@ pub fn shape(s: &Shape) -> Result<(), CommandError> {
 ///
 /// [`CommandError::TooManyNodes`] past [`MAX_FLATTENED_VERTICES`].
 fn count_flattened(shape: &Shape, total: &mut usize) -> Result<(), CommandError> {
+    shape
+        .to_path()
+        .map_or(Ok(()), |path| count_path(&path, total))
+}
+
+/// As [`count_flattened`], for a path.
+pub(crate) fn count_path(path: &Path, total: &mut usize) -> Result<(), CommandError> {
     fn add(total: &mut usize) -> Result<(), CommandError> {
         *total += 1;
         if *total > MAX_FLATTENED_VERTICES {
@@ -246,9 +273,6 @@ fn count_flattened(shape: &Shape, total: &mut usize) -> Result<(), CommandError>
         cubic(a, ab, abc, mid, depth + 1, total)?;
         cubic(mid, bcd, cd, d, depth + 1, total)
     }
-    let Some(path) = shape.to_path() else {
-        return Ok(());
-    };
     add(total)?;
     let mut start = path.start;
     for seg in &path.segs {
@@ -285,8 +309,14 @@ pub fn object(o: &Object) -> Result<(), CommandError> {
             if !spec.allowed_on(s.closed) {
                 return Err(CommandError::StitchNotAllowed(o.id));
             }
+            // Contours on a fill and an appliqué (ADR 0020, point 1);
+            // knockouts on a fill only.
             let fill = matches!(spec, StitchSpec::Fill(_));
-            if !fill && (!contours.is_empty() || !knockouts.is_empty()) {
+            let applique = matches!(spec, StitchSpec::Applique(_));
+            if (!fill && !applique && !contours.is_empty()) || (!fill && !knockouts.is_empty()) {
+                return Err(CommandError::StitchNotAllowed(o.id));
+            }
+            if applique && contours.iter().any(|c| c.role == ContourRole::Add) {
                 return Err(CommandError::StitchNotAllowed(o.id));
             }
             if contours.len() > MAX_CONTOURS {
@@ -325,7 +355,86 @@ pub fn object(o: &Object) -> Result<(), CommandError> {
             }
             color_change_at.map_or(Ok(()), point)
         }
+        ObjectBody::Text(t) => text_object(t),
     }
+}
+
+/// A text object (ADR 0019): at most [`ricuci_text::MAX_TEXT_CHARS`]
+/// characters, height in [[`MIN_TEXT_HEIGHT_MM`], [`MAX_TEXT_HEIGHT_MM`]],
+/// spacing within ±[`MAX_TEXT_SPACING_MM`], curvature in [−1, 1], origin in
+/// range, finite angle, font texts within [`MAX_TEXT_BYTES`], stitch
+/// parameters as [`stitch`].
+///
+/// # Errors
+///
+/// [`CommandError::InvalidParameter`] naming the field,
+/// [`CommandError::OutOfRange`] for the origin.
+pub fn text_object(t: &TextObject) -> Result<(), CommandError> {
+    let spec = &t.spec;
+    if spec.text.chars().count() > ricuci_text::MAX_TEXT_CHARS {
+        return Err(CommandError::InvalidParameter("text"));
+    }
+    within(
+        "height_mm",
+        spec.height_mm,
+        MIN_TEXT_HEIGHT_MM,
+        MAX_TEXT_HEIGHT_MM,
+    )?;
+    within(
+        "spacing_mm",
+        spec.spacing_mm,
+        -MAX_TEXT_SPACING_MM,
+        MAX_TEXT_SPACING_MM,
+    )?;
+    if let ricuci_text::TextLayout::Line { curvature } = spec.layout {
+        within("curvature", curvature, -1.0, 1.0)?;
+    }
+    match &spec.font {
+        FontRef::Builtin(_) => {}
+        FontRef::Library {
+            key, family, url, ..
+        } => {
+            text(key)?;
+            text(family)?;
+            text(url)?;
+        }
+        FontRef::Local { family, .. } => text(family)?,
+    }
+    point(t.placement.origin)?;
+    if !t.placement.angle_deg.is_finite() {
+        return Err(CommandError::InvalidParameter("angle_deg"));
+    }
+    match t.stitch {
+        TextStitch::Satin(p) => {
+            positive_at_most("density", p.density, 1.0 / MIN_STEP_MM)?;
+            within("pull_comp", p.pull_comp, 0.0, MAX_OFFSET_MM)?;
+            if let Some(split) = p.split_mm {
+                within("split_mm", split, MIN_SPLIT_MM, MAX_SATIN_WIDTH_MM)?;
+            }
+            if !p.angle_deg.is_finite() {
+                return Err(CommandError::InvalidParameter("angle_deg"));
+            }
+            Ok(())
+        }
+        TextStitch::Fill(p) => stitch(&StitchSpec::Fill(p)),
+        TextStitch::Running(p) => stitch(&StitchSpec::Running(p)),
+    }
+}
+
+/// The texts among `objects`, those of a document, within [`MAX_TEXTS`] and
+/// [`MAX_TEXT_CHARACTERS`].
+pub(crate) fn texts<'a>(objects: impl Iterator<Item = &'a Object>) -> Result<(), CommandError> {
+    let (mut count, mut characters) = (0usize, 0usize);
+    for object in objects {
+        if let ObjectBody::Text(text) = &object.body {
+            count += 1;
+            characters = characters.saturating_add(text.spec.text.chars().count());
+        }
+        if count > MAX_TEXTS || characters > MAX_TEXT_CHARACTERS {
+            return Err(CommandError::InvalidParameter("too many texts"));
+        }
+    }
+    Ok(())
 }
 
 /// Document settings: a trim distance in [0, 1000] mm and an overlap in
@@ -362,6 +471,7 @@ pub fn document(doc: &Document) -> Result<(), CommandError> {
     if doc.block_point_count() > MAX_BLOCK_POINTS {
         return Err(CommandError::InvalidParameter("too many block points"));
     }
+    texts(doc.objects.iter())?;
     if doc.next_id > MAX_NEXT_ID {
         return Err(CommandError::InvalidParameter("next_id"));
     }

@@ -13,8 +13,12 @@ use egui_kittest::kittest::Queryable;
 use ricuci_app::RicuciApp;
 use ricuci_app::document;
 use ricuci_app::editor::Editor;
-use ricuci_app::i18n::tr;
+use ricuci_app::format;
+use ricuci_app::i18n::{tr, tr_args};
 use ricuci_app::trama::{self, TramaState};
+use ricuci_doc::{
+    Command, Object, ObjectBody, ObjectId, Shape, StitchKind, StitchSpec, Thread, Vec2,
+};
 
 struct TestState {
     editor: Editor,
@@ -177,4 +181,82 @@ fn previous_and_next_color_move_to_group_boundaries() {
     harness.get_by_label(tr("trama.next_color")).click();
     harness.run();
     assert_eq!(harness.state().trama.playhead(), None);
+}
+
+/// `count` equal squares, red and blue in turn.
+fn squares(count: usize) -> (Editor, Vec<ObjectId>) {
+    let mut editor = Editor::new();
+    let ids = editor.document().new_ids(count);
+    let objects = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let at = Vec2::new((i % 60) as f64 - 30.0, (i / 60) as f64 - 30.0);
+            let colour = if i % 2 == 0 { 0x00C8_0000 } else { 0x0000_00C8 };
+            Object {
+                id,
+                name: format!("q{i}"),
+                thread: Some(Thread::rgb(colour)),
+                body: ObjectBody::shape(
+                    Shape::rect(at, at + Vec2::new(0.8, 0.8)),
+                    StitchSpec::default_for(StitchKind::Running),
+                ),
+            }
+        })
+        .collect();
+    editor
+        .execute(Command::AddObjects { index: 0, objects })
+        .unwrap();
+    editor.refresh();
+    (editor, ids)
+}
+
+#[test]
+fn thousands_of_blocks_are_one_strip_that_selects_the_one_under_the_pointer() {
+    let count = 2_400;
+    let (editor, ids) = squares(count);
+    assert_eq!(editor.mesh().spans.len(), count);
+    let mut harness = harness(editor);
+    // One node for all, which tells how many they are.
+    let name = tr_args("trama.strip", &[("count", &format::count(count))]);
+    let rect = harness.get_by_label(&name).rect();
+    assert_eq!(harness.query_all_by_label_contains("q").count(), 0);
+
+    // The first, the one in the middle and the last.
+    for (fraction, expected) in [(0.0002, 0), (0.500_1, count / 2), (0.9999, count - 1)] {
+        let pos = egui::pos2(rect.left() + rect.width() * fraction, rect.center().y);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerMoved(pos));
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.step();
+        }
+        harness.run();
+        let selection = harness.state().editor.selection();
+        assert_eq!(selection.len(), 1);
+        let index = ids.iter().position(|id| *id == selection[0]).unwrap();
+        assert!(index.abs_diff(expected) <= 1, "{index}, not {expected}");
+    }
+
+    // The colour buttons stop at every block: each is a colour group.
+    let spans: Vec<u32> = harness.state().editor.mesh().spans[count - 3..]
+        .iter()
+        .map(|span| u32::try_from(span.first).unwrap())
+        .collect();
+    harness.state_mut().trama = TramaState::default();
+    harness.run();
+    for &first in spans.iter().rev() {
+        harness.get_by_label(tr("trama.prev_color")).click();
+        harness.run();
+        assert_eq!(harness.state().trama.playhead(), Some(first));
+    }
+    for &first in &spans[1..] {
+        harness.get_by_label(tr("trama.next_color")).click();
+        harness.run();
+        assert_eq!(harness.state().trama.playhead(), Some(first));
+    }
 }

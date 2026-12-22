@@ -10,6 +10,9 @@
 //!   bounding boxes) overlap keep their relative order: what is on top stays
 //!   on top. An object whose cover fails (limits of the geometry) keeps its
 //!   order with every object whose bounding box touches its own.
+//! - A text whose font is missing, or past the budget of the texts of the
+//!   document ([`crate::stitching`]), has no box: what it overlaps is
+//!   unknown, so the order of today stays until it has one.
 //! - Among the orders that respect that, one with the fewest colour changes,
 //!   found greedily: start from the colour of the first object; at each step
 //!   take every object of the current colour whose predecessors are placed,
@@ -83,8 +86,7 @@ pub fn optimal_order_with(doc: &Document, cache: &mut StitchCache) -> Vec<Object
     if grouped(&colour_classes(doc)) {
         return now();
     }
-    let bounds: Vec<Option<Bounds>> = doc.objects.iter().map(|o| cache.bounds(o)).collect();
-    let pairs = BoxPairs::of(&bounds);
+    let pairs = BoxPairs::of_document(doc, cache).1;
     let mut budget = Budget::new(CHECK_WORK_UNITS);
     order_of(&mut Geometry::new(doc, cache, &mut budget), &pairs).unwrap_or_else(|Spent| now())
 }
@@ -232,11 +234,23 @@ pub(crate) struct BoxPairs {
     /// by `upper`, then by `lower`.
     pub(crate) pairs: Vec<(usize, usize)>,
     /// Every pair is in `pairs`: false past [`MAX_OVERLAP_PAIRS`] pairs or
-    /// past the work of the grid.
+    /// past the work of the grid, or with a text whose font is missing.
     pub(crate) complete: bool,
 }
 
 impl BoxPairs {
+    /// The boxes of the objects of `doc` and their pairs.
+    pub(crate) fn of_document(
+        doc: &Document,
+        cache: &mut StitchCache,
+    ) -> (Vec<Option<Bounds>>, Self) {
+        cache.lay_out(doc);
+        let bounds: Vec<Option<Bounds>> = doc.objects.iter().map(|o| cache.bounds(o)).collect();
+        let mut pairs = Self::of(&bounds);
+        pairs.complete &= !cache.has_unknown_text(doc);
+        (bounds, pairs)
+    }
+
     /// The pairs of the boxes `bounds`, from a grid whose rows and columns
     /// split the centres of the boxes in equal parts. A box over more than
     /// [`SMALL_BOX_CELLS`] cells meets every other box.
@@ -527,7 +541,8 @@ fn depth(area: &Area, p: Vec2) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{Object, ObjectBody, Shape, StitchSpec};
+    use crate::object::ObjectBody;
+    use crate::object::{Object, Shape, StitchSpec};
     use ricuci_stitch::FillParams;
 
     fn rect(id: u64, x: f64, color: u32) -> Object {

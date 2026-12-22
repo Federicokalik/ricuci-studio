@@ -219,6 +219,12 @@ pub enum Action {
     ToggleDensity,
     /// Choose a tool.
     Tool(Tool),
+    /// Open the Lettering and monograms page (P7).
+    OpenLettering,
+    /// Open the Guided appliqué page (P7).
+    OpenApplique,
+    /// Open the window of the font libraries (ADR 0021).
+    MoreFonts,
 }
 
 impl Action {
@@ -258,6 +264,7 @@ impl Action {
             Self::ZoomOut,
         ]);
         actions.extend(Tool::ALL.into_iter().map(Self::Tool));
+        actions.extend([Self::OpenLettering, Self::OpenApplique, Self::MoreFonts]);
         actions
     }
 
@@ -317,6 +324,9 @@ impl Action {
                 Tool::Shapes => "tool.shapes",
                 Tool::Measure => "tool.measure",
             },
+            Self::OpenLettering => "command.open_lettering",
+            Self::OpenApplique => "command.open_applique",
+            Self::MoreFonts => "command.more_fonts",
         }
     }
 
@@ -367,6 +377,9 @@ impl Action {
             Self::ZoomIn => tr("command.zoom_in").to_owned(),
             Self::ZoomOut => tr("command.zoom_out").to_owned(),
             Self::Tool(tool) => tool_name(tool).to_owned(),
+            Self::OpenLettering => tr("command.open_lettering").to_owned(),
+            Self::OpenApplique => tr("command.open_applique").to_owned(),
+            Self::MoreFonts => tr("command.more_fonts").to_owned(),
         }
     }
 
@@ -399,12 +412,15 @@ impl Action {
             Self::ZoomIn => Some("Ctrl++"),
             Self::ZoomOut => Some("Ctrl+\u{2212}"),
             Self::Tool(tool) => Some(tool_key(tool)),
+            Self::OpenLettering => Some("T"),
+            Self::OpenApplique => Some("P"),
             Self::Export
             | Self::Deselect
             | Self::MirrorHorizontal
             | Self::MirrorVertical
             | Self::Rotate90
-            | Self::Subtract => None,
+            | Self::Subtract
+            | Self::MoreFonts => None,
         }
     }
 
@@ -470,15 +486,14 @@ impl Action {
                 if app.editor.mode != Mode::Expert {
                     Err(Disabled::ExpertOnly)
                 } else {
-                    merge_from_selection(app.editor.document(), app.editor.selection()).map(|_| ())
+                    app.editor.joins().merge
                 }
             }
             Self::Subtract => {
                 if app.editor.mode != Mode::Expert {
                     Err(Disabled::ExpertOnly)
                 } else {
-                    subtract_from_selection(app.editor.document(), app.editor.selection())
-                        .map(|_| ())
+                    app.editor.joins().subtract
                 }
             }
             Self::New
@@ -494,7 +509,10 @@ impl Action {
             | Self::ToggleDensity
             | Self::Fit
             | Self::ZoomIn
-            | Self::ZoomOut => Ok(()),
+            | Self::ZoomOut
+            | Self::OpenLettering
+            | Self::OpenApplique
+            | Self::MoreFonts => Ok(()),
         }
     }
 
@@ -555,6 +573,9 @@ impl Action {
                     .collect();
                 app.editor.set_selection(ids);
             }
+            Self::OpenLettering => app.page = crate::pages::Page::Lettering,
+            Self::OpenApplique => app.page = crate::pages::Page::Applique,
+            Self::MoreFonts => app.fonts_online.open_dialog(),
             Self::Deselect => app.editor.clear_selection(),
             Self::MirrorHorizontal => {
                 transform_selection(app, |center| TransformOp::Mirror {
@@ -673,7 +694,6 @@ where
     }
     let center = app
         .editor
-        .document()
         .bounds_of(&ids)
         .map_or(Vec2::ZERO, |bounds| bounds.center());
     let operation = op(center);
@@ -730,6 +750,7 @@ pub fn undo_step_text(kind: CommandKind) -> &'static str {
         CommandKind::Settings => tr("undo.settings"),
         CommandKind::Fix => tr("undo.fix"),
         CommandKind::FixAll => tr("undo.fix_all"),
+        CommandKind::Text => tr("undo.text"),
         CommandKind::Edit => tr("undo.edit"),
     }
 }

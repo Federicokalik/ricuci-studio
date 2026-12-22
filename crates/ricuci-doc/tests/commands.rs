@@ -10,9 +10,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ricuci_doc::{
-    BlockKind, BlockPoint, Command, CommandError, CommandKind, Contour, ContourRole, DocSettings,
-    Document, FillParams, History, HoopSize, MirrorAxis, Node, NodeKind, Object, ObjectBody,
-    ObjectId, RunningParams, Shape, StitchKind, StitchSpec, Thread, TransformOp, Vec2,
+    BlockKind, BlockPoint, BuiltinFont, Command, CommandError, CommandKind, Contour, ContourRole,
+    DocSettings, Document, FillParams, FontRef, History, HoopSize, MirrorAxis, Node, NodeKind,
+    Object, ObjectBody, ObjectId, Placement, RunningParams, SatinFillParams, Shape, StitchKind,
+    StitchSpec, TextLayout, TextObject, TextSpec, TextStitch, Thread, TransformOp, Vec2,
 };
 
 fn corner(x: f64, y: f64) -> Node {
@@ -20,7 +21,7 @@ fn corner(x: f64, y: f64) -> Node {
 }
 
 /// A document with a filled rectangle, a filled ellipse, an open running
-/// line and an imported stitch block.
+/// line, an imported stitch block and a text.
 fn sample() -> Document {
     let shape = |id: u64, nodes: Vec<Node>, closed: bool, stitch: StitchSpec| Object {
         id: ObjectId(id),
@@ -99,8 +100,29 @@ fn sample() -> Document {
                 color_change_at: None,
             },
         },
+        Object {
+            id: ObjectId(4),
+            name: "Testo 1".into(),
+            thread: Some(Thread::rgb(0x0044_5566)),
+            body: ObjectBody::Text(TextObject {
+                spec: TextSpec {
+                    text: "Anna".into(),
+                    font: FontRef::Builtin(BuiltinFont::Caveat),
+                    height_mm: 12.0,
+                    spacing_mm: 0.1,
+                    kerning: true,
+                    layout: TextLayout::Line { curvature: 0.2 },
+                    tie_letters: true,
+                },
+                stitch: TextStitch::Satin(SatinFillParams::default()),
+                placement: Placement {
+                    origin: Vec2::new(3.0, -30.0),
+                    angle_deg: 15.0,
+                },
+            }),
+        },
     ];
-    doc.next_id = 4;
+    doc.next_id = 5;
     doc
 }
 
@@ -177,7 +199,13 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
             name: "Rettangolo".into(),
         },
         Command::Reorder {
-            order: vec![ObjectId(3), ObjectId(1), ObjectId(0), ObjectId(2)],
+            order: vec![
+                ObjectId(3),
+                ObjectId(1),
+                ObjectId(4),
+                ObjectId(0),
+                ObjectId(2),
+            ],
         },
         Command::SetHoop {
             hoop: HoopSize::new(130.0, 180.0),
@@ -217,6 +245,26 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
                 },
             ],
         },
+        Command::SetText {
+            id: ObjectId(4),
+            spec: TextSpec {
+                text: "Marco".into(),
+                font: FontRef::Builtin(BuiltinFont::BebasNeue),
+                height_mm: 18.0,
+                spacing_mm: 0.3,
+                kerning: false,
+                layout: TextLayout::Monogram,
+                tie_letters: false,
+            },
+            stitch: TextStitch::Fill(FillParams::default()),
+        },
+        Command::Transform {
+            ids: vec![ObjectId(0), ObjectId(4)],
+            op: TransformOp::Rotate {
+                center: Vec2::new(3.0, -2.0),
+                deg: 30.0,
+            },
+        },
         Command::Batch(vec![
             Command::Rename {
                 id: ObjectId(1),
@@ -245,6 +293,7 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
             | Command::SetKnockouts { .. }
             | Command::SetSettings { .. }
             | Command::SetBlockPoints { .. }
+            | Command::SetText { .. }
             | Command::Batch(_) => {}
         }
     }

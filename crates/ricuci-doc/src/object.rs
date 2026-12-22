@@ -3,12 +3,15 @@
 //! Objects of the document (ADR 0013): vector shapes with their stitch
 //! parameters, and stitch blocks imported from machine files. A fill shape
 //! can have more contours and holes linked to the objects above it
-//! (ADR 0017).
+//! (ADR 0017). A text is a live object with its font and parameters
+//! (ADR 0019); an appliqué is a stitch type of a closed shape (ADR 0020).
 //!
 //! Units: millimetres, `f64`, y pointing **up** (ADR 0006).
 
 use ricuci_geom::Vec2;
-use ricuci_stitch::{FillParams, RunningParams, SatinParams};
+use ricuci_stitch::{AppliqueParams, FillParams, RunningParams, SatinFillParams, SatinParams};
+use ricuci_text::catalog::SourceId;
+use ricuci_text::{BuiltinFont, FontDigest, TextLayout};
 
 use crate::machine::Thread;
 
@@ -58,6 +61,8 @@ pub enum ObjectBody {
         /// first block.
         color_change_at: Option<Vec2>,
     },
+    /// A text with its font and parameters (ADR 0019, point 7).
+    Text(TextObject),
 }
 
 impl Object {
@@ -70,7 +75,7 @@ impl Object {
             } => contours.iter().fold(shape.nodes.len(), |n, c| {
                 n.saturating_add(c.shape.nodes.len())
             }),
-            ObjectBody::StitchBlock { .. } => 0,
+            ObjectBody::StitchBlock { .. } | ObjectBody::Text(_) => 0,
         }
     }
 }
@@ -86,6 +91,89 @@ impl ObjectBody {
             knockouts: Vec::new(),
         }
     }
+}
+
+/// A text object (ADR 0019, point 7): the source of truth is the text with
+/// its font and parameters; outlines and stitches are derived.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextObject {
+    /// What is written and how.
+    pub spec: TextSpec,
+    /// How the letters are sewn.
+    pub stitch: TextStitch,
+    /// Where the layout frame goes in the design.
+    pub placement: Placement,
+}
+
+/// What a text object writes (ADR 0019, points 3–6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextSpec {
+    /// The text, at most [`ricuci_text::MAX_TEXT_CHARS`] characters.
+    pub text: String,
+    /// The font.
+    pub font: FontRef,
+    /// Capital height, mm.
+    pub height_mm: f64,
+    /// Space added after every letter, mm; may be negative.
+    pub spacing_mm: f64,
+    /// Pair kerning from the font.
+    pub kerning: bool,
+    /// Line (straight or arc) or monogram.
+    pub layout: TextLayout,
+    /// Tie and trim between two letters when the jump is longer than
+    /// [`crate::DocSettings::trim_jump_mm`] («Fissaggio tra le lettere»).
+    pub tie_letters: bool,
+}
+
+/// The font of a text, by reference: the `.ric` file never holds font bytes
+/// (ADR 0019, point 9).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FontRef {
+    /// A font shipped with the app.
+    Builtin(BuiltinFont),
+    /// A font downloaded from a library (ADR 0021).
+    Library {
+        /// The library.
+        source: SourceId,
+        /// Library key of the font ([`ricuci_text::catalog::CatalogEntry::key`]).
+        key: String,
+        /// Family name, shown when the font is missing.
+        family: String,
+        /// The URL it was downloaded from, with a commit or a version.
+        url: String,
+        /// SHA-256 of the file the document was made with.
+        digest: FontDigest,
+    },
+    /// A font from the user's computer.
+    Local {
+        /// Family name, shown when the font is missing.
+        family: String,
+        /// SHA-256 of the file.
+        digest: FontDigest,
+    },
+}
+
+/// How the letters of a text are sewn (ADR 0019, point 8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextStitch {
+    /// Satin with a direction per zone of each letter.
+    Satin(SatinFillParams),
+    /// Row fill of each letter.
+    Fill(FillParams),
+    /// Running stitch along every outline of each letter.
+    Running(RunningParams),
+}
+
+/// Where the layout frame of a text goes: the origin of the frame (the
+/// middle of the baseline) and a rotation around it. Moving, rotating and
+/// uniform scaling change this and the height; mirroring and free scaling
+/// are refused (ADR 0019, point 7).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    /// Design position of the frame origin, mm.
+    pub origin: Vec2,
+    /// Rotation, degrees, counter-clockwise.
+    pub angle_deg: f64,
 }
 
 /// One more contour of a fill shape (ADR 0017, point 1).
@@ -181,6 +269,9 @@ pub enum StitchSpec {
     Satin(SatinParams),
     /// Row fill of the closed path.
     Fill(FillParams),
+    /// Appliqué on the closed path: placement, stops, tack-down, border
+    /// (ADR 0020).
+    Applique(AppliqueParams),
 }
 
 /// The stitch type without parameters.
@@ -192,10 +283,13 @@ pub enum StitchKind {
     Satin,
     /// Row fill.
     Fill,
+    /// Appliqué (ADR 0020). Not in [`Self::ALL`]: the appliqué page sets it,
+    /// not the stitch-type menu.
+    Applique,
 }
 
 impl StitchKind {
-    /// Every kind, in the order of the interface.
+    /// The kinds of the stitch-type menu, in the order of the interface.
     pub const ALL: [Self; 3] = [Self::Running, Self::Satin, Self::Fill];
 }
 
@@ -244,6 +338,7 @@ impl StitchSpec {
             StitchKind::Running => Self::Running(RunningParams::default()),
             StitchKind::Satin => Self::Satin(SatinParams::default()),
             StitchKind::Fill => Self::Fill(FillParams::default()),
+            StitchKind::Applique => Self::Applique(AppliqueParams::default()),
         }
     }
 
@@ -254,13 +349,15 @@ impl StitchSpec {
             Self::Running(_) => StitchKind::Running,
             Self::Satin(_) => StitchKind::Satin,
             Self::Fill(_) => StitchKind::Fill,
+            Self::Applique(_) => StitchKind::Applique,
         }
     }
 
-    /// Whether the type suits a shape: a fill needs a closed shape.
+    /// Whether the type suits a shape: a fill and an appliqué need a closed
+    /// shape.
     #[must_use]
     pub const fn allowed_on(&self, closed: bool) -> bool {
-        closed || !matches!(self, Self::Fill(_))
+        closed || !matches!(self, Self::Fill(_) | Self::Applique(_))
     }
 
     /// The parameters with the density (satin, fill) or the stitch length
@@ -280,6 +377,10 @@ impl StitchSpec {
                 density: quality.density(),
                 ..p
             }),
+            Self::Applique(p) => Self::Applique(AppliqueParams {
+                density: quality.density(),
+                ..p
+            }),
         }
     }
 
@@ -291,6 +392,7 @@ impl StitchSpec {
             Self::Running(p) => p.pitch == q.running_pitch(),
             Self::Satin(p) => p.density == q.density(),
             Self::Fill(p) => p.density == q.density(),
+            Self::Applique(p) => p.density == q.density(),
         })
     }
 }

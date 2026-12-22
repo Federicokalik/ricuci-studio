@@ -12,8 +12,9 @@
 
 use ricuci_doc::check::{self, Detail, Issue, NoFix, Rule, Severity};
 use ricuci_doc::{
-    Command, Document, FillParams, HoopSize, Object, ObjectBody, ObjectId, RunningParams,
-    SatinParams, Shape, StitchCache, StitchSpec, Thread, Vec2,
+    BuiltinFont, Command, Document, FillParams, FontDigest, FontRef, HoopSize, Object, ObjectBody,
+    ObjectId, Placement, RunningParams, SatinFillParams, SatinParams, Shape, StitchCache,
+    StitchSpec, TextLayout, TextObject, TextSpec, TextStitch, Thread, Vec2,
 };
 
 fn object(id: u64, shape: Shape, stitch: StitchSpec, rgb: u32) -> Object {
@@ -22,6 +23,34 @@ fn object(id: u64, shape: Shape, stitch: StitchSpec, rgb: u32) -> Object {
         name: format!("o{id}"),
         thread: Some(Thread::rgb(rgb)),
         body: ObjectBody::shape(shape, stitch),
+    }
+}
+
+fn bebas() -> FontRef {
+    FontRef::Builtin(BuiltinFont::BebasNeue)
+}
+
+fn text(text: &str, font: FontRef, height_mm: f64) -> Object {
+    Object {
+        id: ObjectId(0),
+        name: "Testo".into(),
+        thread: Some(Thread::rgb(0x0011_2233)),
+        body: ObjectBody::Text(TextObject {
+            spec: TextSpec {
+                text: text.into(),
+                font,
+                height_mm,
+                spacing_mm: 0.0,
+                kerning: true,
+                layout: TextLayout::Line { curvature: 0.0 },
+                tie_letters: true,
+            },
+            stitch: TextStitch::Satin(SatinFillParams::default()),
+            placement: Placement {
+                origin: Vec2::ZERO,
+                angle_deg: 0.0,
+            },
+        }),
     }
 }
 
@@ -181,6 +210,28 @@ fn case(rule: Rule) -> (Document, Document) {
             };
             (block(false), block(true))
         }
+        // Bebas Neue has a minimum height of 6 mm and no «漢».
+        Rule::SmallText => (
+            doc_of(vec![text("Anna", bebas(), 4.0)]),
+            doc_of(vec![text("Anna", bebas(), 8.0)]),
+        ),
+        Rule::MissingFont => {
+            let library = FontRef::Library {
+                source: ricuci_text::catalog::SourceId::GoogleFonts,
+                key: "ofl/lobster".into(),
+                family: "Lobster".into(),
+                url: "https://example.org/Lobster.ttf".into(),
+                digest: FontDigest([7; 32]),
+            };
+            (
+                doc_of(vec![text("Anna", library, 18.0)]),
+                doc_of(vec![text("Anna", bebas(), 18.0)]),
+            )
+        }
+        Rule::MissingGlyphs => (
+            doc_of(vec![text("A漢B漢", bebas(), 18.0)]),
+            doc_of(vec![text("AB", bebas(), 18.0)]),
+        ),
         Rule::Unfinished => {
             // Checked with `SMALL_BUDGET`: two fills that overlap need a
             // test of their covers, two apart need none.
@@ -301,10 +352,54 @@ fn unfinished() {
     );
 }
 
+/// DoD of the P7: the warning appears under the minimum height, and its
+/// correction brings the text to the minimum.
+#[test]
+fn small_text() {
+    assert_rule(Rule::SmallText);
+    let (positive, _) = case(Rule::SmallText);
+    let found = of_rule(&positive, Rule::SmallText);
+    assert_eq!(found[0].severity, Severity::Warning);
+    assert_eq!(
+        found[0].detail,
+        Detail::SmallText {
+            height_mm: 4.0,
+            min_mm: 6.0
+        }
+    );
+}
+
+#[test]
+fn missing_font() {
+    assert_rule(Rule::MissingFont);
+    let (positive, _) = case(Rule::MissingFont);
+    // One issue only: the object without stitches is not reported twice.
+    let found = issues(&positive);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].severity, Severity::Error);
+    assert_eq!(found[0].no_fix, Some(NoFix::FontMissing));
+    assert_eq!(
+        found[0].detail,
+        Detail::MissingFont {
+            family: "Lobster".into()
+        }
+    );
+}
+
+#[test]
+fn missing_glyphs() {
+    assert_rule(Rule::MissingGlyphs);
+    let (positive, _) = case(Rule::MissingGlyphs);
+    let found = of_rule(&positive, Rule::MissingGlyphs);
+    assert_eq!(found[0].severity, Severity::Warning);
+    assert_eq!(found[0].no_fix, Some(NoFix::GlyphsMissing));
+    assert_eq!(found[0].detail, Detail::MissingGlyphs { chars: vec!['漢'] });
+}
+
 /// Every rule has its case: the list of tests above covers [`Rule::ALL`].
 #[test]
 fn every_rule_has_a_test() {
-    assert_eq!(Rule::ALL.len(), 8);
+    assert_eq!(Rule::ALL.len(), 11);
 }
 
 /// «Correggi tutto» is one step and leaves no fixable issue of the W0 rules.

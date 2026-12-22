@@ -31,8 +31,9 @@ Lo stesso codice gira in due modi (ADR 0003):
 | `ricuci-geom` | `crates/ricuci-geom/` | `Vec2`, polilinee, Bézier, appiattimento, offset, intersezioni; poi booleane (P6) | solo `std` |
 | `ricuci-stitch` | `crates/ricuci-stitch/` | Filza, colonna satin, riempimento, fermature, travel, quantizzazione (`spec/DIRETTIVE-MOTORE.md`) | `ricuci-geom`, solo `std` |
 | `ricuci-formats` | `crates/ricuci-formats/` | Lettura e scrittura dei formati macchina, PES v11 compreso | `ricuci-doc` (tipi del disegno) |
-| `ricuci-doc` | `crates/ricuci-doc/` | Modello del documento: oggetti, parametri, fili, telaio; comandi con Annulla; generazione dei punti | `ricuci-geom`, `ricuci-stitch` |
-| `ricuci-app` | `crates/ricuci-app/` | Interfaccia: telaio, strumenti, pannelli, viste, i18n, impostazioni | tutti i crate core, egui, eframe, rfd |
+| `ricuci-text` | `crates/ricuci-text/` | Font come dati non fidati (6 inclusi OFL), contorni dei glifi, crenatura, riga, arco e monogramma; elenchi delle librerie di font e impronte (P7) | `ricuci-geom`, `skrifa`, `sha1`, `sha2`, `serde_json` |
+| `ricuci-doc` | `crates/ricuci-doc/` | Modello del documento: oggetti, parametri, fili, telaio; comandi con Annulla; generazione dei punti | `ricuci-geom`, `ricuci-stitch`, `ricuci-text` |
+| `ricuci-app` | `crates/ricuci-app/` | Interfaccia: telaio, strumenti, pannelli, viste, i18n, impostazioni; unico crate che fa rete (font online, ADR 0021) | tutti i crate core, egui, eframe, rfd, ureq (desktop) |
 | `xtask` | `xtask/` | Gate, build wasm, smoke, rigenerazione dei golden, controllo della stanza pulita | solo strumenti di sviluppo |
 
 ## Versioni (ADR 0009)
@@ -245,6 +246,42 @@ ADR 0004).
   segnali numerati sul telaio, semaforo nella barra di stato, mappa densità
   (`src/panels/check.rs`, `src/density.rs`); avvisi di foro e unione con
   «Annulla»; Nodi sui contorni; Unisci e Sottrai.
+
+## Lettering, appliqué e rete (P7)
+
+- **Testo** (`crates/ricuci-text`, ADR 0019):
+  - font letti con `skrifa`, come dati non fidati: al massimo 10 MB, limiti
+    su glifi, punti e composti, DICT dei CFF al massimo 1 KiB; un lavoro a
+    budget (`work.rs`) per ogni impaginazione; errori, mai panic;
+  - altezza misurata sulla «H» (cima del contorno), crenatura dalle coppie
+    di GPOS o `kern`, arco con le lettere ruotate sulla tangente, monogramma
+    con l'iniziale centrale 1,4 volte più alta;
+  - glifi mancanti saltati e segnalati; nessun font di ripiego.
+- **Testo nel documento** (`crates/ricuci-doc/src/text.rs`,
+  `fonts.rs`): `ObjectBody::Text` con il font per riferimento (incluso,
+  scaricato con URL e SHA-256, locale con SHA-256), mai i byte nel `.ric`;
+  `FontLibrary` dentro `StitchCache`; lettere che si toccano unite prima
+  delle zone; «Converti in forme»; regole del controllo per testo piccolo,
+  font mancante e lettere mancanti; al massimo 1000 testi e 40 000 lettere
+  per documento.
+- **Motore** (`crates/ricuci-stitch`): `satin_fill` (satin per zone, con la
+  direzione scelta per zona), `blanket` (festone), `applique` (posa,
+  imbastitura, bordo, con `Kind::Stop`).
+- **Appliqué nel documento** (`crates/ricuci-doc/src/applique.rs`, ADR 0020):
+  un tipo di punto delle forme chiuse; soste accese = `Command::Stop`, spente
+  = cambio colore verso lo stesso filo; forma di taglio in SVG (`cut_svg`).
+- **Rete** (`crates/ricuci-app/src/fonts_online/`, ADR 0021):
+  - solo su clic, dopo il consenso per libreria (Google Fonts, Fontsource);
+  - client nostro: `ureq` e `rustls` sul desktop, `fetch` nel browser;
+    solo HTTPS, solo gli host della libreria, nessun reindirizzamento,
+    niente cookie né Referer, una scadenza di 30 s, al massimo 10 MB;
+  - indirizzi dei file ricostruiti dall'elenco (`catalog::library_file`),
+    impronta controllata prima di leggere il font;
+  - cache per impronta: cartella dati dell'app sul desktop, IndexedDB nel
+    browser; «I miei caratteri» si caricano alla pagina Lettering.
+- **App**: pagine a schermo intero `pages/lettering.rs` (tasto T) e
+  `pages/applique.rs` (tasto P); cornici del monogramma adattate alle
+  lettere; anteprime in una mesh assottigliata, ricostruita a ogni modifica.
 
 ## Flusso di un oggetto
 
