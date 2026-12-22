@@ -17,7 +17,7 @@
 //! - Quote = pieces × time per piece × hourly cost.
 //! - Pure functions: no clock, no rounding beyond `f64`.
 
-use crate::machine::{MachineDesign, Thread};
+use crate::machine::{Command, MachineDesign, Record, Thread};
 
 /// Speeds and fixed times of a machine.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,25 +118,127 @@ pub struct Quote {
 }
 
 /// Counts and lengths of `design` (module rules).
+///
+/// The first block starts with the design and every colour change opens one;
+/// `End` records count for nothing. A stitch without a previous record, or
+/// with a coordinate that is not finite, has no length. The longest stitch
+/// looks only at stitches that follow a stitch or a jump.
 #[must_use]
 pub fn stats(design: &MachineDesign, thread: &ThreadUse) -> DesignStats {
-    // W0 placeholder of the P8 contracts: slice M writes the body.
-    let _ = (design, thread);
-    DesignStats::default()
+    let mut out = DesignStats::default();
+    let mut block = BlockStats::default();
+    let mut previous: Option<Record> = None;
+    for &record in &design.records {
+        match record.command {
+            Command::End => continue,
+            Command::Stitch => {
+                block.stitches += 1;
+                if let Some(from) = previous {
+                    let length = distance_mm(from, record);
+                    block.length_mm += length;
+                    if matches!(from.command, Command::Stitch | Command::Jump) {
+                        out.longest_stitch_mm = out.longest_stitch_mm.max(length);
+                    }
+                }
+            }
+            Command::Jump => out.jumps += 1,
+            Command::Trim => out.trims += 1,
+            Command::Stop => out.stops += 1,
+            Command::ColorChange => {
+                out.color_changes += 1;
+                close_block(&mut out, std::mem::take(&mut block), design, thread);
+            }
+        }
+        previous = Some(record);
+    }
+    if previous.is_none() {
+        return out;
+    }
+    close_block(&mut out, block, design, thread);
+    let extents = design.extents();
+    out.size_mm = [
+        non_negative(extents.width() / UNITS_PER_MM),
+        non_negative(extents.height() / UNITS_PER_MM),
+    ];
+    out
+}
+
+/// Machine units (0.1 mm) in one mm.
+const UNITS_PER_MM: f64 = 10.0;
+/// Millimetres in one metre.
+const MM_PER_M: f64 = 1000.0;
+const SECONDS_PER_MINUTE: f64 = 60.0;
+const SECONDS_PER_HOUR: f64 = 3600.0;
+
+/// Distance between two records, mm; 0 when it is not finite.
+fn distance_mm(a: Record, b: Record) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    non_negative((dx * dx + dy * dy).sqrt() / UNITS_PER_MM)
+}
+
+/// Adds a finished block to the totals, with its thread.
+fn close_block(
+    out: &mut DesignStats,
+    mut block: BlockStats,
+    design: &MachineDesign,
+    thread: &ThreadUse,
+) {
+    block.thread = design.threads.get(out.blocks.len()).cloned();
+    block.top_thread_m = (block.length_mm * thread.top_factor
+        + block.stitches as f64 * thread.top_per_stitch_mm)
+        / MM_PER_M;
+    block.bobbin_m = block.length_mm * thread.bobbin_factor / MM_PER_M;
+    out.stitches += block.stitches;
+    out.top_thread_m += block.top_thread_m;
+    out.bobbin_m += block.bobbin_m;
+    out.blocks.push(block);
+}
+
+/// `value`, or 0 when it is negative or not finite.
+fn non_negative(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
 }
 
 /// Sewing time of a design with these counts, s.
+///
+/// A rate that is negative or not finite counts as 0, and so does the sewing
+/// part when the speed is 0: the result is never NaN.
 #[must_use]
 pub fn sew_time_s(stats: &DesignStats, rates: &Rates) -> f64 {
-    // W0 placeholder of the P8 contracts: slice M writes the body.
-    let _ = (stats, rates);
-    0.0
+    let speed = non_negative(rates.stitches_per_minute);
+    let sewing = if speed > 0.0 {
+        stats.stitches as f64 * SECONDS_PER_MINUTE / speed
+    } else {
+        0.0
+    };
+    non_negative(
+        sewing
+            + stats.color_changes as f64 * non_negative(rates.color_change_s)
+            + stats.trims as f64 * non_negative(rates.trim_s)
+            + stats.stops as f64 * non_negative(rates.stop_s),
+    )
 }
 
 /// A quote for `pieces` pieces at `hourly_cost` per hour of machine.
+///
+/// Without pieces every field is 0; a cost that is negative or not finite
+/// counts as 0.
 #[must_use]
 pub fn quote(stats: &DesignStats, rates: &Rates, pieces: u32, hourly_cost: f64) -> Quote {
-    // W0 placeholder of the P8 contracts: slice M writes the body.
-    let _ = (stats, rates, pieces, hourly_cost);
-    Quote::default()
+    if pieces == 0 {
+        return Quote::default();
+    }
+    let per_piece_s = sew_time_s(stats, rates);
+    let total_s = non_negative(per_piece_s * f64::from(pieces));
+    let hourly_cost = non_negative(hourly_cost);
+    Quote {
+        per_piece_s,
+        per_piece_cost: non_negative(per_piece_s * hourly_cost / SECONDS_PER_HOUR),
+        total_s,
+        total_cost: non_negative(total_s * hourly_cost / SECONDS_PER_HOUR),
+    }
 }
