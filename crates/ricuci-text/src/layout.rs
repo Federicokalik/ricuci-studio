@@ -36,7 +36,8 @@ pub struct LayoutSpec {
     /// The text; at most [`crate::MAX_TEXT_CHARS`] characters. A monogram
     /// uses the first three characters that are not white space.
     pub text: String,
-    /// Capital height, mm (OS/2 `sCapHeight`, otherwise the height of «H»).
+    /// Capital height, mm: the top of the outline of «H» above the baseline
+    /// (without «H», OS/2 `sCapHeight`; without it, 0.7 em). ADR 0019, point 4.
     pub height_mm: f64,
     /// Space added after every glyph, mm; may be negative.
     pub spacing_mm: f64,
