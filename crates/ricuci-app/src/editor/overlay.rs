@@ -215,8 +215,52 @@ pub fn paint(
                     paint_solid(painter, points, Stroke::new(1.0, p.ink3));
                 }
             }
-            // P7 slice L: outline and hover of a text.
-            ObjectBody::Text(_) => {}
+            // The outline of a text: its glyph rings, in the design.
+            ObjectBody::Text(_) => {
+                let needed = error || selected || hovered || view == ViewMode::Outlines;
+                if needed {
+                    let rings: Vec<Vec<Pos2>> = editor
+                        .text_rings(object.id)
+                        .into_iter()
+                        .filter_map(|ring| {
+                            let mut points: Vec<Pos2> = ring
+                                .into_iter()
+                                .map(|point| to_screen(camera, viewport, point))
+                                .collect();
+                            if let (Some(first), Some(last)) =
+                                (points.first().copied(), points.last().copied())
+                                && points.len() >= 2
+                                && first != last
+                            {
+                                points.push(first);
+                            }
+                            (points.len() >= 2).then_some(points)
+                        })
+                        .collect();
+                    if error {
+                        for ring in &rings {
+                            paint_dashed(painter, ring, Stroke::new(1.6, p.err), 6.0, 3.0);
+                        }
+                    } else if view == ViewMode::Outlines {
+                        for ring in &rings {
+                            paint_solid(
+                                painter,
+                                ring,
+                                Stroke::new(1.4, object_color(index, object)),
+                            );
+                        }
+                    }
+                    if selected {
+                        for ring in &rings {
+                            paint_solid(painter, ring, Stroke::new(1.6, p.acc));
+                        }
+                    } else if hovered {
+                        for ring in &rings {
+                            paint_solid(painter, ring, Stroke::new(1.0, p.ink3));
+                        }
+                    }
+                }
+            }
             ObjectBody::StitchBlock { .. } => {
                 if (selected || hovered)
                     && let Some(bounds) = object.bounds()
