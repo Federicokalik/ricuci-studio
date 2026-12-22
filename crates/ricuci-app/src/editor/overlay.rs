@@ -29,8 +29,7 @@ use ricuci_doc::{ContourRole, Object, ObjectBody, ObjectId, Shape, TextObject, V
 use crate::camera::Camera;
 use crate::editor::tools::{
     FIRST_NODE_NEAR_PT, HANDLE_DOT_PT, HANDLE_SIZE_PT, Handle, NODE_DOT_PT, ToolState,
-    bounds_screen_rect, handle_positions, scale_handles_allowed, selection_bounds, single_shape,
-    to_screen, tolerance_mm,
+    bounds_screen_rect, handle_positions, selection_bounds, single_shape, to_screen, tolerance_mm,
 };
 use crate::editor::{Editor, NodeRef, Tool};
 use crate::format;
@@ -610,7 +609,14 @@ pub fn paint(
             painter.line_segment([top, rotation], Stroke::new(1.0, p.acc));
             painter.circle(rotation, 4.5, p.panel_solid, Stroke::new(1.4, p.acc));
         }
-        if scale_handles_allowed(editor) {
+        // As `scale_handles_allowed`, without a search for each object.
+        let scalable = editor
+            .document()
+            .objects
+            .iter()
+            .filter(|object| selected_ids.contains(&object.id))
+            .all(|object| matches!(object.body, ObjectBody::Shape { .. }));
+        if scalable {
             for (handle, pos) in positions {
                 if handle == Handle::Rotation {
                     continue;

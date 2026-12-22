@@ -28,7 +28,7 @@ pub mod select;
 pub mod tools;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,7 +37,7 @@ use ricuci_doc::check::{self, Issue};
 use ricuci_doc::density::DensityGrid;
 use ricuci_doc::{
     Bounds, Command, CommandError, CommandKind, DocSettings, Document, History, MachineOutput,
-    Object, ObjectId, StitchCache, StitchError, Thread, Vec2,
+    Object, ObjectBody, ObjectId, StitchCache, StitchError, Thread, Vec2,
 };
 use ricuci_formats::Format;
 
@@ -206,6 +206,17 @@ pub struct Editor {
     optimal_order: Option<(u64, Arc<Vec<ObjectId>>)>,
     /// Outlines the overlay draws, ready in the design.
     outlines: RefCell<overlay::OutlineCache>,
+    /// The box of the selection, which the overlay, the tools and the
+    /// properties ask for at every frame.
+    selection_box: RefCell<Option<SelectionBox>>,
+}
+
+/// The box of the objects `ids` in the document of `generation`.
+#[derive(Debug)]
+struct SelectionBox {
+    generation: u64,
+    ids: Vec<ObjectId>,
+    bounds: Option<Bounds>,
 }
 
 impl Default for Editor {
@@ -253,6 +264,7 @@ impl Editor {
             density: None,
             optimal_order: None,
             outlines: RefCell::default(),
+            selection_box: RefCell::default(),
         };
         editor.refresh();
         editor
@@ -471,7 +483,7 @@ impl Editor {
             object,
             tolerance,
             (!self.stale).then_some(self.generation),
-            || self.bounds_of(&[object.id]).is_some(),
+            || self.doc.bounds_of_with(&self.cache, &[object.id]).is_some(),
             || self.cache.text_rings(object),
         )
     }
@@ -491,10 +503,47 @@ impl Editor {
     }
 
     /// The box of the objects `ids`, texts included
-    /// ([`Document::bounds_of_with`]).
+    /// ([`Document::bounds_of_with`]). The box of the selection is computed
+    /// once per generation; while the document is ahead of its generation (a
+    /// gesture before the refresh) it is computed at each call.
     #[must_use]
     pub fn bounds_of(&self, ids: &[ObjectId]) -> Option<Bounds> {
-        self.doc.bounds_of_with(&self.cache, ids)
+        if self.stale || ids != self.selection {
+            return self.compute_bounds(ids);
+        }
+        let mut kept = self.selection_box.borrow_mut();
+        if let Some(kept) = kept.as_ref()
+            && kept.generation == self.generation
+            && kept.ids == ids
+        {
+            return kept.bounds;
+        }
+        let bounds = self.compute_bounds(ids);
+        *kept = Some(SelectionBox {
+            generation: self.generation,
+            ids: ids.to_vec(),
+            bounds,
+        });
+        bounds
+    }
+
+    /// The box of `ids`, with one pass over the document: a search of the
+    /// document for each of many objects would be quadratic.
+    fn compute_bounds(&self, ids: &[ObjectId]) -> Option<Bounds> {
+        if ids.len() < 8 {
+            return self.doc.bounds_of_with(&self.cache, ids);
+        }
+        let wanted: HashSet<ObjectId> = ids.iter().copied().collect();
+        self.doc
+            .objects
+            .iter()
+            .filter(|object| wanted.contains(&object.id))
+            .filter_map(|object| match object.body {
+                // Only the stitch cache knows the letters.
+                ObjectBody::Text(_) => self.doc.bounds_of_with(&self.cache, &[object.id]),
+                _ => object.bounds(),
+            })
+            .reduce(Bounds::union)
     }
 
     /// The fonts the texts of the document can use (ADR 0019, point 10).
@@ -820,6 +869,98 @@ mod tests {
         editor.set_settings(settings).unwrap();
         assert!(!editor.document().settings.auto_holes);
         assert!(editor.density().counts.is_empty() || editor.density().cell_mm > 0.0);
+    }
+
+    /// An editor with `count` squares of 2 mm in a row, one each 3 mm.
+    fn squares(count: usize) -> (Editor, Vec<ObjectId>) {
+        use ricuci_doc::{Shape, StitchKind, StitchSpec};
+        let mut editor = Editor::new();
+        let ids = editor.document().new_ids(count);
+        let objects = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let x = i as f64 * 3.0;
+                Object {
+                    id,
+                    name: format!("q{i}"),
+                    thread: None,
+                    body: ObjectBody::shape(
+                        Shape::rect(Vec2::new(x, 0.0), Vec2::new(x + 2.0, 2.0)),
+                        StitchSpec::default_for(StitchKind::Running),
+                    ),
+                }
+            })
+            .collect();
+        editor
+            .execute(Command::AddObjects { index: 0, objects })
+            .unwrap();
+        editor.refresh();
+        (editor, ids)
+    }
+
+    #[test]
+    fn the_box_of_the_selection_is_computed_once_per_generation() {
+        let (mut editor, ids) = squares(12);
+        editor.set_selection(ids.clone());
+        let expected = editor.document().bounds_of(&ids);
+        assert!(expected.is_some());
+        assert_eq!(editor.bounds_of(&ids), expected);
+
+        // A mark in the kept box: the next calls give it back, so they do not
+        // compute.
+        let mark = Some(Bounds {
+            min: Vec2::new(-1.0, -1.0),
+            max: Vec2::new(1.0, 1.0),
+        });
+        editor.selection_box.borrow_mut().as_mut().unwrap().bounds = mark;
+        assert_eq!(editor.bounds_of(&ids), mark);
+        assert!(!editor.refresh());
+        assert_eq!(editor.bounds_of(editor.selection()), mark);
+        // Other objects do not take its place.
+        let few = [ids[2], ids[3]];
+        assert_eq!(editor.bounds_of(&few), editor.document().bounds_of(&few));
+        assert_eq!(editor.bounds_of(&ids), mark);
+
+        // Another selection, then another generation: computed again.
+        editor.set_selection(ids[..10].to_vec());
+        let ten = editor.document().bounds_of(&ids[..10]);
+        assert_eq!(editor.bounds_of(&ids[..10]), ten);
+        editor.set_selection(ids.clone());
+        assert_eq!(editor.bounds_of(&ids), expected);
+        editor.selection_box.borrow_mut().as_mut().unwrap().bounds = mark;
+        editor
+            .execute(Command::RemoveObjects { ids: vec![ids[11]] })
+            .unwrap();
+        editor.refresh();
+        assert_eq!(editor.bounds_of(editor.selection()), {
+            editor.document().bounds_of(&ids[..11])
+        });
+    }
+
+    #[test]
+    fn the_box_of_the_selection_follows_a_gesture() {
+        use ricuci_doc::TransformOp;
+        let (mut editor, ids) = squares(9);
+        editor.set_selection(ids.clone());
+        let before = editor.bounds_of(&ids).unwrap();
+        for step in 1..4 {
+            let delta = Vec2::new(f64::from(step) * 5.0, 1.0);
+            editor
+                .preview(Command::Transform {
+                    ids: ids.clone(),
+                    op: TransformOp::Translate(delta),
+                })
+                .unwrap();
+            // Before the refresh of the frame and after it.
+            assert_eq!(editor.bounds_of(&ids).unwrap().min, before.min + delta);
+            editor.refresh();
+            assert_eq!(editor.bounds_of(&ids).unwrap().min, before.min + delta);
+        }
+        editor.cancel();
+        assert_eq!(editor.bounds_of(&ids), Some(before));
+        editor.refresh();
+        assert_eq!(editor.bounds_of(&ids), Some(before));
     }
 
     #[test]
