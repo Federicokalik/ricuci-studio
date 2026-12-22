@@ -203,7 +203,7 @@ fn long_texts_in_satin() {
     let _serial = serial();
     session(
         "200 texts of 200 letters",
-        texts(sized(200, 4), 200, satin()),
+        texts(sized(200, 3), sized(200, 20), satin()),
         StitchCache::new(),
         3000,
     );
@@ -216,7 +216,7 @@ fn many_texts_in_outline() {
     for (label, stitch) in [("outline", outline()), ("satin", satin())] {
         session(
             &format!("1000 texts, {label}"),
-            texts(sized(1000, 20), 40, stitch),
+            texts(sized(1000, 6), sized(40, 8), stitch),
             StitchCache::new(),
             3000,
         );
@@ -228,7 +228,7 @@ fn many_texts_in_outline() {
 #[test]
 fn overlapping_texts_over_heavy_fills() {
     let _serial = serial();
-    let mut doc = texts(sized(200, 4), 200, satin());
+    let mut doc = texts(sized(200, 3), sized(200, 12), satin());
     for object in &mut doc.objects {
         if let ObjectBody::Text(text) = &mut object.body {
             text.placement.origin.y = (object.id.0 % 7) as f64;
