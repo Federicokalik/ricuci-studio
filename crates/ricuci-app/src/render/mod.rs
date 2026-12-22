@@ -35,12 +35,19 @@ use eframe::egui_wgpu::wgpu::{
     VertexStepMode,
 };
 use eframe::egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
+use ricuci_doc::Fabric;
 
 use crate::camera::Camera;
 use crate::mesh::{self, SegmentInstance, StitchMesh};
 use crate::view::ViewMode;
 
+pub mod fabric;
 pub(crate) mod glass;
+
+pub use fabric::{
+    FABRIC_GRID_GAIN, FABRIC_UNIFORM_BYTES, FabricUniforms, fabric_color, fabric_id,
+    fabric_uniforms,
+};
 
 /// Size of the uniform block on both sides, in bytes.
 const UNIFORM_BYTES: usize = 64;
@@ -129,6 +136,22 @@ pub struct GlassBackdrop {
     pub line: Color32,
     /// Coarse grid lines (every 10 mm).
     pub line2: Color32,
+    /// Procedural fabric under the field, when the view shows one.
+    pub fabric: Option<Fabric>,
+}
+
+/// The fabric layer requested for the Realistica view: the fabric, the hoop
+/// field it fills and the colours of the grid drawn above it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabricLayer {
+    /// Fabric chosen.
+    pub fabric: Fabric,
+    /// Width and height of the hoop field, mm, centred on the origin.
+    pub hoop_mm: [f32; 2],
+    /// Fine grid lines (every 2.5 mm).
+    pub line: Color32,
+    /// Coarse grid lines (every 10 mm).
+    pub line2: Color32,
 }
 
 /// Per-frame options of the stitch callback besides the view and the camera.
@@ -140,6 +163,9 @@ pub struct FrameOptions {
     /// The Trama playhead: instances from this index on are drawn faded.
     /// `None` draws every instance sewn.
     pub playhead: Option<u32>,
+    /// The fabric under the stitches in the Realistica view; `None` keeps the
+    /// plain field with no extra pass.
+    pub fabric: Option<FabricLayer>,
 }
 
 /// A paint callback that draws one design's mesh in the current view.
@@ -156,8 +182,11 @@ pub struct StitchCallback {
     viewport_origin_pt: [f32; 2],
     /// Pixels per point of the screen, sanitised.
     pixels_per_point: f32,
-    /// Glass backdrop and playhead.
+    /// Glass backdrop, playhead and fabric.
     options: FrameOptions,
+    /// Uniforms of the fabric pass: `Some` only in the Realistica view with a
+    /// fabric chosen.
+    fabric: Option<FabricUniforms>,
 }
 
 impl StitchCallback {
@@ -205,6 +234,22 @@ impl StitchCallback {
             ],
         };
         let instances = u32::try_from(mesh.instances.len()).unwrap_or(u32::MAX);
+        let fabric = if view == ViewMode::Realistic {
+            options.fabric.map(|layer| {
+                fabric::fabric_uniforms(
+                    layer.fabric,
+                    [viewport.width(), viewport.height()],
+                    [camera.center().x, camera.center().y],
+                    camera.points_per_mm(),
+                    1.0 / ppp,
+                    layer.hoop_mm,
+                    layer.line,
+                    layer.line2,
+                )
+            })
+        } else {
+            None
+        };
         Self {
             generation,
             mesh,
@@ -213,7 +258,26 @@ impl StitchCallback {
             viewport_origin_pt: [viewport.min.x, viewport.min.y],
             pixels_per_point: ppp,
             options: *options,
+            fabric,
         }
+    }
+
+    /// Number of stitch instances the callback draws.
+    #[must_use]
+    pub fn instance_count(&self) -> u32 {
+        self.instances
+    }
+
+    /// Bytes of the stitch uniform written every frame.
+    #[must_use]
+    pub fn uniform_bytes(&self) -> Vec<u8> {
+        self.uniforms.to_bytes()
+    }
+
+    /// Uniforms of the fabric pass; `None` when no fabric is drawn.
+    #[must_use]
+    pub fn fabric_uniforms(&self) -> Option<FabricUniforms> {
+        self.fabric
     }
 }
 
@@ -223,8 +287,13 @@ struct StitchResources {
     /// The same stitches into the half-resolution glass texture (gamma
     /// values, no sRGB conversion).
     pipeline_glass: wgpu::RenderPipeline,
+    /// The procedural fabric under the stitches of the Realistica view.
+    fabric_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// Uniform and bind group of the fabric pass.
+    fabric_uniform: wgpu::Buffer,
+    fabric_bind_group: wgpu::BindGroup,
     /// Uniform and bind group of the stitches into the glass texture.
     glass_stitch_uniform: wgpu::Buffer,
     glass_stitch_bind_group: wgpu::BindGroup,
@@ -254,8 +323,11 @@ pub fn install(render: &RenderState) {
 
     let limits = device.limits();
     let uniform_size = UNIFORM_BYTES as u64;
+    let fabric_uniform_size = fabric::FABRIC_UNIFORM_BYTES as u64;
     if uniform_size > limits.max_buffer_size
         || uniform_size > limits.max_uniform_buffer_binding_size
+        || fabric_uniform_size > limits.max_buffer_size
+        || fabric_uniform_size > limits.max_uniform_buffer_binding_size
     {
         log::warn!("stitch uniform of {uniform_size} bytes exceeds the device limits; not drawn");
         return;
@@ -312,6 +384,32 @@ pub fn install(render: &RenderState) {
         }],
     });
 
+    let fabric_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ricuci_fabric_uniform"),
+        size: fabric_uniform_size,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let fabric_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ricuci_fabric_bind_group"),
+        layout: &bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: fabric_uniform.as_entire_binding(),
+        }],
+    });
+
+    let fabric_source = format!(
+        "{}\n{}",
+        include_str!("fabric.wgsl"),
+        include_str!("fabric_pass.wgsl")
+    );
+    let fabric_shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("ricuci_fabric"),
+        source: ShaderSource::Wgsl(Cow::Owned(fabric_source)),
+    });
+
     let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("ricuci_stitches_pipeline_layout"),
         bind_group_layouts: &[Some(&bind_group_layout)],
@@ -347,6 +445,45 @@ pub fn install(render: &RenderState) {
     } else {
         "fs_main_gamma_framebuffer"
     };
+    let fabric_fragment_entry = if target_format.is_srgb() {
+        "fs_fabric_linear_framebuffer"
+    } else {
+        "fs_fabric_gamma_framebuffer"
+    };
+
+    let fabric_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("ricuci_fabric_pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: VertexState {
+            module: &fabric_shader,
+            entry_point: Some("vs_fabric"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..PrimitiveState::default()
+        },
+        depth_stencil: None,
+        multisample: MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &fabric_shader,
+            entry_point: Some(fabric_fragment_entry),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format: target_format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
 
     let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("ricuci_stitches_pipeline"),
@@ -422,8 +559,11 @@ pub fn install(render: &RenderState) {
     let resources = StitchResources {
         pipeline,
         pipeline_glass,
+        fabric_pipeline,
         uniform_buffer,
         bind_group,
+        fabric_uniform,
+        fabric_bind_group,
         glass_stitch_uniform,
         glass_stitch_bind_group,
         glass,
@@ -478,6 +618,10 @@ impl CallbackTrait for StitchCallback {
 
         queue.write_buffer(&resources.uniform_buffer, 0, &self.uniforms.to_bytes());
 
+        if let Some(fabric) = self.fabric {
+            queue.write_buffer(&resources.fabric_uniform, 0, &fabric.to_bytes());
+        }
+
         if let Some(backdrop) = self.options.glass {
             let mut glass_uniforms = self.uniforms;
             // One half-resolution pixel spans two physical pixels, so the
@@ -522,6 +666,11 @@ impl CallbackTrait for StitchCallback {
         let Some(resources) = callback_resources.get::<StitchResources>() else {
             return;
         };
+        if self.fabric.is_some() {
+            render_pass.set_pipeline(&resources.fabric_pipeline);
+            render_pass.set_bind_group(0, &resources.fabric_bind_group, &[]);
+            render_pass.draw(0..fabric::FABRIC_VERTICES, 0..1);
+        }
         let Some(buffer) = resources.instance_buffer.as_ref() else {
             return;
         };
@@ -614,9 +763,69 @@ mod tests {
             &FrameOptions {
                 glass: None,
                 playhead: Some(7),
+                fabric: None,
             },
         );
         assert_eq!(some.uniforms.mode[0], ViewMode::Outlines.shader_mode());
         assert_eq!(some.uniforms.mode[1], 7);
+    }
+
+    #[test]
+    fn without_a_fabric_the_callback_is_the_plain_one() {
+        let mut mesh = StitchMesh::default();
+        mesh.instances.push(SegmentInstance {
+            a: [0.0, 0.0],
+            b: [10.0, 5.0],
+            rgba: [255, 0, 0, 255],
+            kind: crate::mesh::SegmentKind::Stitch,
+            vector: false,
+        });
+        let mesh = Arc::new(mesh);
+        let camera = Camera::new();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 80.0));
+        let layer = FabricLayer {
+            fabric: Fabric::Denim,
+            hoop_mm: [100.0, 100.0],
+            line: Color32::TRANSPARENT,
+            line2: Color32::TRANSPARENT,
+        };
+        let with_fabric = FrameOptions {
+            fabric: Some(layer),
+            ..FrameOptions::default()
+        };
+        // Without a fabric the callback is the plain one in every view, and
+        // with a fabric the stitch instances and their uniform stay the same:
+        // only the Realistica view draws the fabric pass.
+        for view in ViewMode::ALL {
+            let plain = StitchCallback::new(
+                1,
+                Arc::clone(&mesh),
+                view,
+                &camera,
+                viewport,
+                1.0,
+                Color32::TRANSPARENT,
+                &FrameOptions::default(),
+            );
+            assert!(plain.fabric.is_none());
+            assert_eq!(plain.instance_count(), 1);
+            assert_eq!(plain.uniforms.to_bytes().len(), UNIFORM_BYTES);
+            let with = StitchCallback::new(
+                1,
+                Arc::clone(&mesh),
+                view,
+                &camera,
+                viewport,
+                1.0,
+                Color32::TRANSPARENT,
+                &with_fabric,
+            );
+            assert_eq!(with.fabric.is_some(), view == ViewMode::Realistic);
+            assert_eq!(with.instance_count(), plain.instance_count());
+            assert_eq!(with.uniforms.to_bytes(), plain.uniforms.to_bytes());
+            if let Some(fabric) = with.fabric {
+                assert_eq!(fabric.field[2], fabric_id(Fabric::Denim) as f32);
+            }
+        }
     }
 }

@@ -15,9 +15,9 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Label, Layout, RichText, Ui};
 use ricuci_doc::{
-    Bounds, Command, CommandKind, Document, FillParams, FontRef, NodeKind, Object, ObjectBody,
-    ObjectId, Quality, RunningParams, SatinFillParams, SatinParams, Shape, StitchCache, StitchKind,
-    StitchSpec, TextLayout, TextSpec, TextStitch, Thread, TransformOp, Vec2,
+    Bounds, Command, CommandKind, Document, Fabric, FillParams, FontRef, NodeKind, Object,
+    ObjectBody, ObjectId, Quality, RunningParams, SatinFillParams, SatinParams, Shape, StitchCache,
+    StitchKind, StitchSpec, TextLayout, TextSpec, TextStitch, Thread, TransformOp, Vec2,
 };
 
 use crate::actions;
@@ -170,6 +170,66 @@ fn empty_state(ui: &mut Ui, p: &Palette, editor: &mut Editor, state: &mut PropsS
     );
     ui.add_space(4.0);
     show_hoop_fields(ui, p, editor, &mut state.gesture);
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(10.0);
+    show_fabric_field(ui, p, editor, &mut state.gesture);
+}
+
+/// Name of a fabric in the interface, from the `[fabric]` table.
+fn fabric_name(fabric: Fabric) -> &'static str {
+    match fabric {
+        Fabric::Cotton => tr("fabric.cotton"),
+        Fabric::Linen => tr("fabric.linen"),
+        Fabric::Denim => tr("fabric.denim"),
+        Fabric::Fleece => tr("fabric.fleece"),
+        Fabric::Felt => tr("fabric.felt"),
+        Fabric::Terry => tr("fabric.terry"),
+    }
+}
+
+/// The «Tessuto» menu of the design without a selection: «Nessuno» and the six
+/// fabrics. The choice is one `SetProduction` step and keeps the rest of the
+/// production data.
+fn show_fabric_field(ui: &mut Ui, p: &Palette, editor: &mut Editor, gesture: &mut Gesture) {
+    let current = editor.document().production.fabric;
+    widgets::caption(ui, p, tr("fabric.label"));
+    ui.add_space(4.0);
+    let selected = current.map_or(tr("fabric.none"), fabric_name);
+    let mut chosen: Option<Option<Fabric>> = None;
+    egui::ComboBox::from_id_salt("ricuci_props_fabric")
+        .selected_text(selected)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(current.is_none(), tr("fabric.none"))
+                .clicked()
+            {
+                chosen = Some(None);
+            }
+            for fabric in Fabric::ALL {
+                if ui
+                    .selectable_label(current == Some(fabric), fabric_name(fabric))
+                    .clicked()
+                {
+                    chosen = Some(Some(fabric));
+                }
+            }
+        })
+        .response
+        .accessible_name(tr("fabric.label"));
+    if let Some(next) = chosen
+        && next != current
+    {
+        let mut production = editor.document().production.clone();
+        production.fabric = next;
+        let _ = widgets::run_direct(
+            editor,
+            gesture,
+            Command::SetProduction { production },
+            CommandKind::Production,
+        );
+    }
 }
 
 fn show_hoop_fields(ui: &mut Ui, p: &Palette, editor: &mut Editor, gesture: &mut Gesture) {

@@ -199,6 +199,14 @@ multi_hoop_tooltip = "Dividi su più telai ({key})"
 
 [fabric]
 # Fabrics of the simulation (P8, ADR 0023, point 5). Slice F.
+label = "Tessuto"
+none = "Nessuno"
+cotton = "Cotone"
+linen = "Lino"
+denim = "Denim"
+fleece = "Felpa"
+felt = "Feltro"
+terry = "Spugna"
 
 [sheet]
 # Texts of the PDF work sheet and placement print (P8, ADR 0024). Slices U2
