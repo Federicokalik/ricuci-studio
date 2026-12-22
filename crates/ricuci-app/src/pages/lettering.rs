@@ -1484,10 +1484,9 @@ fn paint_sample(painter: &Painter, rect: &Rect, rings: &[Vec<Vec2>], color: Colo
     let scale = (rect.width() / width)
         .min(rect.height() / height)
         .max(0.001);
-    let origin = Pos2::new(
-        rect.left() + width * scale * 0.5,
-        rect.center().y + height * scale * 0.5,
-    );
+    // The centre of the sample lands on the vertical centre of `rect`, its
+    // left edge on the left of `rect`.
+    let origin = Pos2::new(rect.left() + width * scale * 0.5, rect.center().y);
     let center = bounds.center();
     for ring in rings {
         if ring.len() < 2 {
@@ -1951,7 +1950,24 @@ fn center_contents(ui: &mut Ui, state: &mut State, editor: &crate::editor::Edito
     );
     let minutes = state.preview.minutes.to_string();
     let minutes_text = tr_args("lettering.stat_minutes", &[("minutes", &minutes)]);
-    let summary = format!("{points_text}   \u{b7}   {size_text}   \u{b7}   {minutes_text}");
+    let mut summary = format!("{points_text}   \u{b7}   {size_text}   \u{b7}   {minutes_text}");
+    // The preview is fitted to the view, not to scale: say it when the text
+    // does not fit the hoop of the design.
+    let hoop_size = &editor.document().hoop;
+    let too_big = state.preview.bounds.is_some_and(|bounds| {
+        bounds.width() > hoop_size.width_mm || bounds.height() > hoop_size.height_mm
+    });
+    if too_big {
+        let warning = tr_args(
+            "lettering.stat_too_big",
+            &[
+                ("width", &format::length(hoop_size.width_mm)),
+                ("height", &format::length(hoop_size.height_mm)),
+            ],
+        );
+        summary = format!("{summary}   \u{b7}   {warning}");
+    }
+    let summary_color = if too_big { p.warn } else { p.ink2 };
     let pill = Rect::from_min_size(
         Pos2::new(rect.left() + 16.0, rect.bottom() - 46.0),
         ScreenVec2::new(
@@ -1959,7 +1975,7 @@ fn center_contents(ui: &mut Ui, state: &mut State, editor: &crate::editor::Edito
                 .layout_no_wrap(
                     summary.clone(),
                     FontId::new(11.0, FontFamily::Monospace),
-                    p.ink2,
+                    summary_color,
                 )
                 .size()
                 .x
@@ -1979,7 +1995,7 @@ fn center_contents(ui: &mut Ui, state: &mut State, editor: &crate::editor::Edito
         Align2::LEFT_CENTER,
         summary.as_str(),
         FontId::new(11.0, FontFamily::Monospace),
-        p.ink2,
+        summary_color,
     );
     let pill_response = ui.interact(pill, ui.scope_id().with("lettering_stats"), Sense::hover());
     pill_response.widget_info(|| WidgetInfo::labeled(Role::Label, true, summary.as_str()));

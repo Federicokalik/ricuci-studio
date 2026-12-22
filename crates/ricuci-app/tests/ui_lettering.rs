@@ -210,6 +210,24 @@ fn a_height_below_the_minimum_shows_the_warning_and_fixes_it() {
 }
 
 #[test]
+fn a_text_larger_than_the_hoop_says_so() {
+    let mut harness = harness();
+    open_with_key(&mut harness);
+    // The default name on an arc is wider than the 100 x 100 mm hoop.
+    let warning = tr_args(
+        "lettering.stat_too_big",
+        &[("width", "100"), ("height", "100")],
+    );
+    harness.get_by_label_contains(&warning);
+
+    harness
+        .get_by_label(tr("lettering.height"))
+        .set_value_accesskit(10.0);
+    harness.run();
+    assert!(harness.query_by_label_contains(&warning).is_none());
+}
+
+#[test]
 fn missing_glyphs_are_listed() {
     let mut harness = harness();
     open_with_key(&mut harness);
