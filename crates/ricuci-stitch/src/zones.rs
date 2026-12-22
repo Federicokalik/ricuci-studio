@@ -164,7 +164,29 @@ pub(crate) fn adjacency(zones: &[Vec<Row>]) -> Vec<Vec<usize>> {
     graph
 }
 
+/// Farthest the lowest point of a region can be from a row of the grid of
+/// another region and still count as on it, mm: two cells of the boolean
+/// grid, where the vertices of a cut piece are rounded.
+const GRID_SNAP_MM: f64 = 2.0 * ricuci_geom::GRID_MM;
+
+/// Height of the first scanline of a region whose lowest point is at `min`:
+/// `min` itself or, with `base`, the first line at or above `min` of the
+/// grid of `spacing` through `base` (ADR 0022, point 4).
+pub(crate) fn first_row(min: f64, spacing: f64, base: Option<f64>) -> f64 {
+    let Some(base) = base else {
+        return min;
+    };
+    let steps = (min - base) / spacing;
+    if (steps - steps.round()).abs() * spacing <= GRID_SNAP_MM {
+        min
+    } else {
+        base + steps.ceil() * spacing
+    }
+}
+
 /// A split or merge terminates every involved zone; one-to-one links extend it.
+///
+/// The first scanline is at [`first_row`].
 ///
 /// The crossings of every scanline come from the edges that span it, kept in
 /// a sweep: each edge enters and leaves the sweep once. The value of a
@@ -175,10 +197,12 @@ pub(crate) fn decompose(
     holes: &[Vec<Vec2>],
     spacing: f64,
     compensation: f64,
+    base: Option<f64>,
     budget: &mut Budget,
 ) -> Result<Vec<Vec<Row>>, StitchError> {
     let (min, max) = bounds(outer).ok_or(StitchError::EmptyGeometry)?;
-    let count = ((max.y - min.y) / spacing).floor();
+    let start = first_row(min.y, spacing, base);
+    let count = ((max.y - start) / spacing).floor();
     if !count.is_finite() || count > 1_000_000.0 {
         return Err(StitchError::TooLarge);
     }
@@ -226,7 +250,7 @@ pub(crate) fn decompose(
     let mut previous: Vec<(Row, usize)> = Vec::new();
     let mut total_rows = 0usize;
     for index in 0..=count as usize {
-        let y = min.y + index as f64 * spacing;
+        let y = start + index as f64 * spacing;
         while entering < edges.len() && edges[entering].low <= y {
             active.push(entering);
             entering += 1;
@@ -1267,12 +1291,13 @@ pub(crate) struct Layout {
 }
 
 /// Zones of the region `outer` minus `holes` for rows at `angle_deg`,
-/// `spacing` apart, and the plan to sew them.
+/// `spacing` apart, and the plan to sew them; `base` as in [`first_row`].
 pub(crate) fn layout(
     outer: &[Vec2],
     holes: &[Vec<Vec2>],
     angle_deg: f64,
     spacing: f64,
+    base: Option<f64>,
     budget: &mut Budget,
 ) -> Result<Layout, StitchError> {
     let (sin, cos) = sin_cos_deg(angle_deg);
@@ -1297,7 +1322,7 @@ pub(crate) fn layout(
         .chain(holes.iter().map(Vec::as_slice))
         .map(rotate)
         .collect();
-    let zones = decompose(&points[0], &points[1..], spacing, 0.0, budget)?;
+    let zones = decompose(&points[0], &points[1..], spacing, 0.0, base, budget)?;
     if zones.is_empty() {
         return Err(StitchError::EmptyGeometry);
     }
@@ -1339,14 +1364,22 @@ mod tests {
             (0., 6.),
         ]);
         assert_eq!(
-            decompose(&u, &[], 0.5, 0.0, &mut Budget::new(WORK_BUDGET))
+            decompose(&u, &[], 0.5, 0.0, None, &mut Budget::new(WORK_BUDGET))
                 .unwrap()
                 .len(),
             3
         );
         let outer = ring(&[(0., 0.), (6., 0.), (6., 6.), (0., 6.)]);
         let hole = ring(&[(2., 2.), (4., 2.), (4., 4.), (2., 4.)]);
-        let zones = decompose(&outer, &[hole], 0.5, 0.0, &mut Budget::new(WORK_BUDGET)).unwrap();
+        let zones = decompose(
+            &outer,
+            &[hole],
+            0.5,
+            0.0,
+            None,
+            &mut Budget::new(WORK_BUDGET),
+        )
+        .unwrap();
         assert_eq!(zones.len(), 4);
         assert_eq!(
             adjacency(&zones),
@@ -1367,14 +1400,14 @@ mod tests {
             (0., 5.),
         ]);
         assert_eq!(
-            decompose(&e, &[], 0.5, 0.0, &mut Budget::new(WORK_BUDGET))
+            decompose(&e, &[], 0.5, 0.0, None, &mut Budget::new(WORK_BUDGET))
                 .unwrap()
                 .len(),
             1
         );
         let rotated: Vec<_> = e.iter().map(|p| p.rotated(-1.0, 0.0)).collect();
         assert_eq!(
-            decompose(&rotated, &[], 0.5, 0.0, &mut Budget::new(WORK_BUDGET))
+            decompose(&rotated, &[], 0.5, 0.0, None, &mut Budget::new(WORK_BUDGET))
                 .unwrap()
                 .len(),
             4
@@ -1386,7 +1419,16 @@ mod tests {
         let outer = ring(&[(0., 0.), (10., 1.), (9., 9.), (1., 10.)]);
         let hole = ring(&[(3., 3.), (6., 4.), (5., 6.)]);
         let rings = [outer.clone(), hole.clone()];
-        for zone in decompose(&outer, &[hole], 0.3, 0.0, &mut Budget::new(WORK_BUDGET)).unwrap() {
+        for zone in decompose(
+            &outer,
+            &[hole],
+            0.3,
+            0.0,
+            None,
+            &mut Budget::new(WORK_BUDGET),
+        )
+        .unwrap()
+        {
             for row in zone {
                 for (x, at) in [(row.left, row.left_at), (row.right, row.right_at)] {
                     let (a, b) = (rings[at.ring][at.edge], rings[at.ring][at.edge + 1]);
@@ -1531,6 +1573,7 @@ mod tests {
             &holes,
             angle,
             1.0 / 4.5,
+            None,
             &mut Budget::new(WORK_BUDGET),
         )
         .unwrap();
@@ -1693,7 +1736,15 @@ mod tests {
         // A square with a square hole: bottom, one side, top, other side.
         let outer = ring(&[(0., 0.), (6., 0.), (6., 6.), (0., 6.)]);
         let hole = ring(&[(2., 2.), (4., 2.), (4., 4.), (2., 4.)]);
-        let layout = layout(&outer, &[hole], 0.0, 0.5, &mut Budget::new(WORK_BUDGET)).unwrap();
+        let layout = layout(
+            &outer,
+            &[hole],
+            0.0,
+            0.5,
+            None,
+            &mut Budget::new(WORK_BUDGET),
+        )
+        .unwrap();
         let order: Vec<usize> = layout.steps.iter().map(|s| s.zone).collect();
         let adjacent = adjacency(&layout.zones);
         for w in order.windows(2).take(2) {
@@ -1705,7 +1756,7 @@ mod tests {
     fn the_budget_gives_an_error() {
         let (outer, holes) = rings_of(&donut());
         assert_eq!(
-            layout(&outer, &holes, 45.0, 1.0 / 4.5, &mut Budget::new(50)).err(),
+            layout(&outer, &holes, 45.0, 1.0 / 4.5, None, &mut Budget::new(50)).err(),
             Some(StitchError::TooLarge)
         );
         assert!(
@@ -1714,6 +1765,7 @@ mod tests {
                 &holes,
                 45.0,
                 1.0 / 4.5,
+                None,
                 &mut Budget::new(WORK_BUDGET)
             )
             .is_ok()

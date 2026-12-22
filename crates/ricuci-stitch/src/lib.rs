@@ -427,7 +427,7 @@ pub fn fill_within(
 ) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
     match check_fill(region, params) {
         Ok(()) => counted(units, |budget| {
-            fill::generate_within(region, params, budget)
+            fill::generate_within(region, params, None, budget)
         }),
         Err(error) => (Err(error), 0),
     }
@@ -443,8 +443,7 @@ pub fn fill_within(
 /// As [`fill`].
 pub fn fill_row_anchor(region: &Region, params: &FillParams) -> Result<Vec2, StitchError> {
     check_fill(region, params)?;
-    // W0 placeholder of the P8 contracts: slice D writes the body.
-    Err(StitchError::NotImplemented)
+    fill::anchor(region, params, &mut zones::Budget::new(zones::WORK_BUDGET))
 }
 
 /// As [`fill_within`], with the rows and their penetrations on the grid
@@ -459,9 +458,12 @@ pub fn fill_anchored_within(
     if let Err(error) = check_fill(region, params) {
         return (Err(error), 0);
     }
-    // W0 placeholder of the P8 contracts: slice D writes the body.
-    let _ = (anchor, units);
-    (Err(StitchError::NotImplemented), 0)
+    if !anchor.is_finite() {
+        return (Err(StitchError::NonFinite), 0);
+    }
+    counted(units, |budget| {
+        fill::generate_within(region, params, Some(anchor), budget)
+    })
 }
 
 /// Runs `generate` on a budget of `units`, up to [`REGION_WORK`].
