@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::{BuiltinFont, FontInfo, MAX_FONT_BYTES, TextError};
+use crate::outline::Face;
+use crate::{BuiltinFont, FontInfo, MAX_FONT_BYTES, TextError, stroke};
 
 /// SHA-256 of a font file: its identity in the `.ric` file and in the
 /// caches (ADR 0019, point 9; ADR 0021, point 6).
@@ -68,6 +69,29 @@ fn nibble(c: u8) -> Option<u8> {
     }
 }
 
+/// Longest family name kept, characters: the name is untrusted text.
+const MAX_FAMILY_CHARS: usize = 100;
+
+/// The typographic family, otherwise the family; in English, otherwise the
+/// first. Empty when the font has no readable name.
+fn family(font: &skrifa::FontRef<'_>) -> String {
+    use skrifa::MetadataProvider as _;
+    use skrifa::string::StringId;
+    [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]
+        .into_iter()
+        .filter_map(|id| font.localized_strings(id).english_or_first())
+        .map(|name| {
+            let text: String = name
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_FAMILY_CHARS)
+                .collect();
+            text.trim().to_owned()
+        })
+        .find(|name| !name.is_empty())
+        .unwrap_or_default()
+}
+
 /// A font ready for layout. Cheap to clone (the bytes are shared).
 #[derive(Clone, Debug)]
 pub struct Font {
@@ -92,16 +116,17 @@ impl Font {
         if bytes.len() > MAX_FONT_BYTES {
             return Err(TextError::TooLarge);
         }
-        skrifa::FontRef::new(&bytes).map_err(|_| TextError::Malformed)?;
-        let digest = FontDigest::of(&bytes);
-        // P7 slice T: family from the `name` table, outlines check, minimum
-        // height from the thinnest stroke.
-        let info = FontInfo {
-            family: String::new(),
-            category: None,
-            min_height_mm: 0.0,
-            max_height_mm: f64::INFINITY,
+        let info = {
+            let face = Face::new(&bytes)?;
+            let (min_height_mm, max_height_mm) = stroke::heights(&face)?;
+            FontInfo {
+                family: family(&face.font),
+                category: None,
+                min_height_mm,
+                max_height_mm,
+            }
         };
+        let digest = FontDigest::of(&bytes);
         Ok(Self {
             bytes,
             digest,
@@ -180,6 +205,28 @@ mod tests {
             assert!(f.has_glyph('A'), "{font:?}");
             assert!(f.has_glyph('è'), "{font:?}");
         }
+    }
+
+    #[test]
+    fn family_and_heights_come_from_the_file() {
+        for font in BuiltinFont::ALL {
+            let f = Font::from_bytes(Arc::from(font.bytes())).unwrap();
+            assert_eq!(f.info().family, font.info().family);
+            assert_eq!(f.info().category, None);
+            assert!(f.info().min_height_mm >= 3.0);
+        }
+    }
+
+    #[test]
+    fn a_font_without_outline_tables_is_refused() {
+        // Rename the `glyf` entry of the table directory.
+        let mut bytes = BuiltinFont::BebasNeue.bytes().to_vec();
+        let at = bytes.windows(4).position(|w| w == b"glyf").unwrap();
+        bytes[at..at + 4].copy_from_slice(b"glyx");
+        assert_eq!(
+            Font::from_bytes(Arc::from(bytes)).err(),
+            Some(TextError::NoOutlines)
+        );
     }
 
     #[test]

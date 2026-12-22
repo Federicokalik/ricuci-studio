@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! P7 slice T (ADR 0019): layout of the built-in fonts, limits, bad fonts,
-//! the Google Fonts list. Written in W0 and ignored until the slice lands.
+//! the Google Fonts list. Written in W0.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -75,10 +75,16 @@ fn bounds(l: &Layout) -> (f64, f64, f64, f64) {
 /// The layout of «Giulia & Marco», 18 mm, arc 35 %, per built-in font, in
 /// the order of `BuiltinFont::ALL`. Slice T writes the values after two
 /// equal runs; they change only on purpose.
-const GIULIA_E_MARCO: [u64; 6] = [0; 6];
+const GIULIA_E_MARCO: [u64; 6] = [
+    0x6216_ad56_ab84_5d5a,
+    0xf885_b2e8_a43f_8963,
+    0x17c4_a2e2_ec65_cfd7,
+    0x5547_3a76_8ea7_c2db,
+    0x780c_2826_3bb1_7e6a,
+    0x7d00_4c2b_1fe7_7628,
+];
 
 #[test]
-#[ignore = "P7 T"]
 fn every_builtin_font_lays_out_the_same_bits_every_time() {
     for (font, expected) in BuiltinFont::ALL.into_iter().zip(GIULIA_E_MARCO) {
         let f = Font::builtin(font).unwrap();
@@ -91,23 +97,24 @@ fn every_builtin_font_lays_out_the_same_bits_every_time() {
 }
 
 #[test]
-#[ignore = "P7 T"]
 fn the_height_is_the_capital_height() {
     for font in BuiltinFont::ALL {
         let f = Font::builtin(font).unwrap();
         let l = layout(&f, &spec("H", 20.0, 0.0)).unwrap();
         let (_, min_y, _, max_y) = bounds(&l);
-        assert!(
-            (max_y - min_y - 20.0).abs() < 0.1,
-            "{font:?}: {}",
-            max_y - min_y
-        );
-        assert!(min_y.abs() < 0.1, "{font:?}: on the baseline");
+        assert!((max_y - 20.0).abs() < 0.05, "{font:?}: top {max_y}");
+        // The «H» of the scripts goes below the baseline: a little in
+        // Pacifico, 83 units of 700 in Caveat.
+        let lowest = if font == BuiltinFont::Caveat {
+            -2.5
+        } else {
+            -0.5
+        };
+        assert!((lowest..=0.1).contains(&min_y), "{font:?}: bottom {min_y}");
     }
 }
 
 #[test]
-#[ignore = "P7 T"]
 fn an_arc_bends_the_line_and_a_whole_circle_closes() {
     let f = Font::builtin(BuiltinFont::IbmPlexMono).unwrap();
     let straight = layout(&f, &spec("IIIIIIII", 10.0, 0.0)).unwrap();
@@ -122,7 +129,6 @@ fn an_arc_bends_the_line_and_a_whole_circle_closes() {
 }
 
 #[test]
-#[ignore = "P7 T"]
 fn kerning_brings_a_and_v_closer() {
     let f = Font::builtin(BuiltinFont::PlayfairDisplay).unwrap();
     let with = layout(&f, &spec("AV", 20.0, 0.0)).unwrap();
@@ -137,18 +143,16 @@ fn kerning_brings_a_and_v_closer() {
 }
 
 #[test]
-#[ignore = "P7 T"]
 fn missing_characters_are_skipped_and_listed() {
     let f = Font::builtin(BuiltinFont::BebasNeue).unwrap();
-    assert_eq!(missing(&f, "AΩBΩ"), vec!['Ω']);
-    let l = layout(&f, &spec("AΩB", 10.0, 0.0)).unwrap();
-    assert_eq!(l.missing, vec!['Ω']);
+    assert_eq!(missing(&f, "AあBあ"), vec!['あ']);
+    let l = layout(&f, &spec("AあB", 10.0, 0.0)).unwrap();
+    assert_eq!(l.missing, vec!['あ']);
     assert_eq!(l.glyphs.len(), 2);
     assert_eq!(l.glyphs[1].index, 2);
 }
 
 #[test]
-#[ignore = "P7 T"]
 fn a_monogram_has_a_taller_middle_letter() {
     let f = Font::builtin(BuiltinFont::PlayfairDisplay).unwrap();
     let mut s = spec("G M R", 10.0, 0.0);
@@ -167,7 +171,6 @@ fn a_monogram_has_a_taller_middle_letter() {
 }
 
 #[test]
-#[ignore = "P7 T"]
 fn parameters_and_limits_are_checked() {
     let f = Font::builtin(BuiltinFont::Caveat).unwrap();
     let long = "a".repeat(MAX_TEXT_CHARS + 1);
@@ -188,7 +191,6 @@ fn parameters_and_limits_are_checked() {
 }
 
 #[test]
-#[ignore = "P7 T"]
 fn broken_fonts_give_errors_not_panics() {
     // Truncations and fixed-seed byte changes of every built-in font.
     let mut seed: u64 = 0x5EED_F0E7;
@@ -212,7 +214,6 @@ fn broken_fonts_give_errors_not_panics() {
 }
 
 #[test]
-#[ignore = "P7 T"]
 fn the_google_fonts_list_reads_and_checks_its_files() {
     let list = catalog::google_fonts().unwrap();
     assert!(list.len() > 1800, "{}", list.len());
