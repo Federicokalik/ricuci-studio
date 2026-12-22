@@ -519,7 +519,8 @@ impl Editor {
     ///
     /// [`CommandError::Empty`] when no correction applies.
     pub fn fix_all(&mut self) -> Result<(), CommandError> {
-        let command = check::fix_all(&self.doc, &self.issues).ok_or(CommandError::Empty)?;
+        let command = check::fix_all_with(&self.doc, &self.issues, self.cache.fonts())
+            .ok_or(CommandError::Empty)?;
         self.execute_as(command, CommandKind::FixAll)
     }
 

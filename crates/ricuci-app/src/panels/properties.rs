@@ -273,7 +273,7 @@ fn selected_state(
     if snapshot.names.is_empty() {
         return;
     }
-    let bounds = editor.document().bounds_of(selection);
+    let bounds = editor.bounds_of(selection);
     let all_blocks = snapshot.kinds.iter().all(Option::is_none);
     let common_kind = snapshot
         .kinds
