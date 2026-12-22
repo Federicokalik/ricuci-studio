@@ -28,6 +28,7 @@ use crate::editor::tools::AddNotice;
 use crate::editor::{Editor, Mode, PanelStyle, Tool};
 use crate::files::{self, FileError, FileEvent, FileFailure, Files};
 use crate::fonts;
+use crate::fonts_online::FontsOnline;
 use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
@@ -280,6 +281,8 @@ pub struct RicuciApp {
     message: Option<MessageState>,
     /// What the window shows: the editor or a page (P7).
     pub(crate) page: Page,
+    /// The fonts of the libraries and of the computer (ADR 0021).
+    pub fonts_online: FontsOnline,
 }
 
 impl RicuciApp {
@@ -369,6 +372,7 @@ impl RicuciApp {
             files: Files::new(),
             message: None,
             page: Page::Editor,
+            fonts_online: FontsOnline::new(),
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
@@ -431,6 +435,7 @@ impl RicuciApp {
                 let colors = format::counted(stats.colors, format::Counted::Colors);
                 self.file_path = if native { path } else { None };
                 self.set_design(editor);
+                self.fonts_online.load_cached(&mut self.editor);
                 let text = tr_args(
                     "message.opened",
                     &[
@@ -746,6 +751,7 @@ impl RicuciApp {
         self.smooth_zoom = canvas::smooth_zoom(ui);
         self.poll_files(&ctx);
         self.poll_dropped(&ctx);
+        self.fonts_online.poll(&ctx, &mut self.editor);
 
         match self.page {
             Page::Editor => {
@@ -754,7 +760,7 @@ impl RicuciApp {
                 } else {
                     self.show_floating(ui, &palette, &ctx);
                 }
-                if !self.palette.open && self.unsaved.is_none() {
+                if !self.palette.open && self.unsaved.is_none() && !self.fonts_online.is_open() {
                     self.handle_shortcuts(&ctx);
                 }
             }
@@ -764,6 +770,9 @@ impl RicuciApp {
         let entries = palette::entries(self);
         if let Some(action) = palette::show(&ctx, &mut self.palette, &entries) {
             action.run(self, &ctx);
+        }
+        if let Some(chosen) = self.fonts_online.show(&ctx, &palette) {
+            self.editor.add_font(chosen.font);
         }
         self.show_unsaved_modal(&ctx, &palette);
 
@@ -1877,7 +1886,8 @@ impl eframe::App for RicuciApp {
         {
             let attach: std::sync::Arc<files::ParentHook> =
                 std::sync::Arc::new(move |dialog| dialog.set_parent(window.as_ref()));
-            self.files.set_parent(attach);
+            self.files.set_parent(std::sync::Arc::clone(&attach));
+            self.fonts_online.set_parent(attach);
             self.parent_installed = true;
         }
         self.handle_close_request(ui.ctx());
