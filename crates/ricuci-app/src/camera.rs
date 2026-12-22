@@ -20,22 +20,42 @@ pub const ZOOM_MIN: f32 = 0.10;
 pub const ZOOM_MAX: f32 = 64.0;
 /// Zoom step of Ctrl + «+» and Ctrl + «−».
 pub const ZOOM_STEP: f32 = 1.25;
-/// Duration of a smooth zoom or framing, in seconds.
-pub const ZOOM_ANIMATION_S: f64 = 0.18;
+/// Time constant of the smooth zoom and framing, in seconds: the view
+/// covers 63 % of the way to its target in this time, 95 % in three times
+/// it. The view follows the target continuously, so wheel steps that come
+/// while it moves add up without a stop or a jump.
+pub const ZOOM_FOLLOW_S: f64 = 0.075;
+/// Time constant of the glide after a pan with the pointer, in seconds.
+pub const FLING_DECAY_S: f64 = 0.32;
+/// Slowest glide, in points per second: below it the view stops.
+pub const FLING_MIN_SPEED: f32 = 20.0;
+/// Fastest glide, in points per second.
+pub const FLING_MAX_SPEED: f32 = 6000.0;
+/// Longest time step of an animation, in seconds: after a stall the view
+/// moves on smoothly instead of jumping.
+const MAX_STEP_S: f64 = 0.05;
+/// Time step of the first frame of an animation, in seconds.
+const FIRST_STEP_S: f64 = 1.0 / 60.0;
 
-/// A zoom or a framing in progress, eased over [`ZOOM_ANIMATION_S`].
+/// A smooth zoom or framing in progress: the view follows its target.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Animation {
-    /// Time of the first frame, from `egui::InputState::time`; set by
-    /// [`Camera::step`] when the animation starts.
-    start: Option<f64>,
-    from_zoom: f32,
+    /// Time of the last step, from `egui::InputState::time`.
+    last: Option<f64>,
     to_zoom: f32,
-    from_center: Vec2,
     to_center: Vec2,
     /// For a zoom about a point: the offset of the point from the centre of
     /// the viewport (screen points) and the model point that stays under it.
     anchor: Option<(Vec2, Vec2)>,
+}
+
+/// The glide of the view after a pan with the pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fling {
+    /// Time of the last step, from `egui::InputState::time`.
+    last: Option<f64>,
+    /// Screen points per second, as [`Camera::pan_by`] moves the content.
+    velocity: Vec2,
 }
 
 /// Where the view looks at the hoop.
@@ -47,6 +67,8 @@ pub struct Camera {
     center: Vec2,
     /// The smooth zoom in progress, if any.
     animation: Option<Animation>,
+    /// The glide after a pan, if any.
+    fling: Option<Fling>,
 }
 
 impl Default for Camera {
@@ -55,6 +77,7 @@ impl Default for Camera {
             zoom: 1.0,
             center: Vec2::ZERO,
             animation: None,
+            fling: None,
         }
     }
 }
@@ -94,6 +117,7 @@ impl Camera {
     /// smooth zoom in progress.
     pub fn set_zoom(&mut self, zoom: f32) {
         self.animation = None;
+        self.fling = None;
         if zoom.is_finite() {
             self.zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         }
@@ -102,6 +126,7 @@ impl Camera {
     /// Moves the model point at the centre of the viewport, in millimetres.
     pub fn set_center(&mut self, center: Vec2) {
         self.animation = None;
+        self.fling = None;
         if center.x.is_finite() && center.y.is_finite() {
             self.center = center;
         }
@@ -132,6 +157,7 @@ impl Camera {
             return;
         }
         self.animation = None;
+        self.fling = None;
         let under_pointer = self.to_model(anchor, viewport);
         self.set_zoom(self.zoom * factor);
         let moved = self.to_model(anchor, viewport);
@@ -146,6 +172,7 @@ impl Camera {
             return;
         }
         self.animation = None;
+        self.fling = None;
         let scale = self.points_per_mm();
         self.center.x -= delta.x / scale;
         self.center.y += delta.y / scale;
@@ -180,9 +207,9 @@ impl Camera {
         };
     }
 
-    /// Like [`Camera::zoom_about`], eased over [`ZOOM_ANIMATION_S`]: the model
-    /// point under `anchor` stays there during the whole animation. A second
-    /// step during the animation adds to its target.
+    /// Like [`Camera::zoom_about`], smooth: the view follows the new zoom
+    /// ([`ZOOM_FOLLOW_S`]) and the model point under `anchor` stays there
+    /// all the way. A step while the view moves adds to the target.
     pub fn zoom_about_smooth(&mut self, factor: f32, anchor: Pos2, viewport: Rect) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
@@ -192,74 +219,120 @@ impl Camera {
         let offset = anchor - viewport.center();
         let model = self.to_model(anchor, viewport);
         let to_center = center_for_anchor(model, offset, ZOOM_100 * to_zoom);
+        self.fling = None;
         self.animation = Some(Animation {
-            start: None,
-            from_zoom: self.zoom,
+            last: self.animation.and_then(|a| a.last),
             to_zoom,
-            from_center: self.center,
             to_center,
             anchor: Some((offset, model)),
         });
     }
 
-    /// Like [`Camera::fit`], eased over [`ZOOM_ANIMATION_S`].
+    /// Like [`Camera::fit`], smooth.
     pub fn fit_smooth(&mut self, model: Rect, viewport: Rect, margin: f32) {
         self.fit_in_smooth(model, viewport, viewport, margin);
     }
 
-    /// Like [`Camera::fit_in`], eased over [`ZOOM_ANIMATION_S`].
+    /// Like [`Camera::fit_in`], smooth.
     pub fn fit_in_smooth(&mut self, model: Rect, viewport: Rect, area: Rect, margin: f32) {
         let mut target = *self;
         target.fit_in(model, viewport, area, margin);
+        self.fling = None;
         self.animation = Some(Animation {
-            start: None,
-            from_zoom: self.zoom,
+            last: self.animation.and_then(|a| a.last),
             to_zoom: target.zoom,
-            from_center: self.center,
             to_center: target.center,
             anchor: None,
         });
     }
 
-    /// `true` while a smooth zoom is in progress.
-    #[must_use]
-    pub fn is_animating(&self) -> bool {
-        self.animation.is_some()
+    /// Lets the view glide on after a pan with the pointer, at `velocity`
+    /// screen points per second, slowing down over [`FLING_DECAY_S`].
+    pub fn fling(&mut self, velocity: Vec2) {
+        if !velocity.is_finite() || velocity.length() < FLING_MIN_SPEED {
+            return;
+        }
+        let speed = velocity.length().min(FLING_MAX_SPEED);
+        self.animation = None;
+        self.fling = Some(Fling {
+            last: None,
+            velocity: velocity.normalized() * speed,
+        });
     }
 
-    /// Moves a smooth zoom to `time` (seconds, from `egui::InputState::time`).
-    /// Returns `true` while it is still in progress: the caller asks for one
-    /// more frame.
+    /// `true` while the view moves on its own (smooth zoom or glide).
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.animation.is_some() || self.fling.is_some()
+    }
+
+    /// Moves a smooth zoom and a glide to `time` (seconds, from
+    /// `egui::InputState::time`). Returns `true` while the view still moves:
+    /// the caller asks for one more frame.
     pub fn step(&mut self, time: f64) -> bool {
-        let Some(mut animation) = self.animation else {
-            return false;
-        };
-        let start = *animation.start.get_or_insert(time);
-        // A millionth of slack, so that rounding of the clock does not leave a
-        // last frame of almost nothing.
-        let t = if ZOOM_ANIMATION_S > 0.0 && time.is_finite() {
-            ((time - start) / ZOOM_ANIMATION_S + 1e-6).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        // Ease out: fast at first, soft at the end.
-        let eased = (1.0 - (1.0 - t).powi(3)) as f32;
-        let from = animation.from_zoom.max(f32::MIN_POSITIVE).ln();
-        let to = animation.to_zoom.max(f32::MIN_POSITIVE).ln();
-        self.zoom = (from + (to - from) * eased).exp().clamp(ZOOM_MIN, ZOOM_MAX);
-        self.center = match animation.anchor {
-            Some((offset, model)) => center_for_anchor(model, offset, self.points_per_mm()),
-            None => animation.from_center + (animation.to_center - animation.from_center) * eased,
-        };
-        if t >= 1.0 {
-            self.zoom = animation.to_zoom;
-            self.center = animation.to_center;
-            self.animation = None;
-            false
-        } else {
-            self.animation = Some(animation);
-            true
+        let mut moving = false;
+        if let Some(mut animation) = self.animation {
+            let dt = step_of(animation.last, time);
+            animation.last = Some(time);
+            let k = follow(dt, ZOOM_FOLLOW_S) as f32;
+            let from = self.zoom.max(f32::MIN_POSITIVE).ln();
+            let to = animation.to_zoom.max(f32::MIN_POSITIVE).ln();
+            let log = from + (to - from) * k;
+            self.zoom = log.exp().clamp(ZOOM_MIN, ZOOM_MAX);
+            self.center = match animation.anchor {
+                Some((offset, model)) => center_for_anchor(model, offset, self.points_per_mm()),
+                None => self.center + (animation.to_center - self.center) * k,
+            };
+            let still = (self.center - animation.to_center).length() * self.points_per_mm();
+            if !time.is_finite() || ((to - log).abs() < 1e-4 && still < 0.05) {
+                self.zoom = animation.to_zoom;
+                self.center = animation.to_center;
+                self.animation = None;
+            } else {
+                self.animation = Some(animation);
+                moving = true;
+            }
         }
+        if let Some(mut fling) = self.fling {
+            let dt = step_of(fling.last, time);
+            fling.last = Some(time);
+            let scale = self.points_per_mm();
+            // The distance of the exact decay over `dt`, so the glide is the
+            // same at any frame rate.
+            let travel = fling.velocity * (FLING_DECAY_S * follow(dt, FLING_DECAY_S)) as f32;
+            if travel.is_finite() && scale > 0.0 {
+                self.center.x -= travel.x / scale;
+                self.center.y += travel.y / scale;
+            }
+            fling.velocity *= (1.0 - follow(dt, FLING_DECAY_S)) as f32;
+            if time.is_finite() && fling.velocity.length() >= FLING_MIN_SPEED {
+                self.fling = Some(fling);
+                moving = true;
+            } else {
+                self.fling = None;
+            }
+        }
+        moving
+    }
+}
+
+/// Time since `last`, for one step of an animation: [`FIRST_STEP_S`] on the
+/// first frame, at most [`MAX_STEP_S`].
+fn step_of(last: Option<f64>, time: f64) -> f64 {
+    match last {
+        Some(last) if time.is_finite() => (time - last).clamp(0.0, MAX_STEP_S),
+        Some(_) => MAX_STEP_S,
+        None => FIRST_STEP_S,
+    }
+}
+
+/// The share of the way an exponential follow covers in `dt` seconds with the
+/// time constant `tau`.
+fn follow(dt: f64, tau: f64) -> f64 {
+    if tau > 0.0 {
+        1.0 - (-dt / tau).exp()
+    } else {
+        1.0
     }
 }
 
@@ -303,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn a_smooth_zoom_eases_to_the_same_view_as_a_direct_one() {
+    fn a_smooth_zoom_follows_to_the_same_view_as_a_direct_one() {
         let anchor = Pos2::new(600.0, 200.0);
         let mut direct = Camera::new();
         direct.set_zoom(2.0);
@@ -312,21 +385,47 @@ mod tests {
         smooth.zoom_about_smooth(ZOOM_STEP, anchor, viewport());
         let under = smooth.to_model(anchor, viewport());
 
+        // It moves from the first frame, without reaching the target at once.
         assert!(smooth.step(10.0));
-        assert!(close(smooth.zoom(), 2.0), "starts where it was");
-        assert!(smooth.step(10.0 + ZOOM_ANIMATION_S / 2.0));
         assert!(smooth.zoom() > 2.0 && smooth.zoom() < 2.0 * ZOOM_STEP);
-        // The point under the pointer stays there during the animation.
-        let now = smooth.to_model(anchor, viewport());
-        assert!(
-            close(now.x, under.x) && close(now.y, under.y),
-            "{now:?} {under:?}"
-        );
-        assert!(!smooth.step(10.0 + ZOOM_ANIMATION_S));
+        let mut time = 10.0;
+        let mut last = smooth.zoom();
+        while smooth.step(time) {
+            // Always closer, never past the target.
+            assert!(smooth.zoom() >= last && smooth.zoom() <= 2.0 * ZOOM_STEP + 1e-4);
+            last = smooth.zoom();
+            // The point under the pointer stays there all the way.
+            let now = smooth.to_model(anchor, viewport());
+            assert!(
+                close(now.x, under.x) && close(now.y, under.y),
+                "{now:?} {under:?}"
+            );
+            time += 1.0 / 144.0;
+            assert!(time < 11.0, "it ends");
+        }
         assert!(!smooth.is_animating());
         assert!(close(smooth.zoom(), direct.zoom()));
         assert!(close(smooth.center().x, direct.center().x));
         assert!(close(smooth.center().y, direct.center().y));
+    }
+
+    #[test]
+    fn the_follow_does_not_depend_on_the_frame_rate() {
+        let anchor = Pos2::new(500.0, 300.0);
+        let run = |fps: f64| {
+            let mut camera = Camera::new();
+            camera.zoom_about_smooth(4.0, anchor, viewport());
+            let mut time = 0.0;
+            // A tenth of a second, then the zoom reached.
+            while time < 0.1 {
+                camera.step(time);
+                time += 1.0 / fps;
+            }
+            camera.step(0.1);
+            camera.zoom()
+        };
+        let (slow, fast) = (run(30.0), run(240.0));
+        assert!((slow / fast - 1.0).abs() < 0.03, "{slow} {fast}");
     }
 
     #[test]
@@ -335,8 +434,10 @@ mod tests {
         camera.zoom_about_smooth(2.0, viewport().center(), viewport());
         camera.step(0.0);
         camera.zoom_about_smooth(2.0, viewport().center(), viewport());
-        camera.step(0.0);
-        camera.step(1.0);
+        let mut time = 0.0;
+        while camera.step(time) {
+            time += 0.01;
+        }
         assert!(close(camera.zoom(), 4.0));
 
         camera.fit_smooth(
@@ -346,6 +447,33 @@ mod tests {
         );
         camera.step(2.0);
         camera.pan_by(Vec2::new(5.0, 0.0));
+        assert!(!camera.is_animating());
+    }
+
+    #[test]
+    fn a_fling_glides_on_slows_down_and_stops() {
+        let mut camera = Camera::new();
+        let start = camera.center();
+        camera.fling(Vec2::new(1000.0, 0.0));
+        let mut time = 0.0;
+        let mut steps = 0;
+        while camera.step(time) {
+            time += 1.0 / 60.0;
+            steps += 1;
+            assert!(steps < 600, "it stops");
+        }
+        // The content moved right, so the centre moved left, by about
+        // velocity × decay time points.
+        let moved = (start.x - camera.center().x) * camera.points_per_mm();
+        assert!(
+            (moved - 1000.0 * FLING_DECAY_S as f32).abs() < 40.0,
+            "{moved}"
+        );
+        // Too slow to glide; a pan stops a glide.
+        camera.fling(Vec2::new(1.0, 0.0));
+        assert!(!camera.is_animating());
+        camera.fling(Vec2::new(0.0, 900.0));
+        camera.pan_by(Vec2::new(1.0, 1.0));
         assert!(!camera.is_animating());
     }
 

@@ -56,10 +56,6 @@ const OVERLAY_MARGIN_PT: f32 = 12.0;
 const BENCH_ZOOM_PERIOD_S: f64 = 3.0;
 /// Period of the orbit of the benchmark camera, in seconds.
 const BENCH_ORBIT_PERIOD_S: f64 = 4.0;
-/// A zoom step smaller than this (natural logarithm of the factor) is a
-/// continuous gesture, as a trackpad pinch: it applies at once. Larger steps,
-/// as a mouse wheel notch, are eased.
-const CONTINUOUS_ZOOM_LN: f32 = 0.03;
 
 /// State of the canvas that lives across frames.
 #[derive(Debug)]
@@ -745,12 +741,14 @@ fn interact(
         )
     });
 
+    // egui already spreads a wheel step over a few frames; the camera follows
+    // the sum, so steps that come while it moves add up smoothly.
     if (zoom_delta - 1.0).abs() > f32::EPSILON {
         let anchor = response.hover_pos().unwrap_or_else(|| viewport.center());
-        if !smooth || zoom_delta.ln().abs() < CONTINUOUS_ZOOM_LN {
-            camera.zoom_about(zoom_delta, anchor, viewport);
-        } else {
+        if smooth {
             camera.zoom_about_smooth(zoom_delta, anchor, viewport);
+        } else {
+            camera.zoom_about(zoom_delta, anchor, viewport);
         }
     }
 
@@ -762,6 +760,13 @@ fn interact(
         || ((space_down || pan_tool) && response.dragged_by(PointerButton::Primary));
     if panning {
         camera.pan_by(response.drag_delta());
+    }
+    // Let go while moving: the view glides on and slows down.
+    let released = response.drag_stopped_by(PointerButton::Middle)
+        || ((space_down || pan_tool) && response.drag_stopped_by(PointerButton::Primary));
+    if smooth && released {
+        let velocity = ui.input(|i| i.pointer.velocity());
+        camera.fling(velocity);
     }
 }
 
