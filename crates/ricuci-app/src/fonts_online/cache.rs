@@ -8,8 +8,9 @@
 //! - browser: IndexedDB ([`super::browser`]);
 //! - when neither works: the memory of the session, with a notice.
 //!
-//! What comes back from the cache is untrusted: it is read again with
-//! [`Font::from_bytes`] and its digest must be the one of its name.
+//! What comes back from the cache is untrusted: its digest must be the one of
+//! its name, checked before [`Font::from_bytes`] reads it, and an entry of the
+//! index with a name, a key or a URL that the app does not write is left out.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,10 +20,11 @@ use std::sync::Arc;
 use ricuci_doc::FontRef;
 #[cfg(not(target_arch = "wasm32"))]
 use ricuci_text::MAX_FONT_BYTES;
-use ricuci_text::catalog::{License, SourceId};
-use ricuci_text::{Category, Font, FontDigest};
+use ricuci_text::catalog::{self, License, MAX_FAMILY_CHARS, SourceId};
+use ricuci_text::{Category, Font, FontDigest, TextError};
 use serde::{Deserialize, Serialize};
 
+use super::FontProblem;
 #[cfg(target_arch = "wasm32")]
 use super::Waker;
 #[cfg(target_arch = "wasm32")]
@@ -103,19 +105,28 @@ impl CachedFont {
         })
     }
 
-    /// `None` for a digest or a library that does not read.
+    /// `None` for a digest or a library that does not read, a family over
+    /// [`MAX_FAMILY_CHARS`], or a key and a URL that
+    /// [`catalog::library_file`] refuses.
     pub(super) fn from_saved(saved: SavedFont) -> Option<Self> {
         let family = saved.family;
+        if family.chars().nth(MAX_FAMILY_CHARS).is_some() {
+            return None;
+        }
         let digest = FontDigest::from_hex(&saved.sha256)?;
         let reference = match saved.library {
             None => FontRef::Local { family, digest },
-            Some(library) => FontRef::Library {
-                source: SourceId::from_id(&library.source)?,
-                key: library.key,
-                family,
-                url: library.url,
-                digest,
-            },
+            Some(library) => {
+                let source = SourceId::from_id(&library.source)?;
+                let file = catalog::library_file(source, &library.key, &library.url).ok()?;
+                FontRef::Library {
+                    source,
+                    key: library.key,
+                    family,
+                    url: file.url,
+                    digest,
+                }
+            }
         };
         Some(Self {
             reference,
@@ -149,6 +160,28 @@ struct SavedLibrary {
     source: String,
     key: String,
     url: String,
+}
+
+/// `family` within the limit of the index.
+pub(super) fn clip_family(family: &str) -> String {
+    family.chars().take(MAX_FAMILY_CHARS).collect()
+}
+
+/// Reads with `read` the bytes of the font `digest`, only when they are the
+/// ones of that digest: other bytes never reach the font reader.
+///
+/// # Errors
+///
+/// [`FontProblem::Integrity`] for other bytes, or the problem of `read`.
+pub(super) fn read_checked(
+    digest: FontDigest,
+    bytes: Vec<u8>,
+    read: impl FnOnce(Arc<[u8]>) -> Result<Font, TextError>,
+) -> Result<Font, FontProblem> {
+    if FontDigest::of(&bytes) != digest {
+        return Err(FontProblem::Integrity);
+    }
+    read(Arc::from(bytes)).map_err(|e| FontProblem::of_font(&e))
 }
 
 /// The digest a reference asks for; `None` for a built-in font.
@@ -379,10 +412,7 @@ impl FontCache {
     /// Checks the bytes of a cached file; discards the file when they are not
     /// the font of its name.
     fn accept(&mut self, digest: FontDigest, bytes: Vec<u8>) -> Option<Font> {
-        let font = Font::from_bytes(Arc::from(bytes))
-            .ok()
-            .filter(|font| font.digest() == digest);
-        let Some(font) = font else {
+        let Ok(font) = read_checked(digest, bytes, Font::from_bytes) else {
             self.discard(digest);
             return None;
         };
@@ -522,7 +552,8 @@ mod tests {
                 source: SourceId::Fontsource,
                 key: "caveat".into(),
                 family: "Caveat \"è\"".into(),
-                url: "https://cdn.jsdelivr.net/a.ttf".into(),
+                url: "https://cdn.jsdelivr.net/fontsource/fonts/caveat@5.2.8/latin-400-normal.ttf"
+                    .into(),
                 digest: FontDigest::of(b"a"),
             },
             category: Some(Category::Handwriting),
@@ -555,6 +586,60 @@ mod tests {
         let mut saved = library().to_saved().unwrap();
         saved.library.as_mut().unwrap().source = "other".into();
         assert_eq!(CachedFont::from_saved(saved), None);
+    }
+
+    #[test]
+    fn an_index_entry_out_of_the_limits_is_left_out() {
+        let with = |change: &dyn Fn(&mut SavedFont)| {
+            let mut saved = library().to_saved().unwrap();
+            change(&mut saved);
+            CachedFont::from_saved(saved)
+        };
+        assert!(with(&|s| s.family = "è".repeat(MAX_FAMILY_CHARS)).is_some());
+        assert_eq!(with(&|s| s.family = "è".repeat(MAX_FAMILY_CHARS + 1)), None);
+        assert_eq!(with(&|s| s.family = "a".repeat(1_000_000)), None);
+        assert_eq!(
+            with(&|s| {
+                s.library = None;
+                s.family = "a".repeat(1_000_000);
+            }),
+            None
+        );
+        assert_eq!(
+            with(&|s| s.library.as_mut().unwrap().key = "a".repeat(201)),
+            None
+        );
+        for url in [
+            "https://cdn.jsdelivr.net/gh/attacker/repo@1.0.0/x.ttf",
+            "https://cdn.jsdelivr.net/fontsource/fonts/caveat@5.2.8/latin-400-normal.ttf?a",
+            "https://evil.example/x.ttf",
+            "",
+        ] {
+            let entry = with(&|s| s.library.as_mut().unwrap().url = url.into());
+            assert_eq!(entry, None, "{url}");
+        }
+    }
+
+    #[test]
+    fn bytes_with_another_digest_never_reach_the_font_reader() {
+        let reads = std::cell::Cell::new(0);
+        let read = |bytes: Arc<[u8]>| {
+            reads.set(reads.get() + 1);
+            Font::from_bytes(bytes)
+        };
+        let good = ricuci_doc::BuiltinFont::Caveat.bytes().to_vec();
+        let digest = FontDigest::of(&good);
+        let mut bad = good.clone();
+        bad[100] ^= 1;
+        for bytes in [bad, b"not a font".to_vec(), Vec::new()] {
+            assert_eq!(
+                read_checked(digest, bytes, read).err(),
+                Some(FontProblem::Integrity)
+            );
+        }
+        assert_eq!(reads.get(), 0);
+        assert!(read_checked(digest, good, read).is_ok());
+        assert_eq!(reads.get(), 1);
     }
 
     #[test]

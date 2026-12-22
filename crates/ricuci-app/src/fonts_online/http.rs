@@ -2,37 +2,44 @@
 
 //! The HTTP client of the font libraries (ADR 0021, points 1 and 5).
 //!
-//! - Only `GET`, only the hosts of the library, checked before the request
-//!   and again on the final URL after the redirects;
+//! - Only `GET`, only the hosts of the library, checked before the request;
+//! - no redirect is ever followed: a 3xx answer is an error, so no host is
+//!   contacted that was not checked;
 //! - a size cap checked while the data arrives, and at once when the server
 //!   declares a larger file;
-//! - one overall deadline ([`TIMEOUT_S`]), kept by the caller: `ehttp` limits
-//!   only the time of the body on the desktop, and nothing in the browser;
-//! - no cookies, no credentials, no data of the user: one generic
-//!   `User-Agent` on the desktop, `Accept` everywhere.
+//! - one overall deadline ([`TIMEOUT_S`]) that covers the connection, the
+//!   headers and the body, kept by the client itself; the caller has its own
+//!   too, to free the interface;
+//! - no cookies, no credentials, no `Referer`, no data of the user: one
+//!   generic `User-Agent` on the desktop, `Accept` everywhere.
 //!
-//! A [`FetchRequest`] can only be built for an allowed URL, so no [`Fetcher`]
-//! ever sees another one.
+//! The transport is `ureq` in a thread on the desktop ([`native`]) and
+//! `fetch` in the browser ([`web`]). A [`FetchRequest`] can only be built for
+//! an allowed URL, so no [`Fetcher`] ever sees another one.
 
-use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+#[cfg(target_arch = "wasm32")]
+mod web;
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ricuci_text::MAX_FONT_BYTES;
 use ricuci_text::catalog::{SourceId, allowed_url};
 
 use super::FontProblem;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::HttpFetcher;
+#[cfg(target_arch = "wasm32")]
+pub use web::HttpFetcher;
+
 /// Longest time of one request, in seconds.
 pub const TIMEOUT_S: f64 = 30.0;
 
 /// Largest list or description of a library, in bytes (16 MiB).
 pub const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
-
-/// Generic on purpose: no version, nothing about the user.
-#[cfg(not(target_arch = "wasm32"))]
-const USER_AGENT: &str = "RicuciStudio";
 
 /// What a request downloads: it decides the size cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,8 +141,9 @@ impl Collector {
     ///
     /// # Errors
     ///
-    /// [`FontProblem::Host`], [`FontProblem::Status`] or
-    /// [`FontProblem::TooLarge`]; the transfer must stop.
+    /// [`FontProblem::Redirect`] for any 3xx, [`FontProblem::Host`],
+    /// [`FontProblem::Status`] or [`FontProblem::TooLarge`]; the transfer must
+    /// stop.
     pub fn header(
         &mut self,
         final_url: &str,
@@ -144,6 +152,9 @@ impl Collector {
     ) -> Result<(), FontProblem> {
         if !allowed_url(self.source, final_url) {
             return Err(FontProblem::Host);
+        }
+        if (300..400).contains(&status) {
+            return Err(FontProblem::Redirect);
         }
         if !(200..300).contains(&status) {
             return Err(FontProblem::Status(status));
@@ -161,6 +172,22 @@ impl Collector {
         Ok(())
     }
 
+    /// Whether a piece of `len` bytes may be added: the browser asks before
+    /// it copies the piece.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::chunk`].
+    pub fn admit(&self, len: usize) -> Result<(), FontProblem> {
+        if !self.accepted {
+            return Err(FontProblem::Network);
+        }
+        if len > self.cap - self.bytes.len() {
+            return Err(FontProblem::TooLarge);
+        }
+        Ok(())
+    }
+
     /// Adds a piece of the body.
     ///
     /// # Errors
@@ -169,12 +196,7 @@ impl Collector {
     /// keeping the piece; [`FontProblem::Network`] for a body without an
     /// accepted header.
     pub fn chunk(&mut self, chunk: &[u8]) -> Result<(), FontProblem> {
-        if !self.accepted {
-            return Err(FontProblem::Network);
-        }
-        if chunk.len() > self.cap - self.bytes.len() {
-            return Err(FontProblem::TooLarge);
-        }
+        self.admit(chunk.len())?;
         self.bytes.extend_from_slice(chunk);
         Ok(())
     }
@@ -184,66 +206,6 @@ impl Collector {
     pub fn finish(self) -> Vec<u8> {
         self.bytes
     }
-}
-
-/// The real client, on `ehttp`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HttpFetcher;
-
-impl Fetcher for HttpFetcher {
-    fn fetch(&self, request: FetchRequest, cancel: Arc<AtomicBool>, reply: Reply) {
-        let collector = Collector::new(request.source, request.payload);
-        // Taken when the reply is sent, so that it is sent once.
-        let state = Mutex::new(Some((collector, reply)));
-        ehttp::streaming::fetch(ehttp_request(&request), move |part| {
-            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if cancel.load(Ordering::Acquire) {
-                *state = None;
-                return ControlFlow::Break(());
-            }
-            let Some((collector, _)) = state.as_mut() else {
-                return ControlFlow::Break(());
-            };
-            let step = match part {
-                // The text of the error may hold the URL: it is not kept.
-                Err(_) => Err(FontProblem::Network),
-                Ok(ehttp::streaming::Part::Response(response)) => collector
-                    .header(
-                        &response.url,
-                        response.status,
-                        response.headers.get("content-length"),
-                    )
-                    .map(|()| false),
-                Ok(ehttp::streaming::Part::Chunk(chunk)) if chunk.is_empty() => Ok(true),
-                Ok(ehttp::streaming::Part::Chunk(chunk)) => collector.chunk(&chunk).map(|()| false),
-            };
-            match step {
-                Ok(false) => ControlFlow::Continue(()),
-                Ok(true) => {
-                    if let Some((collector, reply)) = state.take() {
-                        reply(Ok(collector.finish()));
-                    }
-                    ControlFlow::Break(())
-                }
-                Err(problem) => {
-                    if let Some((_, reply)) = state.take() {
-                        reply(Err(problem));
-                    }
-                    ControlFlow::Break(())
-                }
-            }
-        });
-    }
-}
-
-/// `GET` with `Accept` only (and the generic `User-Agent` on the desktop: a
-/// browser sends its own). In the browser `ehttp` omits the credentials.
-fn ehttp_request(request: &FetchRequest) -> ehttp::Request {
-    let out =
-        ehttp::Request::get(&request.url).with_timeout(Some(Duration::from_secs_f64(TIMEOUT_S)));
-    #[cfg(not(target_arch = "wasm32"))]
-    let out = out.with_header("User-Agent", USER_AGENT);
-    out
 }
 
 #[cfg(test)]
@@ -306,7 +268,7 @@ mod tests {
             assert_eq!(
                 Collector::new(SourceId::Fontsource, Payload::Font).header(url, 200, None),
                 Err(FontProblem::Host),
-                "redirect to {url}"
+                "answer from {url}"
             );
         }
         assert!(FetchRequest::new(SourceId::Fontsource, FONT_URL, Payload::Font).is_ok());
@@ -314,7 +276,7 @@ mod tests {
 
     #[test]
     fn other_statuses_and_bodies_without_a_header_are_errors() {
-        for status in [199, 300, 304, 404, 500] {
+        for status in [199, 400, 404, 500] {
             assert_eq!(
                 Collector::new(SourceId::Fontsource, Payload::Font).header(FONT_URL, status, None),
                 Err(FontProblem::Status(status))
@@ -327,19 +289,11 @@ mod tests {
     }
 
     #[test]
-    fn the_request_has_no_data_of_the_user() {
-        let request = FetchRequest::new(SourceId::Fontsource, FONT_URL, Payload::Font).unwrap();
-        let out = ehttp_request(&request);
-        assert_eq!(out.method, ehttp::Method::GET);
-        assert_eq!(out.url, FONT_URL);
-        assert!(out.body.is_empty());
-        assert_eq!(out.timeout, Some(Duration::from_secs(30)));
-        assert_eq!(
-            out.headers.headers,
-            [
-                ("Accept".to_owned(), "*/*".to_owned()),
-                ("User-Agent".to_owned(), "RicuciStudio".to_owned()),
-            ]
-        );
+    fn every_redirect_is_an_error() {
+        for status in [300, 301, 302, 303, 304, 307, 308, 399] {
+            let mut c = Collector::new(SourceId::Fontsource, Payload::Font);
+            assert_eq!(c.header(FONT_URL, status, None), Err(FontProblem::Redirect));
+            assert_eq!(c.chunk(&[1]), Err(FontProblem::Network), "no body");
+        }
     }
 }

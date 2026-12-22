@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The font cache of the browser: IndexedDB, database `ricuci-fonts`, store
-//! `fonts` (ADR 0021, point 6).
+//! The font cache of the browser: IndexedDB, database `ricuci-fonts` (ADR
+//! 0021, point 6).
 //!
-//! The key is the hexadecimal digest; the value an object with `bytes` (the
-//! file) and `index` (its description, JSON). Every operation runs on its
+//! Two stores, both with the hexadecimal digest as the key: `fonts`, an object
+//! with `bytes` (the file), and `index`, the description of the font as a JSON
+//! text. The list reads `index` only; a file is read when a text needs it. A
+//! font without its description, as version 1 of the database left it, is
+//! still found by its digest. Every operation runs on its
 //! own and answers with a [`BrowserEvent`]; an error of the database is an
 //! answer too, never a failure of the app.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use js_sys::{Promise, Reflect, Uint8Array};
+use js_sys::{JsString, Promise, Reflect, Uint8Array};
 use ricuci_text::{Font, FontDigest, MAX_FONT_BYTES};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -21,10 +24,16 @@ use super::Waker;
 use super::cache::CachedFont;
 
 const DATABASE: &str = "ricuci-fonts";
-const STORE: &str = "fonts";
-const VERSION: u32 = 1;
-const BYTES: &str = "bytes";
+const FONTS: &str = "fonts";
 const INDEX: &str = "index";
+const VERSION: u32 = 2;
+const BYTES: &str = "bytes";
+
+/// Most descriptions read.
+const MAX_ENTRIES: u32 = 10_000;
+
+/// Longest description read, UTF-16 units: well over what the app writes.
+const MAX_ENTRY_LEN: u32 = 8 * 1024;
 
 /// An answer of the database.
 #[derive(Debug)]
@@ -128,7 +137,10 @@ async fn open() -> Result<IdbDatabase, JsValue> {
     let upgrade = Closure::once(move |_: JsValue| {
         // On an error the store is missing and every operation fails.
         if let Ok(database) = upgraded.result().and_then(|r| r.dyn_into::<IdbDatabase>()) {
-            let _ = database.create_object_store(STORE);
+            // A store of an earlier version stays as it is: creating it again
+            // is refused, and that is fine.
+            let _ = database.create_object_store(FONTS);
+            let _ = database.create_object_store(INDEX);
         }
     });
     request.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
@@ -137,13 +149,23 @@ async fn open() -> Result<IdbDatabase, JsValue> {
     result?.dyn_into()
 }
 
-fn store(
+/// Reads `name` alone.
+fn reading(database: &IdbDatabase, name: &str) -> Result<IdbObjectStore, JsValue> {
+    database
+        .transaction_with_str_and_mode(name, IdbTransactionMode::Readonly)?
+        .object_store(name)
+}
+
+/// Changes both stores together: `fonts`, then `index`.
+fn writing(
     database: &IdbDatabase,
-    mode: IdbTransactionMode,
-) -> Result<(IdbTransaction, IdbObjectStore), JsValue> {
-    let transaction = database.transaction_with_str_and_mode(STORE, mode)?;
-    let store = transaction.object_store(STORE)?;
-    Ok((transaction, store))
+) -> Result<(IdbTransaction, IdbObjectStore, IdbObjectStore), JsValue> {
+    let names = js_sys::Array::of2(&FONTS.into(), &INDEX.into());
+    let transaction =
+        database.transaction_with_str_sequence_and_mode(&names, IdbTransactionMode::Readwrite)?;
+    let fonts = transaction.object_store(FONTS)?;
+    let index = transaction.object_store(INDEX)?;
+    Ok((transaction, fonts, index))
 }
 
 /// The result of `request`, once it succeeds.
@@ -169,12 +191,18 @@ async fn committed(transaction: &IdbTransaction) -> Result<(), JsValue> {
 async fn index() -> Result<Vec<CachedFont>, JsValue> {
     let database = open().await?;
     let result = async {
-        let (_, store) = store(&database, IdbTransactionMode::Readonly)?;
-        let values = finished(&store.get_all()?).await?;
+        let store = reading(&database, INDEX)?;
+        let all = store.get_all_with_key_and_limit(&JsValue::UNDEFINED, MAX_ENTRIES)?;
+        let values = finished(&all).await?;
         Ok(js_sys::Array::from(&values)
             .iter()
             .filter_map(|value| {
-                let text = Reflect::get(&value, &INDEX.into()).ok()?.as_string()?;
+                let text: JsString = value.dyn_into().ok()?;
+                // Before the text is copied.
+                if text.length() > MAX_ENTRY_LEN {
+                    return None;
+                }
+                let text = String::from(text);
                 CachedFont::from_saved(serde_json::from_str(&text).ok()?)
             })
             .collect())
@@ -187,7 +215,7 @@ async fn index() -> Result<Vec<CachedFont>, JsValue> {
 async fn font(digest: FontDigest) -> Result<Option<Vec<u8>>, JsValue> {
     let database = open().await?;
     let result = async {
-        let (_, store) = store(&database, IdbTransactionMode::Readonly)?;
+        let store = reading(&database, FONTS)?;
         let value = finished(&store.get(&digest.to_hex().into())?).await?;
         if value.is_undefined() {
             return Ok(None);
@@ -205,9 +233,9 @@ async fn save(key: &str, entry: &str, bytes: &[u8]) -> Result<(), JsValue> {
     let result = async {
         let value = js_sys::Object::new();
         Reflect::set(&value, &BYTES.into(), &Uint8Array::from(bytes))?;
-        Reflect::set(&value, &INDEX.into(), &entry.into())?;
-        let (transaction, store) = store(&database, IdbTransactionMode::Readwrite)?;
-        store.put_with_key(&value, &key.into())?;
+        let (transaction, fonts, index) = writing(&database)?;
+        fonts.put_with_key(&value, &key.into())?;
+        index.put_with_key(&entry.into(), &key.into())?;
         committed(&transaction).await
     }
     .await;
@@ -218,8 +246,10 @@ async fn save(key: &str, entry: &str, bytes: &[u8]) -> Result<(), JsValue> {
 async fn remove(digest: FontDigest) -> Result<(), JsValue> {
     let database = open().await?;
     let result = async {
-        let (transaction, store) = store(&database, IdbTransactionMode::Readwrite)?;
-        store.delete(&digest.to_hex().into())?;
+        let (transaction, fonts, index) = writing(&database)?;
+        let key = digest.to_hex().into();
+        fonts.delete(&key)?;
+        index.delete(&key)?;
         committed(&transaction).await
     }
     .await;
