@@ -66,6 +66,10 @@ pub struct CanvasState {
     pub view: ViewMode,
     /// Frame the hoop in the viewport at the next frame.
     pub fit_pending: bool,
+    /// The viewport and the camera of the last automatic fit, while the user
+    /// has not moved the view: a viewport that changes size (the first
+    /// frames of the web page, a resized window) is framed again.
+    auto_fit: Option<(egui::Vec2, Camera)>,
     /// Frame times for the counter.
     pub frame_stats: FrameStats,
     /// Whether the frame counter is shown (development mode only).
@@ -84,6 +88,7 @@ impl Default for CanvasState {
             camera: Camera::new(),
             view: ViewMode::default(),
             fit_pending: true,
+            auto_fit: None,
             frame_stats: FrameStats::new(),
             show_counter: true,
             bench: None,
@@ -246,10 +251,20 @@ pub fn show(
     let time = ui.input(|i| i.time);
 
     let free = free_area(viewport, scene.free);
-    if std::mem::take(&mut state.fit_pending) {
+    let refit = state
+        .auto_fit
+        .is_some_and(|(size, camera)| size != viewport.size() && camera == state.camera);
+    if std::mem::take(&mut state.fit_pending) || refit {
         state
             .camera
             .fit_in(fit_rect(hoop_mm), viewport, free, FIT_MARGIN_PT);
+        state.auto_fit = Some((viewport.size(), state.camera));
+    } else if state
+        .auto_fit
+        .is_some_and(|(_, camera)| camera != state.camera)
+    {
+        // The user moved the view: it stays where they put it.
+        state.auto_fit = None;
     }
 
     // Before painting, so that the frame shows the view the input just asked for.

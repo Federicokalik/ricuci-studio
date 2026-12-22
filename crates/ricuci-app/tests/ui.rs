@@ -315,3 +315,35 @@ fn typing_in_the_name_field_reaches_the_document() {
 
     assert_eq!(harness.state().document_name(), "Ricamo è à");
 }
+
+/// The web page draws its first frames in a small canvas: the hoop is framed
+/// again when the canvas grows, until the user moves the view.
+#[test]
+fn the_hoop_is_framed_again_when_the_window_grows_until_the_user_zooms() {
+    let bootstrap = egui::Context::default();
+    let app = RicuciApp::new(&bootstrap, StartOptions::default(), None);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(400.0, 300.0))
+        .with_max_steps(16)
+        .with_context_setup(RicuciApp::install)
+        .build_ui_state(|ui, app: &mut RicuciApp| app.show(ui), app);
+    harness.run();
+    let small = harness.state().zoom_percent();
+
+    harness.set_size(egui::vec2(1400.0, 900.0));
+    harness.run();
+    let large = harness.state().zoom_percent();
+    assert!(large > small * 2.0, "{small} % then {large} %");
+
+    // Once the user zooms, a new size keeps their view.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Plus);
+    harness.run();
+    let chosen = harness.state().zoom_percent();
+    harness.set_size(egui::vec2(1000.0, 700.0));
+    harness.run();
+    assert!(
+        (harness.state().zoom_percent() - chosen).abs() < 0.01,
+        "{chosen} % then {} %",
+        harness.state().zoom_percent()
+    );
+}
