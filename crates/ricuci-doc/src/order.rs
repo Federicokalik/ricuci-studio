@@ -10,8 +10,9 @@
 //!   bounding boxes) overlap keep their relative order: what is on top stays
 //!   on top. An object whose cover fails (limits of the geometry) keeps its
 //!   order with every object whose bounding box touches its own.
-//! - A text whose font is missing has no box: what it overlaps is unknown, so
-//!   the order of today stays until the font is there.
+//! - A text whose font is missing, or past the budget of the texts of the
+//!   document ([`crate::stitching`]), has no box: what it overlaps is
+//!   unknown, so the order of today stays until it has one.
 //! - Among the orders that respect that, one with the fewest colour changes,
 //!   found greedily: start from the colour of the first object; at each step
 //!   take every object of the current colour whose predecessors are placed,
@@ -44,7 +45,7 @@ use ricuci_geom::{Area, BooleanError, GRID_MM, Vec2};
 use crate::check::CHECK_WORK_UNITS;
 use crate::document::Document;
 use crate::machine::Thread;
-use crate::object::{Bounds, ObjectBody, ObjectId};
+use crate::object::{Bounds, ObjectId};
 pub(crate) use crate::stitching::Spent;
 use crate::stitching::{Budget, Cover, Covered, StitchCache};
 
@@ -243,12 +244,10 @@ impl BoxPairs {
         doc: &Document,
         cache: &mut StitchCache,
     ) -> (Vec<Option<Bounds>>, Self) {
+        cache.lay_out(doc);
         let bounds: Vec<Option<Bounds>> = doc.objects.iter().map(|o| cache.bounds(o)).collect();
         let mut pairs = Self::of(&bounds);
-        pairs.complete &= !doc.objects.iter().any(|o| match &o.body {
-            ObjectBody::Text(text) => cache.fonts().get(&text.spec.font).is_none(),
-            _ => false,
-        });
+        pairs.complete &= !cache.has_unknown_text(doc);
         (bounds, pairs)
     }
 
@@ -542,6 +541,7 @@ fn depth(area: &Area, p: Vec2) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object::ObjectBody;
     use crate::object::{Object, Shape, StitchSpec};
     use ricuci_stitch::FillParams;
 

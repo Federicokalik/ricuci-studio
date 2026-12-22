@@ -118,6 +118,7 @@ impl Font {
         }
         let info = {
             let face = Face::new(&bytes)?;
+            face.check_font()?;
             let (min_height_mm, max_height_mm) = stroke::heights(&face)?;
             FontInfo {
                 family: family(&face.font),

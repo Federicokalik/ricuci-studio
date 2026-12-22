@@ -94,6 +94,9 @@ impl Document {
         cache: &mut StitchCache,
         budget: &mut Budget,
     ) -> MachineOutput {
+        // The outlines of the texts come first and leave less to the rest; a
+        // budget that ends here refuses the tasks below, one by one.
+        let _ = budget.spend(cache.lay_out(self));
         // One map for every object: a knockout costs one lookup.
         let positions: HashMap<ObjectId, usize> = self
             .objects

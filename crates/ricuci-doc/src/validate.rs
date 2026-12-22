@@ -34,7 +34,7 @@ use crate::area::AREA_TOLERANCE_MM;
 use crate::command::CommandError;
 use crate::document::{
     DocSettings, Document, MAX_BLOCK_POINTS, MAX_CONTOURS, MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES,
-    MAX_OBJECT_NODES, MAX_OBJECTS,
+    MAX_OBJECT_NODES, MAX_OBJECTS, MAX_TEXT_CHARACTERS, MAX_TEXTS,
 };
 use crate::machine::{DesignInfo, Thread};
 use crate::object::{
@@ -421,6 +421,22 @@ pub fn text_object(t: &TextObject) -> Result<(), CommandError> {
     }
 }
 
+/// The texts among `objects`, those of a document, within [`MAX_TEXTS`] and
+/// [`MAX_TEXT_CHARACTERS`].
+pub(crate) fn texts<'a>(objects: impl Iterator<Item = &'a Object>) -> Result<(), CommandError> {
+    let (mut count, mut characters) = (0usize, 0usize);
+    for object in objects {
+        if let ObjectBody::Text(text) = &object.body {
+            count += 1;
+            characters = characters.saturating_add(text.spec.text.chars().count());
+        }
+        if count > MAX_TEXTS || characters > MAX_TEXT_CHARACTERS {
+            return Err(CommandError::InvalidParameter("too many texts"));
+        }
+    }
+    Ok(())
+}
+
 /// Document settings: a trim distance in [0, 1000] mm and an overlap in
 /// [0, [`DocSettings::MAX_OVERLAP_MM`]] mm.
 ///
@@ -455,6 +471,7 @@ pub fn document(doc: &Document) -> Result<(), CommandError> {
     if doc.block_point_count() > MAX_BLOCK_POINTS {
         return Err(CommandError::InvalidParameter("too many block points"));
     }
+    texts(doc.objects.iter())?;
     if doc.next_id > MAX_NEXT_ID {
         return Err(CommandError::InvalidParameter("next_id"));
     }

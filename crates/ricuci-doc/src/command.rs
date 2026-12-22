@@ -299,6 +299,15 @@ impl Command {
                 Ok(())
             }
         }
+        /// The texts of `doc` stay within the limits once `new` takes the
+        /// place of the objects `old`.
+        fn check_texts(doc: &Document, old: &HashSet<ObjectId>, new: &[Object]) -> Result<(), E> {
+            if !new.iter().any(|o| matches!(o.body, ObjectBody::Text(_))) {
+                return Ok(());
+            }
+            let kept = doc.objects.iter().filter(|o| !old.contains(&o.id));
+            crate::validate::texts(kept.chain(new))
+        }
         fn replace(doc: &mut Document, positions: Vec<usize>, objects: Vec<Object>) -> Command {
             let old = positions
                 .into_iter()
@@ -357,6 +366,7 @@ impl Command {
                             .ok_or(E::InvalidParameter("next_id"))?,
                     );
                 }
+                check_texts(doc, &HashSet::new(), objects)?;
                 let inverse = Self::Batch(vec![
                     Self::RemoveObjects {
                         ids: objects.iter().map(|o| o.id).collect(),
@@ -517,6 +527,7 @@ impl Command {
                     check_sizes(nodes, points)?;
                     crate::validate::object(object)?;
                 }
+                check_texts(doc, &ids.iter().copied().collect(), objects)?;
                 Ok(replace(doc, positions, objects.clone()))
             }
             Self::SetContours { id, contours } => {
@@ -578,6 +589,7 @@ impl Command {
                 text.spec.clone_from(spec);
                 text.stitch = *stitch;
                 crate::validate::object(&object)?;
+                check_texts(doc, &HashSet::from([*id]), std::slice::from_ref(&object))?;
                 Ok(replace(doc, positions, vec![object]))
             }
             Self::SetNextId(value) => {

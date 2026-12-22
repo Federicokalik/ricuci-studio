@@ -38,8 +38,8 @@ use ricuci_geom::{
     Area, BooleanError, FillRule, Path, Ring, Seg, Vec2, Vertex, Work, flatten, reduce_vertices,
     ring_from_path, signed_area, sin_cos_deg,
 };
-use ricuci_stitch::{FillParams, SatinFillParams, StitchError, StitchPoint};
-use ricuci_text::{Font, LayoutSpec, TextError, TextLayout, layout};
+use ricuci_stitch::{FillParams, SatinFillParams, StitchError};
+use ricuci_text::{Font, LayoutSpec, TextError, TextLayout, layout, layout_with_work};
 
 use crate::area::{AREA_TOLERANCE_MM, TASK_UNITS};
 use crate::command::Command;
@@ -49,7 +49,7 @@ use crate::object::{
     TextObject, TextStitch,
 };
 use crate::pick::segment_distance_squared;
-use crate::stitching::{Budget, Cover, StitchCache, chain_pieces};
+use crate::stitching::{Budget, Cover, StitchCache, Stitched, chain_pieces};
 
 /// Why a text has no stitches when its font is not in the library: the
 /// check reads it (`Rule::MissingFont`).
@@ -238,8 +238,13 @@ pub(crate) struct Group {
     whole: bool,
 }
 
-/// The outline of `text` written with `font`.
-pub(crate) fn outline(font: &Font, text: &TextObject) -> Result<Outline, StitchError> {
+/// Work of a vertex of a flattened outline, in the units of
+/// [`ricuci_text::layout_with_work`].
+const VERTEX_WORK: u64 = 16;
+
+/// The outline of `text` written with `font`, and the work it took, an error
+/// included: it depends on the text and the font only (ADR 0018).
+pub(crate) fn outline(font: &Font, text: &TextObject) -> (Result<Outline, StitchError>, u64) {
     let spec = LayoutSpec {
         text: text.spec.text.clone(),
         height_mm: text.spec.height_mm,
@@ -247,14 +252,27 @@ pub(crate) fn outline(font: &Font, text: &TextObject) -> Result<Outline, StitchE
         kerning: text.spec.kerning,
         layout: text.spec.layout,
     };
-    let placed = layout(font, &spec).map_err(|error| match error {
-        TextError::TooLarge => StitchError::TooLarge,
-        TextError::InvalidParameter { name } => StitchError::InvalidParameter { name },
-        _ => StitchError::EmptyGeometry,
-    })?;
+    let (placed, work) = layout_with_work(font, &spec);
+    let mut count = 0;
+    let outline = placed
+        .map_err(|error| match error {
+            TextError::TooLarge => StitchError::TooLarge,
+            TextError::InvalidParameter { name } => StitchError::InvalidParameter { name },
+            _ => StitchError::EmptyGeometry,
+        })
+        .and_then(|placed| flattened(placed, text, &mut count));
+    (outline, work + VERTEX_WORK * count as u64)
+}
+
+/// The outline of the letters `placed` of `text`; `count` gets its vertices,
+/// counted before they are made.
+fn flattened(
+    placed: ricuci_text::Layout,
+    text: &TextObject,
+    count: &mut usize,
+) -> Result<Outline, StitchError> {
     let (sin, cos) = sin_cos_deg(text.placement.angle_deg);
     let origin = text.placement.origin;
-    let mut count = 0;
     let mut out = Outline {
         letters: Vec::with_capacity(placed.glyphs.len()),
         bounds: None,
@@ -269,7 +287,7 @@ pub(crate) fn outline(font: &Font, text: &TextObject) -> Result<Outline, StitchE
             if !within_range(&path) {
                 return Err(StitchError::TooLarge);
             }
-            crate::validate::count_path(&path, &mut count).map_err(|_| StitchError::TooLarge)?;
+            crate::validate::count_path(&path, count).map_err(|_| StitchError::TooLarge)?;
             if let Some(ring) = ring_from_path(&path, AREA_TOLERANCE_MM) {
                 out.vertices += ring.len();
                 paths.push(path);
@@ -448,14 +466,42 @@ fn reduced(ring: &Ring, tolerance: f64) -> Path {
     }
 }
 
+/// Units of a stitch of a running text: made without a budget of its own.
+const RUNNING_WORK: u64 = 40;
+
 /// The stitches of `text`, from its outline and its cover (module
-/// contract).
+/// contract), within `units` of work, with the units they took:
+/// [`BooleanError::TooComplex`] when they ran out.
 pub(crate) fn stitches(
     text: &TextObject,
     outline: &Outline,
     cover: &Cover,
     trim_jump_mm: f64,
-) -> Result<Arc<[StitchPoint]>, StitchError> {
+    units: u64,
+) -> (Result<Stitched, BooleanError>, u64) {
+    let mut left = units;
+    let result = sewn(text, outline, cover, trim_jump_mm, &mut left);
+    if left == 0 && result == Err(StitchError::TooLarge) {
+        (Err(BooleanError::TooComplex), units)
+    } else {
+        (Ok(result), units - left)
+    }
+}
+
+/// Takes `spent` from `left`; past it nothing is left.
+fn charge(left: &mut u64, spent: u64) -> Result<(), StitchError> {
+    let rest = left.checked_sub(spent);
+    *left = rest.unwrap_or(0);
+    rest.map(|_| ()).ok_or(StitchError::TooLarge)
+}
+
+fn sewn(
+    text: &TextObject,
+    outline: &Outline,
+    cover: &Cover,
+    trim_jump_mm: f64,
+    left: &mut u64,
+) -> Stitched {
     let turn = text.placement.angle_deg;
     let trim = text.spec.tie_letters.then_some(trim_jump_mm);
     let mut points = Vec::new();
@@ -469,22 +515,38 @@ pub(crate) fn stitches(
                 };
                 pieces
                     .iter()
-                    .map(|piece| ricuci_stitch::satin_fill(&piece.to_region(), &params))
+                    .map(|piece| {
+                        let (run, spent) =
+                            ricuci_stitch::satin_fill_within(&piece.to_region(), &params, *left);
+                        charge(left, spent)?;
+                        run
+                    })
                     .collect::<Result<Vec<_>, _>>()?
             }
             TextStitch::Fill(p) => {
                 let params = turned_fill(p, turn);
                 pieces
                     .iter()
-                    .map(|piece| ricuci_stitch::fill(&piece.to_region(), &params))
+                    .map(|piece| {
+                        let (run, spent) =
+                            ricuci_stitch::fill_within(&piece.to_region(), &params, *left);
+                        charge(left, spent)?;
+                        run
+                    })
                     .collect::<Result<Vec<_>, _>>()?
             }
             TextStitch::Running(p) => outline
                 .paths(&cover.area, group, p.curve_tolerance)
                 .iter()
-                .map(|path| ricuci_stitch::running(path, p))
+                .map(|path| {
+                    let run = ricuci_stitch::running(path, p)?;
+                    charge(left, RUNNING_WORK * run.len() as u64)?;
+                    Ok(run)
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         };
+        // The nearest piece next: every piece is compared with the others.
+        charge(left, (runs.len() as u64).saturating_pow(2))?;
         chain_pieces(&mut points, runs, trim)?;
     }
     if points.is_empty() {
@@ -527,9 +589,10 @@ pub fn to_shapes(cache: &mut StitchCache, doc: &Document, id: ObjectId) -> Optio
     let ObjectBody::Text(text) = &object.body else {
         return None;
     };
-    let outline = cache.outline(object)?.ok()?;
+    // Alone, whatever the budget of the texts of the document says.
+    let outline = cache.outline_alone(object)?.ok()?;
     let cover = cache
-        .letters(object, &mut Budget::new(TASK_UNITS))
+        .letters_of(object, Some(&outline), &mut Budget::new(TASK_UNITS))
         .ok()?
         .ok()??;
     let mut bodies: Vec<ObjectBody> = Vec::new();

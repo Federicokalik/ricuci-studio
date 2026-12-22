@@ -18,8 +18,8 @@ use crate::{
     zones::{self, ALLOCATION, Anchor, Budget, Ring, STEP},
 };
 use ricuci_geom::{
-    Area, BooleanError, Piece, divide_segment, flatten, offset, reduce_vertices, rotate_closed,
-    signed_area,
+    Area, BooleanError, Piece, Work, divide_segment, flatten, offset_within, reduce_vertices,
+    rotate_closed, signed_area,
 };
 
 /// Longest stitch of the placement and of the tack-down line, mm.
@@ -30,6 +30,23 @@ const TRAVEL_PITCH: f64 = 2.5;
 
 /// Distance of the tack-down line from the contour, mm.
 const TACK_INSET: f64 = 0.5;
+
+/// How far the tack-down line may leave the nodes of the contour before the
+/// offset, mm: the first value, or the next ones for a piece with more than
+/// [`TACK_VERTICES`] vertices.
+const TACK_TOLERANCES: [f64; 3] = [0.05, 0.1, 0.2];
+
+/// Vertices of the contours whose offset takes a few hundredths of a second.
+const TACK_VERTICES: usize = 600;
+
+/// Most work of the offset of one piece, in units of `ricuci_geom`: about
+/// 0.02 s in a release build. A contour with thousands of teeth thinner than
+/// the inset is over it: its tack-down line is on the contour.
+const TACK_WORK: u64 = 3_000_000;
+
+/// Units of [`Budget`] for one of `ricuci_geom` in the offset, whose narrow
+/// bands are the slowest measured.
+const TACK_UNIT: usize = 2;
 
 /// Edges of a ring in one box of the bridge search.
 const CHUNK: usize = 32;
@@ -325,21 +342,28 @@ fn sew(
 }
 
 /// The tack-down line: the contours moved [`TACK_INSET`] into the piece.
-/// Empty when the piece is too thin for it.
+/// Empty when the piece is too thin for it, or when the offset takes more
+/// than [`TACK_WORK`].
 ///
 /// The nodes of the contours do not matter here: a simpler line within
-/// 0.05 mm of them keeps the offset fast on a contour with thousands of
-/// nodes.
+/// [`TACK_TOLERANCES`] of them keeps the offset fast on a contour with
+/// thousands of nodes.
 fn tack_rings(contours: &[Vec<Vec2>], budget: &mut Budget) -> Result<Vec<Vec<Vec2>>, StitchError> {
-    let mut rings = Vec::with_capacity(contours.len());
-    for contour in contours {
-        let mut ring = simplify(contour, 0.05, budget)?;
-        ring.pop();
-        if ring.len() < 3 {
-            // Thinner than the tolerance.
-            ring = contour[..contour.len() - 1].to_vec();
+    let mut rings: Vec<Vec<Vec2>> = Vec::new();
+    for tolerance in TACK_TOLERANCES {
+        rings.clear();
+        for contour in contours {
+            let mut ring = simplify(contour, tolerance, budget)?;
+            ring.pop();
+            if ring.len() < 3 {
+                // Thinner than the tolerance.
+                ring = contour[..contour.len() - 1].to_vec();
+            }
+            rings.push(ring);
         }
-        rings.push(ring);
+        if rings.iter().map(Vec::len).sum::<usize>() <= TACK_VERTICES {
+            break;
+        }
     }
     let mut rings = rings.into_iter();
     let area = Area {
@@ -348,19 +372,28 @@ fn tack_rings(contours: &[Vec<Vec2>], budget: &mut Budget) -> Result<Vec<Vec<Vec
             holes: rings.collect(),
         }],
     };
-    let inner = offset(&area, -TACK_INSET, 2.0).map_err(|error| match error {
-        BooleanError::OutOfRange => StitchError::NonFinite,
-        _ => StitchError::TooLarge,
-    })?;
+    let units = TACK_WORK.min((budget.left() / TACK_UNIT) as u64);
+    let mut work = Work::new(units);
+    let inner = offset_within(&area, -TACK_INSET, 2.0, &mut work);
+    if matches!(inner, Err(BooleanError::TooComplex)) && units < TACK_WORK {
+        // The budget of the caller is over, not the one of the offset.
+        budget.spend(usize::MAX)?;
+    }
+    budget.spend_each(work.spent().min(units) as usize, TACK_UNIT)?;
+    let inner = match inner {
+        Err(BooleanError::TooComplex) => return Ok(Vec::new()),
+        Err(BooleanError::OutOfRange) => return Err(StitchError::NonFinite),
+        Err(_) => return Err(StitchError::TooLarge),
+        Ok(inner) => inner,
+    };
     Ok(inner.rings().map(|ring| zones::closed(ring)).collect())
 }
 
 pub(crate) fn generate(
     region: &Region,
     params: &AppliqueParams,
+    budget: &mut Budget,
 ) -> Result<Vec<StitchPoint>, StitchError> {
-    let mut budget = Budget::new(zones::WORK_BUDGET);
-    let budget = &mut budget;
     let origin = region.outer.start;
     let mut rings = Vec::with_capacity(1 + region.holes.len());
     for (k, path) in std::iter::once(&region.outer)
@@ -477,6 +510,10 @@ mod tests {
     use super::*;
     use crate::Path;
     use ricuci_geom::sin_cos_deg;
+
+    fn generate(region: &Region, params: &AppliqueParams) -> Result<Vec<StitchPoint>, StitchError> {
+        super::generate(region, params, &mut Budget::new(zones::WORK_BUDGET))
+    }
 
     fn v(x: f64, y: f64) -> Vec2 {
         Vec2::new(x, y)

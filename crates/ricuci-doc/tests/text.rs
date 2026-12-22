@@ -290,9 +290,15 @@ fn a_text_is_picked_moved_and_rotated() {
         background(0),
         text(1, "I", BuiltinFont::BebasNeue, 20.0, satin()),
     ]);
-    let cache = StitchCache::new();
+    let mut cache = StitchCache::new();
     let id = ObjectId(1);
     let middle = Vec2::new(0.0, 10.0);
+    // The pointer never lays out a text: nothing before the first export.
+    assert_eq!(doc.pick_with(&cache, middle, 0.5), Some(ObjectId(0)));
+    assert_eq!(doc.bounds_of_with(&cache, &[id]), None);
+    assert!(cache.text_rings(&doc.objects[1]).is_empty());
+    let _ = doc.to_machine(&mut cache);
+    assert!(!cache.text_rings(&doc.objects[1]).is_empty());
     assert_eq!(doc.pick_with(&cache, middle, 0.5), Some(id));
     assert_eq!(doc.pick(middle, 0.5), Some(ObjectId(0)), "no fonts there");
     assert_eq!(
@@ -307,7 +313,8 @@ fn a_text_is_picked_moved_and_rotated() {
     };
     assert_eq!(doc.pick_rect_with(&cache, around), [id]);
 
-    // The outline of the letters follows the commands, warm cache or not.
+    // The outline of the letters follows the commands once the design is
+    // exported again, warm cache or not.
     let mut warm = StitchCache::new();
     let _ = sewn(&doc, &mut warm, 1);
     for op in [
@@ -321,6 +328,10 @@ fn a_text_is_picked_moved_and_rotated() {
         Command::Transform { ids: vec![id], op }
             .apply(&mut doc)
             .unwrap();
+        assert_eq!(doc.bounds_of_with(&warm, &[id]), None, "an old outline");
+        let _ = doc.to_machine(&mut warm);
+        cache = StitchCache::new();
+        let _ = doc.to_machine(&mut cache);
         let after = doc.bounds_of_with(&warm, &[id]).unwrap();
         assert_eq!(doc.bounds_of_with(&cache, &[id]), Some(after));
         let expected = op.apply_point(before.center());
@@ -335,6 +346,7 @@ fn a_text_is_picked_moved_and_rotated() {
     // A running text is picked on its outlines only.
     let running = TextStitch::Running(RunningParams::default());
     let line = doc_of(vec![text(0, "I", BuiltinFont::BebasNeue, 20.0, running)]);
+    let _ = line.to_machine(&mut cache);
     assert_eq!(line.pick_with(&cache, middle, 0.1), None);
     let edge = line.bounds_of_with(&cache, &[ObjectId(0)]).unwrap().max;
     assert!(
@@ -542,4 +554,79 @@ fn a_text_without_letters_is_refused_not_a_panic() {
     )]);
     let output = doc.to_machine(&mut StitchCache::new());
     assert_eq!(output.skipped[0].error, ricuci_doc::StitchError::TooLarge);
+}
+
+/// At most 1000 texts and 40 000 characters, from a file or a command; undo
+/// always works.
+#[test]
+fn a_document_has_a_limit_of_texts() {
+    use ricuci_doc::{MAX_TEXT_CHARACTERS, MAX_TEXTS, validate};
+    let many = |count: usize, characters: usize| {
+        let words = "a".repeat(characters);
+        doc_of(
+            (0..count as u64)
+                .map(|id| text(id, &words, BuiltinFont::Pacifico, 10.0, satin()))
+                .collect(),
+        )
+    };
+    let refused = Err(ricuci_doc::CommandError::InvalidParameter("too many texts"));
+    assert_eq!(validate::document(&many(MAX_TEXTS + 1, 1)), refused);
+    assert_eq!(
+        validate::document(&many(MAX_TEXT_CHARACTERS / 200 + 1, 200)),
+        refused
+    );
+    for full in [many(MAX_TEXTS, 1), many(MAX_TEXT_CHARACTERS / 200, 200)] {
+        assert_eq!(validate::document(&full), Ok(()));
+        let mut doc = full.clone();
+        let one = text(doc.next_id, "a", BuiltinFont::Pacifico, 10.0, satin());
+        let add = Command::AddObjects {
+            index: 0,
+            objects: vec![one],
+        };
+        assert_eq!(add.apply(&mut doc).map(|_| ()), refused);
+        assert_eq!(doc, full, "a refused command changes nothing");
+        let undo = Command::RemoveObjects {
+            ids: vec![ObjectId(0), ObjectId(1)],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        undo.apply(&mut doc).unwrap();
+        assert_eq!(doc.objects, full.objects);
+    }
+    // A longer text in the place of a short one.
+    let mut objects = many(MAX_TEXT_CHARACTERS / 200, 200).objects;
+    spec_of(&mut objects[0]).spec.text = "a".into();
+    let mut doc = doc_of(objects);
+    let grown = |characters: usize| {
+        let mut object = doc.objects[0].clone();
+        spec_of(&mut object).spec.text = "a".repeat(characters);
+        object
+    };
+    let extra = text(
+        doc.next_id,
+        &"a".repeat(199),
+        BuiltinFont::Pacifico,
+        10.0,
+        satin(),
+    );
+    let (short, long) = (grown(1), grown(2));
+    Command::AddObjects {
+        index: 0,
+        objects: vec![extra],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let replace = |object: &Object| Command::ReplaceObjects {
+        objects: vec![object.clone()],
+    };
+    assert!(replace(&short).apply(&mut doc).is_ok());
+    assert_eq!(replace(&long).apply(&mut doc).map(|_| ()), refused);
+    let mut long = long;
+    let text = spec_of(&mut long);
+    let set = Command::SetText {
+        id: ObjectId(0),
+        spec: text.spec.clone(),
+        stitch: text.stitch,
+    };
+    assert_eq!(set.apply(&mut doc).map(|_| ()), refused);
 }

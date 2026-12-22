@@ -29,10 +29,11 @@ mod kern;
 mod layout;
 mod outline;
 mod stroke;
+mod work;
 
 pub use builtin::BuiltinFont;
 pub use font::{Font, FontDigest};
-pub use layout::{Layout, LayoutSpec, PlacedGlyph, TextLayout, layout, missing};
+pub use layout::{Layout, LayoutSpec, PlacedGlyph, TextLayout, layout, layout_with_work, missing};
 pub use ricuci_geom::{Path, Seg, Vec2};
 
 use std::fmt;
@@ -48,6 +49,14 @@ pub const MAX_GLYPH_POINTS: usize = 20_000;
 
 /// Most outline points in one layout.
 pub const MAX_LAYOUT_POINTS: usize = 400_000;
+
+/// Most work of one layout, in units of a few nanoseconds: the glyphs it
+/// draws (each once), its points and its kerning. A layout past it is
+/// refused. 200 letters of a built-in font take less than a tenth of it.
+pub const MAX_LAYOUT_WORK: u64 = 5_000_000;
+
+/// Work of any layout: the tables of the font are read again.
+const LAYOUT_BASE_WORK: u64 = 5_000;
 
 /// Height of the middle letter of a monogram, as a multiple of the height
 /// of the side letters (ADR 0019, point 4).

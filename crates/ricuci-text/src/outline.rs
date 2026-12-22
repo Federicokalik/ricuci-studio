@@ -6,13 +6,18 @@
 //! TrueType coordinates arrive as `f32` values that hold integers or halves,
 //! CFF ones as 16.16 fixed-point numbers: the conversion to `f64` is exact.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use ricuci_geom::{Path, Seg, Vec2};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphFormat, OutlinePen};
 use skrifa::raw::TableProvider as _;
 use skrifa::{FontRef, GlyphId, MetadataProvider as _, OutlineGlyphCollection, Tag};
 
-use crate::{MAX_GLYPH_POINTS, TextError};
+use crate::work::Meter;
+use crate::{MAX_GLYPH_POINTS, MAX_LAYOUT_WORK, TextError};
 
 /// Outline tables, in order of preference.
 const FORMATS: [([u8; 4], OutlineGlyphFormat); 3] = [
@@ -31,7 +36,15 @@ pub(crate) struct Face<'a> {
     charmap: skrifa::charmap::Charmap<'a>,
     metrics: skrifa::metrics::GlyphMetrics<'a>,
     pub(crate) units_per_em: f64,
+    meter: Meter<'a>,
+    /// The outlines made so far: a letter that comes back costs nothing.
+    drawn: RefCell<HashMap<GlyphId, Drawn>>,
+    /// Work done with this face ([`crate::layout_with_work`]).
+    work: Cell<u64>,
 }
+
+/// The rings of a glyph, or why it has none.
+type Drawn = Result<Rc<[Path]>, TextError>;
 
 impl<'a> Face<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, TextError> {
@@ -42,10 +55,15 @@ impl<'a> Face<'a> {
         }
         // The table is chosen here, not by `skrifa`: its default order starts
         // with `VARC`, whose transforms use the platform sine and cosine.
-        let outlines = FORMATS
+        let (outlines, format) = FORMATS
             .iter()
             .filter(|(tag, _)| present(tag))
-            .find_map(|(_, format)| OutlineGlyphCollection::with_format(&font, *format))
+            .find_map(|(_, format)| {
+                Some((
+                    OutlineGlyphCollection::with_format(&font, *format)?,
+                    *format,
+                ))
+            })
             .ok_or(TextError::Malformed)?;
         let units_per_em = font
             .head()
@@ -59,8 +77,31 @@ impl<'a> Face<'a> {
             metrics: font.glyph_metrics(Size::unscaled(), LocationRef::default()),
             outlines,
             units_per_em: f64::from(units_per_em),
+            meter: Meter::new(&font, format),
+            drawn: RefCell::default(),
+            work: Cell::new(0),
             font,
         })
+    }
+
+    /// Refuses a font whose tables are slow to read for every layout.
+    pub(crate) fn check_font(&self) -> Result<(), TextError> {
+        self.meter.check_font(&self.font)
+    }
+
+    /// Work done so far.
+    pub(crate) fn work(&self) -> u64 {
+        self.work.get()
+    }
+
+    /// Adds `units` of work.
+    pub(crate) fn charge(&self, units: u64) -> Result<(), TextError> {
+        let work = self.work.get().saturating_add(units);
+        self.work.set(work.min(MAX_LAYOUT_WORK));
+        if work > MAX_LAYOUT_WORK {
+            return Err(TextError::TooLarge);
+        }
+        Ok(())
     }
 
     pub(crate) fn glyph(&self, ch: char) -> Option<GlyphId> {
@@ -75,8 +116,27 @@ impl<'a> Face<'a> {
             .ok_or(TextError::Malformed)
     }
 
-    /// Closed rings of a glyph, font units.
-    pub(crate) fn rings(&self, glyph: GlyphId) -> Result<Vec<Path>, TextError> {
+    /// Closed rings of a glyph, font units; drawn once.
+    pub(crate) fn rings(&self, glyph: GlyphId) -> Drawn {
+        if let Some(drawn) = self.drawn.borrow().get(&glyph) {
+            return drawn.clone();
+        }
+        let drawn = self.draw(glyph).map(Rc::from);
+        self.drawn.borrow_mut().insert(glyph, drawn.clone());
+        drawn
+    }
+
+    fn draw(&self, glyph: GlyphId) -> Result<Vec<Path>, TextError> {
+        let left = MAX_LAYOUT_WORK - self.work.get();
+        match self.meter.glyph(glyph, left) {
+            Ok(work) => self.charge(work)?,
+            Err(error) => {
+                // Refused after at most this work.
+                self.work
+                    .set(self.work.get() + left.min(crate::work::MAX_GLYPH_WORK));
+                return Err(error);
+            }
+        }
         let outline = self.outlines.get(glyph).ok_or(TextError::Malformed)?;
         let mut pen = RingPen::default();
         outline
@@ -145,7 +205,8 @@ pub(crate) fn flatten(ring: &Path) -> Vec<Vec2> {
     out
 }
 
-/// Collects closed rings and stops storing at [`MAX_GLYPH_POINTS`].
+/// Collects closed rings and stops storing at [`MAX_GLYPH_POINTS`], counted
+/// on the calls: a repeated point is not stored, but counts.
 #[derive(Default)]
 struct RingPen {
     rings: Vec<Path>,
@@ -205,7 +266,9 @@ impl OutlinePen for RingPen {
     fn line_to(&mut self, x: f32, y: f32) {
         let to = vec(x, y);
         // Repeated points add nothing and would be extra nodes.
-        if to != self.at {
+        if to == self.at {
+            self.points += 1;
+        } else {
             self.push(1, Seg::Line(to));
         }
     }
@@ -249,6 +312,22 @@ mod tests {
             )]
         );
         assert_eq!(point_count(&rings), 4);
+    }
+
+    #[test]
+    fn repeated_points_count_for_the_limit() {
+        for (calls, expected) in [
+            (MAX_GLYPH_POINTS - 1, None),
+            (MAX_GLYPH_POINTS, Some(TextError::TooLarge)),
+        ] {
+            let mut pen = RingPen::default();
+            pen.move_to(0.0, 0.0);
+            for _ in 0..calls {
+                pen.line_to(0.0, 0.0);
+            }
+            pen.close();
+            assert_eq!(pen.finish().err(), expected);
+        }
     }
 
     #[test]

@@ -74,7 +74,6 @@ impl Budget {
         self.spend(count.saturating_mul(units))
     }
 
-    #[cfg(test)]
     pub(crate) fn left(&self) -> usize {
         self.left
     }

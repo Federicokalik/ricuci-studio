@@ -5,7 +5,8 @@
 //! table, format 0. A table that does not read gives no kerning.
 //!
 //! The tables are untrusted: the number of lookups and subtables visited is
-//! capped, so a hostile font cannot make a layout slow.
+//! capped, and the work is charged to the layout ([`Kerning::pair_work`]), so
+//! a hostile font cannot make a layout slow.
 
 use skrifa::raw::TableProvider as _;
 use skrifa::raw::tables::gpos::{Gpos, PairPos, PositionSubtables};
@@ -14,6 +15,9 @@ use skrifa::{FontRef, GlyphId, Tag};
 
 /// Most lookups or subtables read; real fonts have far fewer.
 const MAX_SUBTABLES: usize = 4096;
+
+/// Work of a subtable read for a pair: a few binary searches.
+const SUBTABLE_WORK: u64 = 32;
 
 /// Scripts whose `kern` feature is used, in order of preference.
 const SCRIPTS: [[u8; 4]; 2] = [*b"latn", *b"DFLT"];
@@ -41,6 +45,25 @@ impl<'a> Kerning<'a> {
         } else {
             Self::Table(tables)
         }
+    }
+
+    /// Subtables read for a pair, at most.
+    fn subtables(&self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Gpos(lookups) => lookups.iter().map(|l| l.len() as u64).sum(),
+            Self::Table(tables) => tables.len() as u64,
+        }
+    }
+
+    /// Work of [`Self::new`].
+    pub(crate) fn setup_work(&self) -> u64 {
+        self.subtables() * SUBTABLE_WORK
+    }
+
+    /// Work of [`Self::pair`], at most.
+    pub(crate) fn pair_work(&self) -> u64 {
+        self.subtables() * SUBTABLE_WORK
     }
 
     /// Change of the advance of `left` before `right`, font units.
