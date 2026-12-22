@@ -167,6 +167,9 @@ pub struct Editor {
     /// A text the user asked to edit with a double click (the app opens the
     /// Lettering page with it).
     open_text: Option<ObjectId>,
+    /// A font the user asked to download again from the properties (the app
+    /// passes it to the font libraries).
+    redownload: Option<ricuci_doc::FontRef>,
     /// Active tool.
     pub tool: Tool,
     /// Simple or Expert.
@@ -227,6 +230,7 @@ impl Editor {
             selection: Vec::new(),
             selected_node: None,
             open_text: None,
+            redownload: None,
             tool: Tool::default(),
             mode: Mode::default(),
             panels: PanelStyle::default(),
@@ -433,6 +437,26 @@ impl Editor {
     /// The text to open in the Lettering page, once.
     pub fn take_open_text(&mut self) -> Option<ObjectId> {
         self.open_text.take()
+    }
+
+    /// Asks the app to download `font` again (a missing font of a text).
+    pub fn request_redownload(&mut self, font: ricuci_doc::FontRef) {
+        self.redownload = Some(font);
+    }
+
+    /// The font to download again, once.
+    pub fn take_redownload(&mut self) -> Option<ricuci_doc::FontRef> {
+        self.redownload.take()
+    }
+
+    /// The flattened outlines of the letters of the text `id`, in the design
+    /// (mm, y up); empty for another object or a missing font.
+    #[must_use]
+    pub fn text_rings(&self, id: ObjectId) -> Vec<Vec<Vec2>> {
+        self.doc
+            .object(id)
+            .map(|object| self.cache.text_rings(object))
+            .unwrap_or_default()
     }
 
     /// The topmost object under `point`, texts included

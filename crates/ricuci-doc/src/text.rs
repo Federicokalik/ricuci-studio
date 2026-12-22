@@ -309,6 +309,12 @@ fn within_range(path: &Path) -> bool {
 }
 
 impl Outline {
+    /// The flattened closed outlines of every letter, in the design (mm,
+    /// y up), letter by letter: what the editor draws as the outline.
+    pub(crate) fn rings(&self) -> impl Iterator<Item = &Ring> {
+        self.letters.iter().flat_map(|letter| letter.rings.iter())
+    }
+
     /// The cover of the letters and their groups (module contract), charging
     /// `work`.
     pub(crate) fn groups_within(

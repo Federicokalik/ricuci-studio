@@ -756,6 +756,9 @@ impl RicuciApp {
         self.smooth_zoom = canvas::smooth_zoom(ui);
         self.poll_files(&ctx);
         self.poll_dropped(&ctx);
+        if let Some(font) = self.editor.take_redownload() {
+            self.fonts_online.redownload(&font);
+        }
         self.fonts_online.poll(&ctx, &mut self.editor);
 
         match self.page {

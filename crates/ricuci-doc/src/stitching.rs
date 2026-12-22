@@ -1056,6 +1056,18 @@ impl StitchCache {
         Some(crate::text::outline(font, text).map(Arc::new))
     }
 
+    /// The flattened outlines of the letters of the text `object`, in the
+    /// design (mm, y up), without changing the cache: what the editor draws
+    /// for a text. Empty when the font is missing or the object is not a
+    /// text.
+    #[must_use]
+    pub fn text_rings(&self, object: &Object) -> Vec<Vec<Vec2>> {
+        match self.peek_outline(object) {
+            Some(Ok(outline)) => outline.rings().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The bounding box of `object` ([`Object::bounds`]; the outlines of the
     /// letters for a text), without changing the cache.
     pub(crate) fn peek_bounds(&self, object: &Object) -> Option<Bounds> {

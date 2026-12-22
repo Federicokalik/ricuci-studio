@@ -333,6 +333,12 @@ impl FontsOnline {
         self.chosen.take()
     }
 
+    /// The fonts of the user (downloaded or from the computer) that the
+    /// cache index lists, for the font list of the Lettering page.
+    pub fn user_fonts(&mut self) -> Vec<CachedFont> {
+        self.cache.list().to_vec()
+    }
+
     /// Whether the user accepted `source`.
     pub fn has_consent(&mut self, source: SourceId) -> bool {
         self.consent.is_given(source)
