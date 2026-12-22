@@ -25,7 +25,10 @@ pub mod catalog;
 
 mod builtin;
 mod font;
+mod kern;
 mod layout;
+mod outline;
+mod stroke;
 
 pub use builtin::BuiltinFont;
 pub use font::{Font, FontDigest};
