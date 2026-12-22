@@ -391,6 +391,21 @@ pub(crate) fn interact(
         return true;
     }
 
+    // A double click on a text opens it in the Lettering page.
+    if input.double_clicked
+        && let Some(click) = input.click_model
+        && let Some(id) = editor.pick(click, tolerance)
+        && matches!(
+            editor.document().object(id).map(|o| &o.body),
+            Some(ricuci_doc::ObjectBody::Text(_))
+        )
+    {
+        editor.set_selection(vec![id]);
+        editor.set_selected_node(None);
+        editor.request_open_text(id);
+        return true;
+    }
+
     if input.clicked
         && let Some(click) = input.click_model
     {

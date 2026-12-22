@@ -801,6 +801,9 @@ impl RicuciApp {
             show_issues,
         };
         let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
+        if self.editor.take_open_text().is_some() {
+            self.page = crate::pages::Page::Lettering;
+        }
         self.viewport = output.viewport;
         self.cursor_mm = output.cursor_mm;
         if output.toggle_density {

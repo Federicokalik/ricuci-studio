@@ -164,6 +164,9 @@ pub struct Editor {
     cache: StitchCache,
     selection: Vec<ObjectId>,
     selected_node: Option<NodeRef>,
+    /// A text the user asked to edit with a double click (the app opens the
+    /// Lettering page with it).
+    open_text: Option<ObjectId>,
     /// Active tool.
     pub tool: Tool,
     /// Simple or Expert.
@@ -223,6 +226,7 @@ impl Editor {
             cache: StitchCache::new(),
             selection: Vec::new(),
             selected_node: None,
+            open_text: None,
             tool: Tool::default(),
             mode: Mode::default(),
             panels: PanelStyle::default(),
@@ -419,6 +423,16 @@ impl Editor {
     /// Chooses a node (its object must be selected) or none.
     pub fn set_selected_node(&mut self, node: Option<NodeRef>) {
         self.selected_node = node.filter(|n| self.selection.contains(&n.object));
+    }
+
+    /// Asks the app to open the Lettering page on the text `id`.
+    pub fn request_open_text(&mut self, id: ObjectId) {
+        self.open_text = Some(id);
+    }
+
+    /// The text to open in the Lettering page, once.
+    pub fn take_open_text(&mut self) -> Option<ObjectId> {
+        self.open_text.take()
     }
 
     /// The topmost object under `point`, texts included
