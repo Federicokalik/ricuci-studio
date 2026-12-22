@@ -84,7 +84,6 @@ fn path_points(path: &[PathEl]) -> Vec<[f64; 2]> {
 }
 
 #[test]
-#[ignore = "P8 R"]
 fn the_sheet_is_to_scale() {
     let sheet = placement_sheet(&input()).unwrap();
     assert_eq!(sheet.pages.len(), 1);
@@ -192,7 +191,6 @@ fn has_horizontal_segment(stream: &[u8], length: f64) -> bool {
 }
 
 #[test]
-#[ignore = "P8 R"]
 fn the_pdf_is_to_scale_and_deterministic() {
     let sheet = placement_sheet(&input()).unwrap();
     let pdf = to_pdf(&sheet, &fonts()).unwrap();
