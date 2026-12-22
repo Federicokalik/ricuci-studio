@@ -94,6 +94,7 @@ impl Document {
         cache: &mut StitchCache,
         budget: &mut Budget,
     ) -> MachineOutput {
+        cache.lay_out(self);
         // One map for every object: a knockout costs one lookup.
         let positions: HashMap<ObjectId, usize> = self
             .objects

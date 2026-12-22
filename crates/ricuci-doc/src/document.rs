@@ -21,6 +21,15 @@ pub const MAX_CONTOURS: usize = 64;
 /// Most knockouts of one fill shape (ADR 0017).
 pub const MAX_KNOCKOUTS: usize = 64;
 
+/// Most text objects in a document (P7 security review). With
+/// [`MAX_TEXT_CHARACTERS`] it bounds what is read of the texts at every
+/// update, stitches or not.
+pub const MAX_TEXTS: usize = 1_000;
+
+/// Most characters in a document, every text together: 200 texts of the
+/// greatest length.
+pub const MAX_TEXT_CHARACTERS: usize = 40_000;
+
 /// Largest next object id.
 pub const MAX_NEXT_ID: u64 = 1 << 53;
 

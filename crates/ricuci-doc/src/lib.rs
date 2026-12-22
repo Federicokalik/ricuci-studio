@@ -49,7 +49,8 @@ pub mod validate;
 pub use command::{Command, CommandError, CommandKind};
 pub use document::{
     DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_CONTOURS, MAX_DOCUMENT_STITCHES,
-    MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
+    MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS, MAX_TEXT_CHARACTERS,
+    MAX_TEXTS,
 };
 pub use export::{DOC_WORK_UNITS, MachineOutput, ObjectSpan, SkippedObject};
 pub use fonts::FontLibrary;

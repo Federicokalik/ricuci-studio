@@ -39,7 +39,7 @@ use ricuci_geom::{
     ring_from_path, signed_area, sin_cos_deg,
 };
 use ricuci_stitch::{FillParams, SatinFillParams, StitchError, StitchPoint};
-use ricuci_text::{Font, LayoutSpec, TextError, TextLayout, layout};
+use ricuci_text::{Font, LayoutSpec, TextError, TextLayout, layout, layout_with_work};
 
 use crate::area::{AREA_TOLERANCE_MM, TASK_UNITS};
 use crate::command::Command;
@@ -238,8 +238,13 @@ pub(crate) struct Group {
     whole: bool,
 }
 
-/// The outline of `text` written with `font`.
-pub(crate) fn outline(font: &Font, text: &TextObject) -> Result<Outline, StitchError> {
+/// Work of a vertex of a flattened outline, in the units of
+/// [`ricuci_text::layout_with_work`].
+const VERTEX_WORK: u64 = 16;
+
+/// The outline of `text` written with `font`, and the work it took, an error
+/// included: it depends on the text and the font only (ADR 0018).
+pub(crate) fn outline(font: &Font, text: &TextObject) -> (Result<Outline, StitchError>, u64) {
     let spec = LayoutSpec {
         text: text.spec.text.clone(),
         height_mm: text.spec.height_mm,
@@ -247,14 +252,27 @@ pub(crate) fn outline(font: &Font, text: &TextObject) -> Result<Outline, StitchE
         kerning: text.spec.kerning,
         layout: text.spec.layout,
     };
-    let placed = layout(font, &spec).map_err(|error| match error {
-        TextError::TooLarge => StitchError::TooLarge,
-        TextError::InvalidParameter { name } => StitchError::InvalidParameter { name },
-        _ => StitchError::EmptyGeometry,
-    })?;
+    let (placed, work) = layout_with_work(font, &spec);
+    let mut count = 0;
+    let outline = placed
+        .map_err(|error| match error {
+            TextError::TooLarge => StitchError::TooLarge,
+            TextError::InvalidParameter { name } => StitchError::InvalidParameter { name },
+            _ => StitchError::EmptyGeometry,
+        })
+        .and_then(|placed| flattened(placed, text, &mut count));
+    (outline, work + VERTEX_WORK * count as u64)
+}
+
+/// The outline of the letters `placed` of `text`; `count` gets its vertices,
+/// counted before they are made.
+fn flattened(
+    placed: ricuci_text::Layout,
+    text: &TextObject,
+    count: &mut usize,
+) -> Result<Outline, StitchError> {
     let (sin, cos) = sin_cos_deg(text.placement.angle_deg);
     let origin = text.placement.origin;
-    let mut count = 0;
     let mut out = Outline {
         letters: Vec::with_capacity(placed.glyphs.len()),
         bounds: None,
@@ -269,7 +287,7 @@ pub(crate) fn outline(font: &Font, text: &TextObject) -> Result<Outline, StitchE
             if !within_range(&path) {
                 return Err(StitchError::TooLarge);
             }
-            crate::validate::count_path(&path, &mut count).map_err(|_| StitchError::TooLarge)?;
+            crate::validate::count_path(&path, count).map_err(|_| StitchError::TooLarge)?;
             if let Some(ring) = ring_from_path(&path, AREA_TOLERANCE_MM) {
                 out.vertices += ring.len();
                 paths.push(path);
@@ -527,9 +545,10 @@ pub fn to_shapes(cache: &mut StitchCache, doc: &Document, id: ObjectId) -> Optio
     let ObjectBody::Text(text) = &object.body else {
         return None;
     };
-    let outline = cache.outline(object)?.ok()?;
+    // Alone, whatever the budget of the texts of the document says.
+    let outline = cache.outline_alone(object)?.ok()?;
     let cover = cache
-        .letters(object, &mut Budget::new(TASK_UNITS))
+        .letters_of(object, Some(&outline), &mut Budget::new(TASK_UNITS))
         .ok()?
         .ok()??;
     let mut bodies: Vec<ObjectBody> = Vec::new();

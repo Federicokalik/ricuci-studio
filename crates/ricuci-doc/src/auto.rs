@@ -114,6 +114,7 @@ pub(crate) fn on_add_within(
     cache: &mut StitchCache,
     units: u64,
 ) -> Addition {
+    cache.lay_out(doc);
     let found = automatic(doc, index, &object, cache, &mut Budget::new(units));
     match found {
         Ok(Found::Merged(at)) => {
