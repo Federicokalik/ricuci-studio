@@ -72,7 +72,9 @@ impl Document {
                         contours,
                         ..
                     } => {
-                        if matches!(stitch, StitchSpec::Fill(_)) && !contours.is_empty() {
+                        if matches!(stitch, StitchSpec::Fill(_) | StitchSpec::Applique(_))
+                            && !contours.is_empty()
+                        {
                             let near = |shape: &Shape, margin: f64| {
                                 shape_bounds(shape).is_some_and(|b| {
                                     let d = Vec2::new(margin, margin);
@@ -98,9 +100,15 @@ impl Document {
                             let radius = tolerance
                                 + match stitch {
                                     StitchSpec::Satin(p) => p.width / 2.0,
+                                    StitchSpec::Applique(p) => p.border_width / 2.0,
                                     _ => 0.0,
                                 };
-                            shape_hit(shape, point, radius, matches!(stitch, StitchSpec::Fill(_)))
+                            shape_hit(
+                                shape,
+                                point,
+                                radius,
+                                matches!(stitch, StitchSpec::Fill(_) | StitchSpec::Applique(_)),
+                            )
                         }
                     }
                     ObjectBody::StitchBlock { points, .. } => points.windows(2).any(|w| {
@@ -258,6 +266,7 @@ fn coarse_bounds(object: &crate::object::Object) -> Option<Bounds> {
             }
             let width = match stitch {
                 StitchSpec::Satin(p) => p.width / 2.0,
+                StitchSpec::Applique(p) => p.border_width / 2.0,
                 _ => 0.0,
             };
             let margin = Vec2::new(width, width);

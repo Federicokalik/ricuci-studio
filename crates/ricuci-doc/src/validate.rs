@@ -38,7 +38,7 @@ use crate::document::{
 };
 use crate::machine::{DesignInfo, Thread};
 use crate::object::{
-    FontRef, NodeKind, Object, ObjectBody, Shape, StitchSpec, TextObject, TextStitch,
+    ContourRole, FontRef, NodeKind, Object, ObjectBody, Shape, StitchSpec, TextObject, TextStitch,
 };
 
 /// Most vertices of a shape object, its contours included, with the curves
@@ -310,6 +310,9 @@ pub fn object(o: &Object) -> Result<(), CommandError> {
             let fill = matches!(spec, StitchSpec::Fill(_));
             let applique = matches!(spec, StitchSpec::Applique(_));
             if (!fill && !applique && !contours.is_empty()) || (!fill && !knockouts.is_empty()) {
+                return Err(CommandError::StitchNotAllowed(o.id));
+            }
+            if applique && contours.iter().any(|c| c.role == ContourRole::Add) {
                 return Err(CommandError::StitchNotAllowed(o.id));
             }
             if contours.len() > MAX_CONTOURS {

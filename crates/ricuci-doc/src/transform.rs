@@ -213,6 +213,7 @@ impl Object {
                 }
                 let width = match stitch {
                     StitchSpec::Satin(p) => p.width / 2.0,
+                    StitchSpec::Applique(p) => p.border_width / 2.0,
                     _ => 0.0,
                 };
                 (points, width)

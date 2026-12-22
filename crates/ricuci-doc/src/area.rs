@@ -89,7 +89,6 @@ impl Object {
                 let points: Vec<Vec2> = vertices.into_iter().map(|v| v.point).collect();
                 stroke_within(&points, shape.closed, p.width / 2.0, work).map(Some)
             }
-            // P7 slice A: the appliqué also covers its border.
             StitchSpec::Fill(_) | StitchSpec::Applique(_) => {
                 let added = std::iter::once(shape).chain(
                     contours
@@ -103,11 +102,28 @@ impl Object {
                     .map(|c| &c.shape);
                 let cover = union_of(added, work)?;
                 let holes = union_of(cut, work)?;
-                if holes.is_empty() {
-                    Ok(Some(cover))
+                let base = if holes.is_empty() {
+                    cover
                 } else {
-                    cover.difference_within(&holes, work).map(Some)
+                    cover.difference_within(&holes, work)?
+                };
+                // ADR 0020, point 6: an appliqué also covers half of its
+                // border, on every ring.
+                let StitchSpec::Applique(p) = stitch else {
+                    return Ok(Some(base));
+                };
+                let mut parts = vec![base];
+                for ring in std::iter::once(shape).chain(contours.iter().map(|c| &c.shape)) {
+                    let Some(path) = ring.to_path() else {
+                        continue;
+                    };
+                    let Some(vertices) = flatten(&path, AREA_TOLERANCE_MM) else {
+                        return Err(BooleanError::OutOfRange);
+                    };
+                    let points: Vec<Vec2> = vertices.into_iter().map(|v| v.point).collect();
+                    parts.push(stroke_within(&points, true, p.border_width / 2.0, work)?);
                 }
+                Area::union_all_within(&parts, work).map(Some)
             }
         }
     }

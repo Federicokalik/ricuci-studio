@@ -749,6 +749,12 @@ impl StitchCache {
                 self.shape_stitches(object.id, shape, stitch)
             }
             ObjectBody::Shape {
+                shape,
+                stitch: StitchSpec::Applique(params),
+                contours,
+                ..
+            } => self.applique_stitches(object.id, shape, contours, params),
+            ObjectBody::Shape {
                 stitch: StitchSpec::Fill(params),
                 knockouts,
                 ..
@@ -1062,6 +1068,49 @@ impl StitchCache {
     /// next request (P7 slice D: their entries are dropped here).
     pub fn add_font(&mut self, font: ricuci_text::Font) -> ricuci_text::FontDigest {
         self.fonts.add(font)
+    }
+
+    /// The stitches of an appliqué whose shape has cut contours (a letter
+    /// with holes, ADR 0020, point 1): the shape is the outer ring, the cut
+    /// contours its holes. No boolean operation: the contours are the rings.
+    fn applique_stitches(
+        &mut self,
+        id: ObjectId,
+        shape: &Shape,
+        contours: &[Contour],
+        params: &AppliqueParams,
+    ) -> Stitched {
+        let stitch = StitchSpec::Applique(*params);
+        let encode = |sink: &mut dyn Sink| {
+            put_shape(sink, shape);
+            put_u64(sink, contours.len() as u64);
+            for contour in contours {
+                put_u64(sink, contour.role as u64);
+                put_shape(sink, &contour.shape);
+            }
+            put_stitch(sink, &stitch);
+        };
+        if let Some(Entry::Plain(inputs, result)) = self.entries.get(&id)
+            && inputs.matches(encode)
+        {
+            return result.clone();
+        }
+        let region = shape
+            .to_path()
+            .ok_or(StitchError::EmptyGeometry)
+            .and_then(|outer| {
+                let holes = contours
+                    .iter()
+                    .map(|c| c.shape.to_path().ok_or(StitchError::OpenRegion))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ricuci_stitch::Region { outer, holes })
+            });
+        let result = region
+            .and_then(|region| ricuci_stitch::applique(&region, params))
+            .map(Arc::from);
+        self.entries
+            .insert(id, Entry::Plain(Inputs::of(encode), result.clone()));
+        result
     }
 
     /// Drops the entries of the objects that are no longer in `doc`, the

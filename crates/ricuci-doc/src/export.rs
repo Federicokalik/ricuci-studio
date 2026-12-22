@@ -37,12 +37,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use ricuci_stitch::{Kind, StitchError, StitchPoint};
+use ricuci_stitch::{AppliqueParams, Kind, StitchError, StitchPoint};
 
 use crate::FALLBACK_PALETTE;
 use crate::document::{Document, MAX_DOCUMENT_STITCHES};
 use crate::machine::{Command, Hoop, MachineDesign, Record, Thread};
-use crate::object::{BlockKind, BlockPoint, Object, ObjectBody, ObjectId};
+use crate::object::{BlockKind, BlockPoint, Object, ObjectBody, ObjectId, StitchSpec};
 use crate::stitching::{Budget, StitchCache, Tasks};
 
 /// Units of boolean work of one export: the fills that do not fit have no
@@ -161,7 +161,26 @@ impl Document {
                 _ => threads.push(object.thread.clone()),
             }
             let start = design.records.len();
-            records.append_to(&mut design.records);
+            // ADR 0020, point 4: with the automatic stops off, a stop is a
+            // colour change to the same thread.
+            let stops_as_changes = matches!(
+                object.body,
+                ObjectBody::Shape {
+                    stitch: StitchSpec::Applique(AppliqueParams {
+                        auto_stops: false,
+                        ..
+                    }),
+                    ..
+                }
+            );
+            records.append_to(&mut design.records, stops_as_changes);
+            if stops_as_changes {
+                let changes = design.records[start..]
+                    .iter()
+                    .filter(|r| r.command == Command::ColorChange)
+                    .count();
+                threads.extend(std::iter::repeat_n(object.thread.clone(), changes));
+            }
             out.spans.push(ObjectSpan {
                 id: object.id,
                 records: start..design.records.len(),
@@ -206,15 +225,18 @@ impl Records<'_> {
 
     fn first(&self) -> Option<Record> {
         match self {
-            Self::Stitches(points) => points.first().map(stitch_record),
+            Self::Stitches(points) => points.first().map(|p| stitch_record(p, false)),
             Self::Block(points) => points.first().map(block_record),
         }
     }
 
-    /// Appends the records to `out`, without a copy in between.
-    fn append_to(&self, out: &mut Vec<Record>) {
+    /// Appends the records to `out`, without a copy in between; with
+    /// `stops_as_changes`, a stop of the engine is a colour change.
+    fn append_to(&self, out: &mut Vec<Record>, stops_as_changes: bool) {
         match self {
-            Self::Stitches(points) => out.extend(points.iter().map(stitch_record)),
+            Self::Stitches(points) => {
+                out.extend(points.iter().map(|p| stitch_record(p, stops_as_changes)))
+            }
             Self::Block(points) => out.extend(points.iter().map(block_record)),
         }
     }
@@ -246,13 +268,12 @@ fn block_record(p: &BlockPoint) -> Record {
     Record::new(p.pos.x * 10.0, -p.pos.y * 10.0, command)
 }
 
-fn stitch_record(p: &StitchPoint) -> Record {
+fn stitch_record(p: &StitchPoint, stops_as_changes: bool) -> Record {
     let command = match p.kind {
         Kind::Stitch => Command::Stitch,
         Kind::Jump => Command::Jump,
         Kind::Trim => Command::Trim,
-        // P7 slice A: `Command::ColorChange` to the same thread when the
-        // appliqué's automatic stops are off (ADR 0020, point 4).
+        Kind::Stop if stops_as_changes => Command::ColorChange,
         Kind::Stop => Command::Stop,
     };
     Record::new(f64::from(p.x), f64::from(p.y), command)

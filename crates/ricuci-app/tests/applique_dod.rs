@@ -52,7 +52,6 @@ fn breaks(design: &MachineDesign) -> Vec<(Machine, usize)> {
 }
 
 #[test]
-#[ignore = "P7 A"]
 fn trimmed_in_the_hoop_stops_twice_in_order() {
     let output = applique(AppliqueMethod::TrimInHoop, true).to_machine(&mut StitchCache::new());
     assert!(output.skipped.is_empty(), "{:?}", output.skipped);
@@ -64,7 +63,6 @@ fn trimmed_in_the_hoop_stops_twice_in_order() {
 }
 
 #[test]
-#[ignore = "P7 A"]
 fn a_precut_piece_stops_once() {
     let output = applique(AppliqueMethod::PreCut, true).to_machine(&mut StitchCache::new());
     let stops = breaks(&output.design);
@@ -73,7 +71,6 @@ fn a_precut_piece_stops_once() {
 }
 
 #[test]
-#[ignore = "P7 A"]
 fn without_automatic_stops_each_stop_is_a_colour_change_to_the_same_thread() {
     let output = applique(AppliqueMethod::TrimInHoop, false).to_machine(&mut StitchCache::new());
     let stops = breaks(&output.design);
@@ -83,7 +80,6 @@ fn without_automatic_stops_each_stop_is_a_colour_change_to_the_same_thread() {
 }
 
 #[test]
-#[ignore = "P7 A"]
 fn a_pes_file_keeps_the_stops_in_order() {
     let output = applique(AppliqueMethod::TrimInHoop, true).to_machine(&mut StitchCache::new());
     let written = ricuci_formats::write(
