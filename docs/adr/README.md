@@ -39,3 +39,6 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0016](0016-booleane-e-offset.md) | Booleane e offset in `ricuci-geom` | Accettato |
 | [0017](0017-contorni-fori-controllo.md) | Contorni, fori legati, unione, zone e controllo cucitura | Accettato |
 | [0018](0018-budget-di-lavoro.md) | Budget di lavoro della geometria e determinismo con la cache | Accettato |
+| [0019](0019-testo-ricamabile.md) | Testo ricamabile | Accettato |
+| [0020](0020-applique-guidato.md) | Appliqué guidato | Accettato |
+| [0021](0021-rete-e-librerie-di-font.md) | Rete e librerie di font | Accettato |
