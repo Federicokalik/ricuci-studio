@@ -231,6 +231,10 @@ pub struct SatinFillParams {
     /// staggered on alternate crossings, as [`SatinParams::split_mm`]
     /// (`Some(7.0)`).
     pub split_mm: Option<f64>,
+    /// Direction of the crossings, degrees counter-clockwise: the zones are
+    /// made at this angle, and those wider than tall at 90° more (0.0). The
+    /// angle of a letter turned on an arc.
+    pub angle_deg: f64,
 }
 
 impl Default for SatinFillParams {
@@ -240,6 +244,7 @@ impl Default for SatinFillParams {
             underlay: true,
             pull_comp: 0.0,
             split_mm: Some(7.0),
+            angle_deg: 0.0,
         }
     }
 }
@@ -436,8 +441,8 @@ pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, St
 /// Satin of a region with a direction chosen per zone (ADR 0019, point 8):
 /// the letters of a text.
 ///
-/// The zones of the region at 0° (rows across x); a zone wider than tall is
-/// made again at 90°. In each zone the crossings go from one side to the
+/// The zones of the region at [`SatinFillParams::angle_deg`] (at 0°, rows
+/// across x); a zone wider than tall is made again at 90° more. In each zone the crossings go from one side to the
 /// other, alternately; [`SatinFillParams::split_mm`] splits the long ones.
 /// The zones are sewn in a fixed order with the hidden travel of [`fill`]:
 /// no jump inside one connected region.
@@ -453,6 +458,9 @@ pub fn satin_fill(
     at_most("density", params.density, 1.0 / MIN_STEP_MM)?;
     if !params.pull_comp.is_finite() || params.pull_comp < 0.0 {
         return Err(StitchError::InvalidParameter { name: "pull_comp" });
+    }
+    if !params.angle_deg.is_finite() {
+        return Err(StitchError::InvalidParameter { name: "angle_deg" });
     }
     if let Some(split) = params.split_mm {
         at_least("split_mm", split, MIN_STEP_MM)?;

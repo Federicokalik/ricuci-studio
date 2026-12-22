@@ -26,7 +26,7 @@
 
 use std::collections::HashSet;
 
-use ricuci_geom::{Seg, Vec2};
+use ricuci_geom::{Path, Seg, Vec2};
 use ricuci_stitch::{MAX_COORDINATE_MM, MIN_STEP_MM, MIN_TOLERANCE_MM};
 
 use crate::area::AREA_TOLERANCE_MM;
@@ -227,6 +227,13 @@ pub fn shape(s: &Shape) -> Result<(), CommandError> {
 ///
 /// [`CommandError::TooManyNodes`] past [`MAX_FLATTENED_VERTICES`].
 fn count_flattened(shape: &Shape, total: &mut usize) -> Result<(), CommandError> {
+    shape
+        .to_path()
+        .map_or(Ok(()), |path| count_path(&path, total))
+}
+
+/// As [`count_flattened`], for a path.
+pub(crate) fn count_path(path: &Path, total: &mut usize) -> Result<(), CommandError> {
     fn add(total: &mut usize) -> Result<(), CommandError> {
         *total += 1;
         if *total > MAX_FLATTENED_VERTICES {
@@ -266,9 +273,6 @@ fn count_flattened(shape: &Shape, total: &mut usize) -> Result<(), CommandError>
         cubic(a, ab, abc, mid, depth + 1, total)?;
         cubic(mid, bcd, cd, d, depth + 1, total)
     }
-    let Some(path) = shape.to_path() else {
-        return Ok(());
-    };
     add(total)?;
     let mut start = path.start;
     for seg in &path.segs {
@@ -406,6 +410,9 @@ pub fn text_object(t: &TextObject) -> Result<(), CommandError> {
             within("pull_comp", p.pull_comp, 0.0, MAX_OFFSET_MM)?;
             if let Some(split) = p.split_mm {
                 within("split_mm", split, MIN_SPLIT_MM, MAX_SATIN_WIDTH_MM)?;
+            }
+            if !p.angle_deg.is_finite() {
+                return Err(CommandError::InvalidParameter("angle_deg"));
             }
             Ok(())
         }
