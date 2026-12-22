@@ -104,6 +104,11 @@ auto_merge = "Stesso filo e stesso punto di «{name}»: ora è un solo oggetto, 
 [command]
 open_lettering = "Lettering e monogrammi"
 open_applique = "Appliqué guidato"
+open_multi_hoop = "Dividi su più telai"
+open_production = "Simula e scheda di lavoro"
+open_send = "Invia alla macchina"
+open_queue = "Coda di produzione"
+open_print = "Stampa di posizionamento"
 more_fonts = "Altri caratteri…"
 new = "Nuovo"
 open = "Apri…"
@@ -156,15 +161,48 @@ search = "Cerca un comando"
 empty = "Nessun comando trovato."
 
 [page]
-# Full-screen pages beside the editor (P7).
+# Full-screen pages beside the editor (P7, P8).
 editor = "Disegno"
 back = "Torna al disegno"
+multi_hoop = "Dividi su più telai"
+production = "Simula e scheda di lavoro"
+send = "Invia alla macchina"
+queue = "Coda di produzione"
+print = "Stampa di posizionamento"
 
 [link]
 text = "Testo"
 text_tooltip = "Lettering e monogrammi ({key})"
 applique = "Appliqué"
 applique_tooltip = "Appliqué guidato ({key})"
+multi_hoop = "Più telai"
+multi_hoop_tooltip = "Dividi su più telai ({key})"
+
+[multi_hoop]
+# Divide on more hoops (P8, ADR 0022), mockup MultiTelaio.dc.html. Slice U1.
+
+[production]
+# Simulate and work sheet (P8, ADR 0023, ADR 0024), mockup Produzione.dc.html.
+# Slice U2.
+
+[print]
+# Placement print (P8, ADR 0024), mockup Stampa.dc.html. Slice U3.
+
+[send]
+# Send to the machine (P8, ADR 0023), mockup Invia.dc.html. Slices I and U4.
+
+[machines]
+# «Le mie macchine» (P8, ADR 0023). Slices I and U4.
+
+[queue]
+# Production queue (P8, ADR 0023), mockup Coda.dc.html. Slice Q.
+
+[fabric]
+# Fabrics of the simulation (P8, ADR 0023, point 5). Slice F.
+
+[sheet]
+# Texts of the PDF work sheet and placement print (P8, ADR 0024). Slices U2
+# and U3.
 
 [lettering]
 # Lettering and monograms (P7, ADR 0019), mockup Lettering.dc.html. Slice L.
@@ -427,6 +465,7 @@ holes = "Fori"
 merge = "Unisci"
 subtract = "Sottrai"
 settings = "Impostazioni"
+production = "Dati di produzione"
 fix = "Correzione"
 fix_all = "Correggi tutto"
 text = "Modifica testo"

@@ -225,6 +225,16 @@ pub enum Action {
     OpenApplique,
     /// Open the window of the font libraries (ADR 0021).
     MoreFonts,
+    /// Open the Divide on more hoops page (P8, ADR 0022).
+    OpenMultiHoop,
+    /// Open the Simulate and work sheet page (P8).
+    OpenProduction,
+    /// Open the Send to the machine page (P8, ADR 0023).
+    OpenSend,
+    /// Open the Production queue page (P8, ADR 0023).
+    OpenQueue,
+    /// Open the Placement print page (P8, ADR 0024).
+    OpenPrint,
 }
 
 impl Action {
@@ -265,6 +275,13 @@ impl Action {
         ]);
         actions.extend(Tool::ALL.into_iter().map(Self::Tool));
         actions.extend([Self::OpenLettering, Self::OpenApplique, Self::MoreFonts]);
+        actions.extend([
+            Self::OpenMultiHoop,
+            Self::OpenProduction,
+            Self::OpenSend,
+            Self::OpenQueue,
+            Self::OpenPrint,
+        ]);
         actions
     }
 
@@ -327,6 +344,11 @@ impl Action {
             Self::OpenLettering => "command.open_lettering",
             Self::OpenApplique => "command.open_applique",
             Self::MoreFonts => "command.more_fonts",
+            Self::OpenMultiHoop => "command.open_multi_hoop",
+            Self::OpenProduction => "command.open_production",
+            Self::OpenSend => "command.open_send",
+            Self::OpenQueue => "command.open_queue",
+            Self::OpenPrint => "command.open_print",
         }
     }
 
@@ -380,6 +402,11 @@ impl Action {
             Self::OpenLettering => tr("command.open_lettering").to_owned(),
             Self::OpenApplique => tr("command.open_applique").to_owned(),
             Self::MoreFonts => tr("command.more_fonts").to_owned(),
+            Self::OpenMultiHoop => tr("command.open_multi_hoop").to_owned(),
+            Self::OpenProduction => tr("command.open_production").to_owned(),
+            Self::OpenSend => tr("command.open_send").to_owned(),
+            Self::OpenQueue => tr("command.open_queue").to_owned(),
+            Self::OpenPrint => tr("command.open_print").to_owned(),
         }
     }
 
@@ -414,13 +441,18 @@ impl Action {
             Self::Tool(tool) => Some(tool_key(tool)),
             Self::OpenLettering => Some("T"),
             Self::OpenApplique => Some("P"),
+            Self::OpenMultiHoop => Some("G"),
+            Self::OpenSend => Some("Ctrl+Invio"),
             Self::Export
             | Self::Deselect
             | Self::MirrorHorizontal
             | Self::MirrorVertical
             | Self::Rotate90
             | Self::Subtract
-            | Self::MoreFonts => None,
+            | Self::MoreFonts
+            | Self::OpenProduction
+            | Self::OpenQueue
+            | Self::OpenPrint => None,
         }
     }
 
@@ -468,7 +500,12 @@ impl Action {
                     Ok(())
                 }
             }
-            Self::SelectAll | Self::Export => {
+            Self::SelectAll
+            | Self::Export
+            | Self::OpenMultiHoop
+            | Self::OpenProduction
+            | Self::OpenSend
+            | Self::OpenPrint => {
                 if app.editor.document().objects.is_empty() {
                     Err(Disabled::EmptyDesign)
                 } else {
@@ -512,7 +549,8 @@ impl Action {
             | Self::ZoomOut
             | Self::OpenLettering
             | Self::OpenApplique
-            | Self::MoreFonts => Ok(()),
+            | Self::MoreFonts
+            | Self::OpenQueue => Ok(()),
         }
     }
 
@@ -575,6 +613,11 @@ impl Action {
             }
             Self::OpenLettering => app.page = crate::pages::Page::Lettering,
             Self::OpenApplique => app.page = crate::pages::Page::Applique,
+            Self::OpenMultiHoop => app.page = crate::pages::Page::MultiHoop,
+            Self::OpenProduction => app.page = crate::pages::Page::Production,
+            Self::OpenSend => app.page = crate::pages::Page::Send,
+            Self::OpenQueue => app.page = crate::pages::Page::Queue,
+            Self::OpenPrint => app.page = crate::pages::Page::Print,
             Self::MoreFonts => app.fonts_online.open_dialog(),
             Self::Deselect => app.editor.clear_selection(),
             Self::MirrorHorizontal => {
@@ -748,6 +791,7 @@ pub fn undo_step_text(kind: CommandKind) -> &'static str {
         CommandKind::Merge => tr("undo.merge"),
         CommandKind::Subtract => tr("undo.subtract"),
         CommandKind::Settings => tr("undo.settings"),
+        CommandKind::Production => tr("undo.production"),
         CommandKind::Fix => tr("undo.fix"),
         CommandKind::FixAll => tr("undo.fix_all"),
         CommandKind::Text => tr("undo.text"),

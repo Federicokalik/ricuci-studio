@@ -119,6 +119,9 @@ pub struct Scene {
     pub density: bool,
     /// Draw the numbered issue markers above the hoop.
     pub show_issues: bool,
+    /// Fabric under the stitches in the Realistica view (ADR 0023, point 5);
+    /// `None` keeps the plain field.
+    pub fabric: Option<ricuci_doc::Fabric>,
 }
 
 /// The field of a hoop of `hoop_mm` in model millimetres.

@@ -30,6 +30,9 @@ pub struct BenchOptions {
     pub glass: bool,
     /// Measure with the density map on (`--density`, `?density`; P6).
     pub density: bool,
+    /// Measure with this fabric under the synthetic design (`--fabric denim`,
+    /// `?fabric=denim`; P8).
+    pub fabric: Option<ricuci_doc::Fabric>,
 }
 
 impl Default for BenchOptions {
@@ -39,6 +42,7 @@ impl Default for BenchOptions {
             seconds_per_view: 5.0,
             glass: false,
             density: false,
+            fabric: None,
         }
     }
 }
@@ -264,6 +268,7 @@ mod tests {
             seconds_per_view: 0.2,
             glass: false,
             density: false,
+            fabric: None,
         };
         let mut run = BenchRun::new(options);
         let mut lines = Vec::new();
@@ -299,6 +304,7 @@ mod tests {
             seconds_per_view: 0.2,
             glass: false,
             density: false,
+            fabric: None,
         };
         let mut run = BenchRun::new(options);
         // Start, then warm-up frames, then measured frames until the end of the
