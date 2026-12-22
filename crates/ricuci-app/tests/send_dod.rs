@@ -82,7 +82,6 @@ fn temp_folder(tag: &str) -> PathBuf {
 }
 
 #[test]
-#[ignore = "P8 I"]
 fn every_preset_gets_its_format() {
     let output = design().to_machine(&mut StitchCache::new());
     let want = needle_points(&output.design);
@@ -137,7 +136,6 @@ fn every_preset_gets_its_format() {
 }
 
 #[test]
-#[ignore = "P8 I"]
 fn an_existing_file_is_replaced_only_when_asked() {
     let output = design().to_machine(&mut StitchCache::new());
     let file = send::machine_file(&output, NAME, DATE, Format::Pes, None).unwrap();

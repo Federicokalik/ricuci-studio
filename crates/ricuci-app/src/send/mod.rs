@@ -28,7 +28,14 @@
 //!   in the browser a download per file, one after the other.
 //! - No network, ever: the Wi-Fi option is off with its reason (vision).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod drives;
+mod names;
+#[cfg(not(target_arch = "wasm32"))]
+mod write;
+
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use ricuci_doc::{Hoop, MachineOutput};
 use ricuci_formats::{Format, TrimMode, WriteError, WriteOptions};
@@ -142,11 +149,18 @@ pub fn machine_file(
 }
 
 /// The removable disks on this computer (module rules); empty in the
-/// browser.
+/// browser. A disk without a label has its mount point as label. Every call
+/// asks the system: not for every frame.
 #[must_use]
 pub fn drives() -> Vec<Drive> {
-    // W0 placeholder of the P8 contracts: slice I lists them with sysinfo.
-    Vec::new()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        drives::list()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
 }
 
 /// Writes `files` to `destination` (module rules), blocking. In the browser
@@ -161,15 +175,27 @@ pub fn write_files(
     destination: &Destination,
     replace: bool,
 ) -> Result<Vec<String>, SendError> {
-    // W0 placeholder of the P8 contracts: slice I writes the body.
-    let _ = (files, destination, replace);
-    Err(SendError::Unsupported)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut written = Vec::with_capacity(files.len());
+        write::run(files, destination, replace, &mut written)?;
+        Ok(written)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (files, destination, replace);
+        Err(SendError::Unsupported)
+    }
 }
 
 /// Runs sends off the interface thread, one at a time.
 #[derive(Debug, Default)]
 pub struct Sender {
-    busy: bool,
+    /// The channel of the send that runs; [`Self::poll`] closes it.
+    running: Option<Receiver<SendEvent>>,
+    /// Object URLs of the last downloads, revoked at the next send.
+    #[cfg(target_arch = "wasm32")]
+    urls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
 }
 
 impl Sender {
@@ -179,10 +205,10 @@ impl Sender {
         Self::default()
     }
 
-    /// A send is running.
+    /// A send is running, or its result waits for [`Self::poll`].
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        self.busy
+        self.running.is_some()
     }
 
     /// Starts sending `files`; nothing happens while a send runs.
@@ -193,13 +219,131 @@ impl Sender {
         destination: Destination,
         replace: bool,
     ) {
-        // W0 placeholder of the P8 contracts: slice I writes the body.
-        let _ = (ctx, files, destination, replace);
+        if self.is_busy() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.running = Some(rx);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ctx = ctx.clone();
+            // A thread that does not start drops `tx`: `poll` reports it.
+            let _ = std::thread::Builder::new()
+                .name("ricuci-send".to_owned())
+                .spawn(move || {
+                    let mut written = Vec::with_capacity(files.len());
+                    let result = write::run(&files, &destination, replace, &mut written);
+                    let _ = tx.send(finished(result, written));
+                    ctx.request_repaint();
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The browser never replaces a download: it picks a free name.
+            let _ = replace;
+            self.start_downloads(ctx, files, &destination, tx);
+        }
     }
 
     /// The events since the last call.
     pub fn poll(&mut self) -> Vec<SendEvent> {
-        // W0 placeholder of the P8 contracts: slice I writes the body.
-        Vec::new()
+        let Some(rx) = &self.running else {
+            return Vec::new();
+        };
+        let event = match rx.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => return Vec::new(),
+            // The send ended without a word: never stay busy for ever.
+            Err(TryRecvError::Disconnected) => SendEvent::Failed {
+                error: SendError::Write(String::new()),
+                written: Vec::new(),
+            },
+        };
+        self.running = None;
+        vec![event]
     }
+
+    /// Downloads the files one after the other. The first starts inside the
+    /// click; the others wait a moment, or some browsers keep only the last.
+    #[cfg(target_arch = "wasm32")]
+    fn start_downloads(
+        &self,
+        ctx: &eframe::egui::Context,
+        files: Vec<OutFile>,
+        destination: &Destination,
+        tx: mpsc::Sender<SendEvent>,
+    ) {
+        for url in self.urls.take() {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+        let ctx = ctx.clone();
+        let finish = move |result, written| {
+            let _ = tx.send(finished(result, written));
+            ctx.request_repaint();
+        };
+        let checked = if *destination == Destination::Download {
+            names::check_names(&files)
+        } else {
+            Err(SendError::Unsupported)
+        };
+        if let Err(error) = checked {
+            finish(Err(error), Vec::new());
+            return;
+        }
+        let urls = std::rc::Rc::clone(&self.urls);
+        let mut written = Vec::with_capacity(files.len());
+        let download = move |file: OutFile| {
+            let url = crate::files::download(&file.name, &file.bytes)
+                .map_err(|()| SendError::Write(file.name.clone()))?;
+            urls.borrow_mut().push(url);
+            Ok(file.name)
+        };
+        let mut files = files.into_iter();
+        if let Some(first) = files.next() {
+            match download(first) {
+                Ok(name) => written.push(name),
+                Err(error) => {
+                    finish(Err(error), written);
+                    return;
+                }
+            }
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            for file in files {
+                pause().await;
+                match download(file) {
+                    Ok(name) => written.push(name),
+                    Err(error) => {
+                        finish(Err(error), written);
+                        return;
+                    }
+                }
+            }
+            finish(Ok(()), written);
+        });
+    }
+}
+
+/// The event of a send that ended.
+fn finished(result: Result<(), SendError>, written: Vec<String>) -> SendEvent {
+    match result {
+        Ok(()) => SendEvent::Done { names: written },
+        Err(error) => SendEvent::Failed { error, written },
+    }
+}
+
+/// Waits between two downloads.
+#[cfg(target_arch = "wasm32")]
+async fn pause() {
+    const PAUSE_MS: i32 = 300;
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let waits = web_sys::window().is_some_and(|w| {
+            w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, PAUSE_MS)
+                .is_ok()
+        });
+        if !waits {
+            let _ = resolve.call0(&eframe::wasm_bindgen::JsValue::NULL);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }

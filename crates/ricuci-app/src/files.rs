@@ -583,7 +583,7 @@ impl Files {
 /// Starts the download of `bytes` as `file_name` and returns the object URL,
 /// to revoke later.
 #[cfg(target_arch = "wasm32")]
-fn download(file_name: &str, bytes: &[u8]) -> Result<String, ()> {
+pub(crate) fn download(file_name: &str, bytes: &[u8]) -> Result<String, ()> {
     use eframe::wasm_bindgen::JsCast as _;
 
     let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
