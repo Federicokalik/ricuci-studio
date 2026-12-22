@@ -2930,6 +2930,7 @@ dependencies = [
  "ricuci-formats",
  "ricuci-text",
  "toml",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
 ]

@@ -71,6 +71,7 @@ use ricuci_stitch::{
 use crate::area::{TASK_UNITS, cover_box, cut_within, reaches, shrunk_within, steps};
 use crate::document::Document;
 use crate::export::DOC_WORK_UNITS;
+use crate::fonts::FontLibrary;
 use crate::object::{Bounds, Contour, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -690,6 +691,8 @@ pub struct StitchCache {
     touches: HashMap<(Fingerprint, Fingerprint), KeptPair<bool>>,
     /// Vertices of the areas in `covers` and `commons`.
     held: usize,
+    /// The fonts the texts can use (ADR 0019, point 10).
+    fonts: FontLibrary,
 }
 
 /// The error of a fill whose boolean operations failed.
@@ -1046,6 +1049,19 @@ impl StitchCache {
         self.entries
             .insert(id, Entry::Plain(Inputs::of(encode), result.clone()));
         result
+    }
+
+    /// The fonts available to the texts.
+    #[must_use]
+    pub const fn fonts(&self) -> &FontLibrary {
+        &self.fonts
+    }
+
+    /// Adds a downloaded or local font (ADR 0021, point 6) and returns its
+    /// digest. The texts that were waiting for it get their stitches at the
+    /// next request (P7 slice D: their entries are dropped here).
+    pub fn add_font(&mut self, font: ricuci_text::Font) -> ricuci_text::FontDigest {
+        self.fonts.add(font)
     }
 
     /// Drops the entries of the objects that are no longer in `doc`, the

@@ -40,16 +40,31 @@ rfd = { version = "=0.18.0", features = ["file-handle-inner"] }
 # Browser download of a saved file (ADR 0012): same versions as eframe already
 # uses, with the features the download needs.
 js-sys = "=0.3.107"
+# Font cache in the browser (ADR 0021): IndexedDB and localStorage; the
+# closures of the IndexedDB callbacks need wasm-bindgen itself (same version
+# eframe already uses).
 web-sys = { version = "=0.3.107", features = [
     "Blob",
     "BlobPropertyBag",
     "Document",
+    "DomException",
     "Element",
+    "Event",
     "File",
     "HtmlAnchorElement",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbVersionChangeEvent",
+    "Storage",
     "Url",
     "Window",
 ] }
+wasm-bindgen = "=0.2.130"
 
 # Native `.ric` file (ADR 0014): JSON with exact f64 round trip. Same versions
 # that `cargo_metadata` already brings into the lockfile.

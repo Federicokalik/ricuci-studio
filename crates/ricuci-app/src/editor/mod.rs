@@ -421,6 +421,20 @@ impl Editor {
         self.selected_node = node.filter(|n| self.selection.contains(&n.object));
     }
 
+    /// The fonts the texts of the document can use (ADR 0019, point 10).
+    #[must_use]
+    pub fn fonts(&self) -> &ricuci_doc::FontLibrary {
+        self.cache.fonts()
+    }
+
+    /// Adds a downloaded or local font (ADR 0021): the texts that waited for
+    /// it get their stitches at the next refresh.
+    pub fn add_font(&mut self, font: ricuci_doc::Font) -> ricuci_doc::FontDigest {
+        let digest = self.cache.add_font(font);
+        self.stale = true;
+        digest
+    }
+
     /// Rebuilds the export and the mesh if the document changed since the last
     /// call. Returns `true` when it did.
     pub fn refresh(&mut self) -> bool {
