@@ -35,8 +35,8 @@ use ricuci_doc::auto::{self, AutoEffect};
 use ricuci_doc::check::{self, Issue};
 use ricuci_doc::density::DensityGrid;
 use ricuci_doc::{
-    Command, CommandError, CommandKind, DocSettings, Document, History, MachineOutput, Object,
-    ObjectId, StitchCache, StitchError, Thread,
+    Bounds, Command, CommandError, CommandKind, DocSettings, Document, History, MachineOutput,
+    Object, ObjectId, StitchCache, StitchError, Thread, Vec2,
 };
 use ricuci_formats::Format;
 
@@ -419,6 +419,27 @@ impl Editor {
     /// Chooses a node (its object must be selected) or none.
     pub fn set_selected_node(&mut self, node: Option<NodeRef>) {
         self.selected_node = node.filter(|n| self.selection.contains(&n.object));
+    }
+
+    /// The topmost object under `point`, texts included
+    /// ([`Document::pick_with`]).
+    #[must_use]
+    pub fn pick(&self, point: Vec2, tolerance: f64) -> Option<ObjectId> {
+        self.doc.pick_with(&self.cache, point, tolerance)
+    }
+
+    /// The objects whose box is inside `area`, texts included
+    /// ([`Document::pick_rect_with`]).
+    #[must_use]
+    pub fn pick_rect(&self, area: Bounds) -> Vec<ObjectId> {
+        self.doc.pick_rect_with(&self.cache, area)
+    }
+
+    /// The box of the objects `ids`, texts included
+    /// ([`Document::bounds_of_with`]).
+    #[must_use]
+    pub fn bounds_of(&self, ids: &[ObjectId]) -> Option<Bounds> {
+        self.doc.bounds_of_with(&self.cache, ids)
     }
 
     /// The fonts the texts of the document can use (ADR 0019, point 10).

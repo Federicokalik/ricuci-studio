@@ -695,7 +695,6 @@ where
     }
     let center = app
         .editor
-        .document()
         .bounds_of(&ids)
         .map_or(Vec2::ZERO, |bounds| bounds.center());
     let operation = op(center);
