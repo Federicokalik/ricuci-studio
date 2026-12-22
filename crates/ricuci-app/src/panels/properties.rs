@@ -251,6 +251,11 @@ fn selected_state(
                     kinds.push(None);
                     has_block = true;
                 }
+                // P7 slice L: the text section of the properties.
+                ObjectBody::Text(_) => {
+                    kinds.push(None);
+                    has_block = true;
+                }
             }
         }
         DocSnapshot {
@@ -496,6 +501,8 @@ fn selected_state(
             StitchKind::Fill => {
                 show_fill_expert(ui, p, editor, &snapshot.shape_specs, &mut state.gesture)
             }
+            // P7 slice P: the appliqué page edits these parameters.
+            StitchKind::Applique => {}
         }
     }
 
@@ -975,6 +982,7 @@ fn stitch_icon(kind: StitchKind) -> &'static data::Icon {
         StitchKind::Running => &data::STITCH_RUNNING,
         StitchKind::Satin => &data::STITCH_SATIN,
         StitchKind::Fill => &data::STITCH_FILL,
+        StitchKind::Applique => &data::LINK_APPLIQUE,
     }
 }
 

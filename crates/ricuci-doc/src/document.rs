@@ -170,7 +170,7 @@ impl Document {
         self.objects
             .iter()
             .map(|o| match &o.body {
-                ObjectBody::Shape { .. } => 0,
+                ObjectBody::Shape { .. } | ObjectBody::Text(_) => 0,
                 ObjectBody::StitchBlock { points, .. } => points.len(),
             })
             .sum()

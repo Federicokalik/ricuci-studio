@@ -245,6 +245,8 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
             | Command::SetKnockouts { .. }
             | Command::SetSettings { .. }
             | Command::SetBlockPoints { .. }
+            // P7 slice D: a text object in `sample` and a case above.
+            | Command::SetText { .. }
             | Command::Batch(_) => {}
         }
     }

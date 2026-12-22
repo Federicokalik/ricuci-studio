@@ -215,6 +215,8 @@ pub fn paint(
                     paint_solid(painter, points, Stroke::new(1.0, p.ink3));
                 }
             }
+            // P7 slice L: outline and hover of a text.
+            ObjectBody::Text(_) => {}
             ObjectBody::StitchBlock { .. } => {
                 if (selected || hovered)
                     && let Some(bounds) = object.bounds()

@@ -1,0 +1,21 @@
+[package]
+name = "ricuci-text"
+description = "Embroidery text for Ricuci Studio: fonts, glyph outlines, line, arc and monogram layout, font catalogues."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+# The OFL fonts in `fonts/` keep their own licence (OFL-*.txt next to them).
+include = ["src/**", "fonts/**", "catalog/**", "Cargo.toml"]
+
+# New dependencies only through the coordinator (ADR 0009, ADR 0019).
+[dependencies]
+ricuci-geom.workspace = true
+serde_json.workspace = true
+skrifa.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

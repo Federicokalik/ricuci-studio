@@ -193,6 +193,7 @@ pub fn stitch_kind_name(kind: StitchKind) -> &'static str {
         StitchKind::Running => tr("stitch.running"),
         StitchKind::Satin => tr("stitch.satin"),
         StitchKind::Fill => tr("stitch.fill"),
+        StitchKind::Applique => tr("stitch.applique"),
     }
 }
 
@@ -202,19 +203,22 @@ pub fn block_name() -> &'static str {
     tr("stitch.block")
 }
 
-/// The stitch type of `obj`, or `None` for a stitch block.
+/// The stitch type of `obj`, or `None` for a stitch block or a text.
 #[must_use]
 pub fn stitch_kind_of(obj: &Object) -> Option<StitchKind> {
     match &obj.body {
         ricuci_doc::ObjectBody::Shape { stitch, .. } => Some(stitch.kind()),
-        ricuci_doc::ObjectBody::StitchBlock { .. } => None,
+        ricuci_doc::ObjectBody::StitchBlock { .. } | ricuci_doc::ObjectBody::Text(_) => None,
     }
 }
 
-/// Name of the stitch type of `obj`, or the block name.
+/// Name of the stitch type of `obj`, «Testo» or the block name.
 #[must_use]
 pub fn object_type_name(obj: &Object) -> &'static str {
-    stitch_kind_of(obj).map_or_else(block_name, stitch_kind_name)
+    match &obj.body {
+        ricuci_doc::ObjectBody::Text(_) => tr("stitch.text"),
+        _ => stitch_kind_of(obj).map_or_else(block_name, stitch_kind_name),
+    }
 }
 
 /// Number of mesh instances of the object `id`, from the current mesh.

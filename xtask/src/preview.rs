@@ -339,6 +339,7 @@ fn panel(points: &[StitchPoint], dx: f64, title: &str) -> String {
                 ));
             }
             Kind::Trim => out.push_str(&circle(b, "3", "fill=\"#dc2626\"")),
+            Kind::Stop => out.push_str(&circle(b, "3", "fill=\"#2563eb\"")),
             Kind::Stitch => {}
         }
     }

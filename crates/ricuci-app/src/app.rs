@@ -31,6 +31,7 @@ use crate::fonts;
 use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
+use crate::pages::{self, Page};
 use crate::palette::{self, PaletteState};
 use crate::panels::check;
 use crate::panels::layout::{self, RightTab};
@@ -277,6 +278,8 @@ pub struct RicuciApp {
     check_reveal: bool,
     files: Files,
     message: Option<MessageState>,
+    /// What the window shows: the editor or a page (P7).
+    pub(crate) page: Page,
 }
 
 impl RicuciApp {
@@ -365,6 +368,7 @@ impl RicuciApp {
             check_reveal: false,
             files: Files::new(),
             message: None,
+            page: Page::Editor,
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
@@ -743,14 +747,19 @@ impl RicuciApp {
         self.poll_files(&ctx);
         self.poll_dropped(&ctx);
 
-        if self.editor.panels == PanelStyle::Docked {
-            self.show_docked(ui, &palette);
-        } else {
-            self.show_floating(ui, &palette, &ctx);
-        }
-
-        if !self.palette.open && self.unsaved.is_none() {
-            self.handle_shortcuts(&ctx);
+        match self.page {
+            Page::Editor => {
+                if self.editor.panels == PanelStyle::Docked {
+                    self.show_docked(ui, &palette);
+                } else {
+                    self.show_floating(ui, &palette, &ctx);
+                }
+                if !self.palette.open && self.unsaved.is_none() {
+                    self.handle_shortcuts(&ctx);
+                }
+            }
+            Page::Lettering => pages::lettering::show(ui, self, &palette),
+            Page::Applique => pages::applique::show(ui, self, &palette),
         }
         let entries = palette::entries(self);
         if let Some(action) = palette::show(&ctx, &mut self.palette, &entries) {
@@ -853,7 +862,9 @@ impl RicuciApp {
             .frame(shell_frame(p, Margin::symmetric(0, 8)))
             .show(ui, |ui| {
                 ui.set_width(tools_w);
-                layout::tool_bar(ui, p, &mut self.editor);
+                if let Some(page) = layout::tool_bar(ui, p, &mut self.editor) {
+                    self.page = page;
+                }
             });
 
         egui::Panel::right("right_panel")
@@ -944,7 +955,9 @@ impl RicuciApp {
                 );
                 ui.add_space(layout::TOOLS_PADDING);
                 ui.set_width(rect.width());
-                layout::tool_bar(ui, p, &mut self.editor);
+                if let Some(page) = layout::tool_bar(ui, p, &mut self.editor) {
+                    self.page = page;
+                }
             });
 
         // The right panel card.
@@ -1591,6 +1604,12 @@ impl RicuciApp {
             }
             if consume_plain(i, Key::D) {
                 actions_to_run.push(Action::ToggleDensity);
+            }
+            if consume_plain(i, Key::T) {
+                actions_to_run.push(Action::OpenLettering);
+            }
+            if consume_plain(i, Key::P) {
+                actions_to_run.push(Action::OpenApplique);
             }
             for (key, view) in [
                 (Key::Num1, ViewMode::Realistic),

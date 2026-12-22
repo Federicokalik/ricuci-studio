@@ -41,6 +41,9 @@ pub fn rule_title(rule: Rule) -> &'static str {
         Rule::OutsideHoop => tr("check.title_outside_hoop"),
         Rule::SeparateTwins => tr("check.title_separate_twins"),
         Rule::NotStitched => tr("check.title_not_stitched"),
+        Rule::SmallText => tr("check.title_small_text"),
+        Rule::MissingFont => tr("check.title_missing_font"),
+        Rule::MissingGlyphs => tr("check.title_missing_glyphs"),
         Rule::Unfinished => tr("check.title_unfinished"),
     }
 }
@@ -55,8 +58,9 @@ pub fn rule_fix_label(rule: Rule) -> &'static str {
         Rule::ColorChanges => tr("check.fix_color_changes"),
         Rule::OutsideHoop => tr("check.fix_outside_hoop"),
         Rule::SeparateTwins => tr("check.fix_separate_twins"),
-        // NotStitched and Unfinished have no correction (ADR 0017, point 7).
-        Rule::NotStitched | Rule::Unfinished => "",
+        Rule::SmallText => tr("check.fix_small_text"),
+        // No correction in the core (ADR 0017, point 7; ADR 0021).
+        Rule::NotStitched | Rule::MissingFont | Rule::MissingGlyphs | Rule::Unfinished => "",
     }
 }
 
@@ -150,6 +154,24 @@ pub fn detail_text(issue: &Issue) -> String {
             &[("objects", &format::count(*objects))],
         ),
         Detail::NotStitched { error } => format::stitch_error_text(error),
+        Detail::SmallText { height_mm, min_mm } => tr_args(
+            "check.detail_small_text",
+            &[
+                ("height", &format::number(*height_mm, 1)),
+                ("min", &format::number(*min_mm, 0)),
+            ],
+        ),
+        Detail::MissingFont { family } => {
+            tr_args("check.detail_missing_font", &[("family", family)])
+        }
+        Detail::MissingGlyphs { chars } => {
+            let list = chars
+                .iter()
+                .map(|c| format!("«{c}»"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            tr_args("check.detail_missing_glyphs", &[("chars", &list)])
+        }
         Detail::Unfinished { rules } => {
             let titles: Vec<&str> = rules.iter().map(|rule| rule_title(*rule)).collect();
             tr_args("check.detail_unfinished", &[("rules", &titles.join(", "))])
@@ -165,6 +187,8 @@ pub fn no_fix_text(no_fix: NoFix) -> &'static str {
         NoFix::EngineRefused => tr("check.no_fix_engine_refused"),
         NoFix::TooMuchWork => tr("check.no_fix_too_much_work"),
         NoFix::TooManyPoints => tr("check.no_fix_too_many_points"),
+        NoFix::FontMissing => tr("check.no_fix_font_missing"),
+        NoFix::GlyphsMissing => tr("check.no_fix_glyphs_missing"),
     }
 }
 
@@ -633,7 +657,10 @@ mod tests {
     fn every_rule_has_its_title_and_its_fix_label() {
         for rule in Rule::ALL {
             assert!(!rule_title(rule).is_empty(), "{rule:?}");
-            if matches!(rule, Rule::NotStitched | Rule::Unfinished) {
+            if matches!(
+                rule,
+                Rule::NotStitched | Rule::MissingFont | Rule::MissingGlyphs | Rule::Unfinished
+            ) {
                 assert!(rule_fix_label(rule).is_empty());
             } else {
                 assert!(!rule_fix_label(rule).is_empty(), "{rule:?}");
@@ -647,6 +674,8 @@ mod tests {
             NoFix::EngineRefused,
             NoFix::TooMuchWork,
             NoFix::TooManyPoints,
+            NoFix::FontMissing,
+            NoFix::GlyphsMissing,
         ] {
             assert!(!no_fix_text(reason).is_empty());
         }

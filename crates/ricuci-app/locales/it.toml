@@ -101,6 +101,8 @@ auto_holes = "Foro sotto {names}: i punti coperti non si cuciono, restano {overl
 auto_merge = "Stesso filo e stesso punto di «{name}»: ora è un solo oggetto, con un fissaggio e un taglio in meno."
 
 [command]
+open_lettering = "Lettering e monogrammi"
+open_applique = "Appliqué guidato"
 new = "Nuovo"
 open = "Apri…"
 save = "Salva"
@@ -150,6 +152,28 @@ reason_refusal_no_overlap = "Le due forme non si sovrappongono."
 reason_refusal_geometry = "Non riesco a combinare queste forme."
 search = "Cerca un comando"
 empty = "Nessun comando trovato."
+
+[page]
+# Full-screen pages beside the editor (P7).
+editor = "Disegno"
+back = "Torna al disegno"
+
+[link]
+text = "Testo"
+text_tooltip = "Lettering e monogrammi ({key})"
+applique = "Appliqué"
+applique_tooltip = "Appliqué guidato ({key})"
+
+[lettering]
+# Lettering and monograms (P7, ADR 0019), mockup Lettering.dc.html. Slice L.
+title = "Lettering e monogrammi"
+
+[applique]
+# Guided appliqué (P7, ADR 0020), mockup Applique.dc.html. Slice P.
+title = "Appliqué guidato"
+
+[fonts]
+# Fonts from the open libraries and from the computer (P7, ADR 0021). Slice N.
 
 [tool]
 select = "Seleziona"
@@ -209,6 +233,7 @@ subtract = "Sottrai"
 settings = "Impostazioni"
 fix = "Correzione"
 fix_all = "Correggi tutto"
+text = "Modifica testo"
 edit = "Modifica"
 
 [warning]
@@ -323,6 +348,8 @@ changes_many = "{n} cambi"
 running = "Corsa"
 satin = "Satin"
 fill = "Riempimento"
+applique = "Appliqué"
+text = "Testo"
 block = "Blocco"
 
 [props]
@@ -439,6 +466,15 @@ detail_separate_twins = "{objects} oggetti uguali con stesso filo e stesso punto
 title_not_stitched = "Oggetto senza punti"
 no_fix_design_too_large = "Il disegno è più grande del telaio: ingrandisci il telaio o riduci il disegno."
 no_fix_engine_refused = "Il motore non riesce a cucire questo oggetto: cambia forma o parametri."
+title_small_text = "Testo troppo piccolo"
+fix_small_text = "Ingrandisci"
+detail_small_text = "Alto {height} mm: sotto {min} mm questo carattere perde i dettagli e le lettere si chiudono."
+title_missing_font = "Carattere mancante"
+detail_missing_font = "Il carattere «{family}» non è su questo computer: il testo non ha punti."
+no_fix_font_missing = "Scarica di nuovo il carattere o scegline un altro nella pagina del testo."
+title_missing_glyphs = "Lettere non disponibili"
+detail_missing_glyphs = "Il carattere non ha {chars}: queste lettere non vengono ricamate."
+no_fix_glyphs_missing = "Scegli un altro carattere o togli queste lettere."
 title_unfinished = "Controllo incompleto"
 detail_unfinished = "Disegno troppo complesso: si sono fermate le regole {rules}."
 no_fix_too_much_work = "Semplifica le forme più complesse: il controllo ha un limite di lavoro."

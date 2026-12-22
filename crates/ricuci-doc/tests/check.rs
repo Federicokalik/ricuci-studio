@@ -181,6 +181,12 @@ fn case(rule: Rule) -> (Document, Document) {
             };
             (block(false), block(true))
         }
+        // P7 slice D: a text of Bebas Neue 4 mm high (minimum 6 mm) and one
+        // of 8 mm; a text whose library font is not in the font library and
+        // one with a built-in font; «Ω» in Bebas Neue and «A».
+        Rule::SmallText | Rule::MissingFont | Rule::MissingGlyphs => {
+            panic!("P7 slice D: case of {rule:?}")
+        }
         Rule::Unfinished => {
             // Checked with `SMALL_BUDGET`: two fills that overlap need a
             // test of their covers, two apart need none.
@@ -301,10 +307,30 @@ fn unfinished() {
     );
 }
 
+/// DoD of the P7: the warning appears under the minimum height, and its
+/// correction brings the text to the minimum.
+#[test]
+#[ignore = "P7 D"]
+fn small_text() {
+    assert_rule(Rule::SmallText);
+}
+
+#[test]
+#[ignore = "P7 D"]
+fn missing_font() {
+    assert_rule(Rule::MissingFont);
+}
+
+#[test]
+#[ignore = "P7 D"]
+fn missing_glyphs() {
+    assert_rule(Rule::MissingGlyphs);
+}
+
 /// Every rule has its case: the list of tests above covers [`Rule::ALL`].
 #[test]
 fn every_rule_has_a_test() {
-    assert_eq!(Rule::ALL.len(), 8);
+    assert_eq!(Rule::ALL.len(), 11);
 }
 
 /// «Correggi tutto» is one step and leaves no fixable issue of the W0 rules.

@@ -15,6 +15,7 @@ ricuci-geom = { path = "crates/ricuci-geom" }
 ricuci-stitch = { path = "crates/ricuci-stitch" }
 ricuci-formats = { path = "crates/ricuci-formats" }
 ricuci-doc = { path = "crates/ricuci-doc" }
+ricuci-text = { path = "crates/ricuci-text" }
 
 # UI stack (ADR 0003). No `default_fonts` (Ubuntu Font Licence) and no
 # `system_fonts`: the app ships only its own OFL fonts (ADR 0007, ADR 0009).
@@ -54,6 +55,17 @@ web-sys = { version = "=0.3.107", features = [
 # that `cargo_metadata` already brings into the lockfile.
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+
+# Text (ADR 0019): font tables and glyph outlines, the same version egui
+# already brings into the lockfile; no autohinter (unhinted outlines only).
+skrifa = { version = "=0.49.0", default-features = false, features = ["std"] }
+# Font identity and download checks (ADR 0019, ADR 0021).
+sha1 = { version = "=0.11.0", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
+# Font libraries over the network (ADR 0021): native through ureq and rustls
+# with ring (no C toolchain beyond the one Rust already needs), browser
+# through fetch; streaming to stop a download over the size cap.
+ehttp = { version = "=0.8.0", default-features = false, features = ["rustls-ring", "streaming"] }
 
 # Developer tooling (xtask only).
 cargo_metadata = "=0.23.1"

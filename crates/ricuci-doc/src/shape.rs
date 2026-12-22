@@ -234,6 +234,92 @@ impl Shape {
         }
     }
 
+    /// Shield inscribed in the box of half-sides `rx`, `ry` around `center`,
+    /// for the frame of a monogram (ADR 0019): flat top, straight sides
+    /// that curve into a point at the bottom. Five nodes, closed, clockwise
+    /// in the user view, from the top-left corner. Our own drawing
+    /// (ADR 0002).
+    #[must_use]
+    pub fn shield(center: Vec2, rx: f64, ry: f64) -> Self {
+        // The drawing spans 50 × 60 units around the origin.
+        let (sx, sy) = (rx / 25.0, ry / 30.0);
+        let at = |x: f64, y: f64| Vec2::new(center.x + x * sx, center.y + y * sy);
+        let rel = |x: f64, y: f64| Vec2::new(x * sx, y * sy);
+        let curve = |pos, handle_in, handle_out| {
+            Node::new(
+                pos,
+                NodeKind::Curve {
+                    handle_in,
+                    handle_out,
+                },
+            )
+        };
+        Self {
+            nodes: vec![
+                Node::new(at(-25.0, 30.0), NodeKind::Corner),
+                Node::new(at(25.0, 30.0), NodeKind::Corner),
+                curve(at(25.0, 5.0), rel(0.0, 10.0), rel(0.0, -14.0)),
+                Node::new(at(0.0, -30.0), NodeKind::Corner),
+                curve(at(-25.0, 5.0), rel(0.0, -14.0), rel(0.0, 10.0)),
+            ],
+            closed: true,
+        }
+    }
+
+    /// Two laurel branches around the box of half-sides `rx`, `ry` (frame
+    /// «Foglie» of a monogram, ADR 0019): first the two branches (open, Auto
+    /// nodes on the ellipse of radii `rx`, `ry`, left then right), then five
+    /// almond leaves on each branch (closed: base and tip Corner, two Auto
+    /// sides), left then right, from the bottom. Angles with [`ricuci_geom::sin_cos_deg`]. Our
+    /// own drawing (ADR 0002).
+    #[must_use]
+    pub fn laurel(center: Vec2, rx: f64, ry: f64) -> Vec<Self> {
+        const BRANCH_DEG: [f64; 3] = [-75.0, -10.0, 55.0];
+        const LEAF_DEG: [f64; 5] = [-62.0, -36.0, -10.0, 16.0, 42.0];
+        let on = |side: f64, deg: f64| {
+            let (sin, cos) = sin_cos_deg(deg);
+            Vec2::new(center.x + side * rx * cos, center.y + ry * sin)
+        };
+        let mut out = Vec::with_capacity(12);
+        for side in [-1.0, 1.0] {
+            out.push(Self {
+                nodes: BRANCH_DEG
+                    .iter()
+                    .map(|&deg| Node::new(on(side, deg), NodeKind::Auto))
+                    .collect(),
+                closed: false,
+            });
+        }
+        let length = 0.3 * ry.abs().max(rx.abs());
+        for side in [-1.0, 1.0] {
+            for deg in LEAF_DEG {
+                let (sin, cos) = sin_cos_deg(deg);
+                let base = on(side, deg);
+                // Up along the branch, and away from the centre.
+                let tangent = Vec2::new(-side * rx * sin, ry * cos);
+                let normal = Vec2::new(side * ry * cos, rx * sin);
+                let (Some(t), Some(n)) = (tangent.normalized(), normal.normalized()) else {
+                    continue;
+                };
+                let Some(dir) = (t + n).normalized() else {
+                    continue;
+                };
+                let across = dir.perp() * (0.18 * length);
+                let middle = base + dir * (0.5 * length);
+                out.push(Self {
+                    nodes: vec![
+                        Node::new(base, NodeKind::Corner),
+                        Node::new(middle + across, NodeKind::Auto),
+                        Node::new(base + dir * length, NodeKind::Corner),
+                        Node::new(middle - across, NodeKind::Auto),
+                    ],
+                    closed: true,
+                });
+            }
+        }
+        out
+    }
+
     /// Star with `points` tips (clamped to 3–12) inscribed in the ellipse of
     /// radii `rx`, `ry`; the inner corners at `inner` (clamped to 0.1–0.95)
     /// of the radii. Corner nodes, the first tip at the top, clockwise in the
@@ -391,5 +477,26 @@ mod tests {
         );
         assert_eq!(Shape::polygon(Vec2::ZERO, 1.0, 1.0, 1).nodes.len(), 3);
         assert_eq!(Shape::polygon(Vec2::ZERO, 1.0, 1.0, 40).nodes.len(), 12);
+    }
+
+    #[test]
+    fn monogram_frames_are_valid_and_symmetric() {
+        let c = Vec2::new(3.0, -2.0);
+        let shield = Shape::shield(c, 25.0, 30.0);
+        assert!(shield.closed && shield.nodes.len() == 5);
+        assert!(shield.to_path().is_some());
+        let laurel = Shape::laurel(c, 40.0, 30.0);
+        assert_eq!(laurel.len(), 12);
+        assert!(!laurel[0].closed && !laurel[1].closed);
+        for leaf in &laurel[2..] {
+            assert!(leaf.closed && leaf.to_path().is_some());
+        }
+        // Left leaf k mirrors right leaf k around the centre.
+        for k in 0..5 {
+            let left = laurel[2 + k].nodes[2].pos;
+            let right = laurel[7 + k].nodes[2].pos;
+            assert!(((left.x - c.x) + (right.x - c.x)).abs() < 1e-9);
+            assert!((left.y - right.y).abs() < 1e-9);
+        }
     }
 }

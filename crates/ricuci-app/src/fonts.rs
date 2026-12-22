@@ -3,7 +3,9 @@
 //! The OFL fonts shipped with the app (ADR 0007, ADR 0009).
 //!
 //! egui's default fonts are disabled: the app uses only these files, with
-//! their licences next to them in `assets/fonts/`.
+//! their licences next to them in `assets/fonts/`. Instrument Serif and IBM
+//! Plex Mono Regular are also lettering fonts: their single copy lives in
+//! `ricuci-text` (ADR 0019).
 
 use std::sync::Arc;
 
@@ -33,11 +35,11 @@ const FONT_FILES: [(&str, &[u8]); 5] = [
     ),
     (
         SERIF_REGULAR_DATA,
-        include_bytes!("../assets/fonts/InstrumentSerif-Regular.ttf"),
+        ricuci_text::BuiltinFont::InstrumentSerif.bytes(),
     ),
     (
         MONO_REGULAR_DATA,
-        include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
+        ricuci_text::BuiltinFont::IbmPlexMono.bytes(),
     ),
     (
         MONO_MEDIUM_DATA,

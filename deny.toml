@@ -28,6 +28,13 @@ allow = [
 ]
 confidence-threshold = 0.93
 
+# CDLA-Permissive-2.0: a permissive data licence (no copyleft, attribution
+# only), used by the Mozilla root certificate list that rustls checks the
+# font libraries' HTTPS certificates against (ADR 0021). Only for that crate.
+exceptions = [
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+
 # Our crates are AGPL-3.0-or-later and not published.
 [licenses.private]
 ignore = true

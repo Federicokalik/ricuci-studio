@@ -96,13 +96,21 @@ pub enum Rule {
     SeparateTwins,
     /// Objects without stitches.
     NotStitched,
+    /// A text lower than the minimum height of its font (ADR 0019,
+    /// point 5): a warning, with «Porta a N mm».
+    SmallText,
+    /// A text whose font is not available (a library or local font not in
+    /// the [`crate::FontLibrary`]): no stitches.
+    MissingFont,
+    /// Characters of a text that its font does not have: they are skipped.
+    MissingGlyphs,
     /// The check stopped some rules: the design needs too much work.
     Unfinished,
 }
 
 impl Rule {
     /// Every rule, in the order of the issues.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Layers,
         Self::WideSatin,
         Self::JumpWithoutTrim,
@@ -110,6 +118,9 @@ impl Rule {
         Self::OutsideHoop,
         Self::SeparateTwins,
         Self::NotStitched,
+        Self::SmallText,
+        Self::MissingFont,
+        Self::MissingGlyphs,
         Self::Unfinished,
     ];
 }
@@ -169,6 +180,23 @@ pub enum Detail {
         /// Why the engine refused the object.
         error: StitchError,
     },
+    /// [`Rule::SmallText`].
+    SmallText {
+        /// Capital height of the text, mm.
+        height_mm: f64,
+        /// Minimum height of its font, mm.
+        min_mm: f64,
+    },
+    /// [`Rule::MissingFont`].
+    MissingFont {
+        /// Family name of the missing font.
+        family: String,
+    },
+    /// [`Rule::MissingGlyphs`].
+    MissingGlyphs {
+        /// The characters, in order, without repetitions.
+        chars: Vec<char>,
+    },
     /// [`Rule::Unfinished`].
     Unfinished {
         /// The rules that stopped, in the order of [`Rule::ALL`].
@@ -188,6 +216,9 @@ impl Detail {
             Self::OutsideHoop { .. } => Rule::OutsideHoop,
             Self::SeparateTwins { .. } => Rule::SeparateTwins,
             Self::NotStitched { .. } => Rule::NotStitched,
+            Self::SmallText { .. } => Rule::SmallText,
+            Self::MissingFont { .. } => Rule::MissingFont,
+            Self::MissingGlyphs { .. } => Rule::MissingGlyphs,
             Self::Unfinished { .. } => Rule::Unfinished,
         }
     }
@@ -205,6 +236,12 @@ pub enum NoFix {
     /// The block would have more than [`crate::MAX_BLOCK_POINTS`] records
     /// with the trims.
     TooManyPoints,
+    /// The font must be downloaded again or chosen anew: the app offers it,
+    /// the check cannot (no network in the core, ADR 0021).
+    FontMissing,
+    /// The font has no glyph for these characters: another font, or other
+    /// characters.
+    GlyphsMissing,
 }
 
 /// One finding of the check.
@@ -447,6 +484,7 @@ fn written_ids(command: &Command, out: &mut Vec<ObjectId>) {
         | Command::SetContours { id, .. }
         | Command::SetKnockouts { id, .. }
         | Command::SetBlockPoints { id, .. }
+        | Command::SetText { id, .. }
         | Command::Rename { id, .. } => out.push(*id),
         Command::AddObjects { objects, .. } | Command::ReplaceObjects { objects } => {
             out.extend(objects.iter().map(|o| o.id));
@@ -887,7 +925,7 @@ fn jump_without_trim(doc: &Document, output: &MachineOutput, issues: &mut Vec<Is
                     points: fixed,
                 })
             }
-            ObjectBody::Shape { .. }
+            ObjectBody::Shape { .. } | ObjectBody::Text(_)
                 if doc.settings.trim_jump_mm
                     > crate::document::DocSettings::default().trim_jump_mm =>
             {
@@ -895,7 +933,7 @@ fn jump_without_trim(doc: &Document, output: &MachineOutput, issues: &mut Vec<Is
                 settings.trim_jump_mm = crate::document::DocSettings::default().trim_jump_mm;
                 Some(Command::SetSettings { settings })
             }
-            ObjectBody::Shape { .. } => None,
+            ObjectBody::Shape { .. } | ObjectBody::Text(_) => None,
         };
         let too_many = fix.is_none() && matches!(object.body, ObjectBody::StitchBlock { .. });
         issues.push(Issue {

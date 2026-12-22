@@ -108,6 +108,8 @@ impl Document {
                             && segment_distance_squared(point, w[0].pos, w[1].pos)
                                 <= tolerance * tolerance
                     }),
+                    // P7 slice D: the outlines of the letters.
+                    ObjectBody::Text(_) => false,
                 }
             })
             .map(|o| o.id)
@@ -271,6 +273,8 @@ fn coarse_bounds(object: &crate::object::Object) -> Option<Bounds> {
             }
             Some(bounds)
         }
+        // P7 slice D.
+        ObjectBody::Text(_) => None,
     }
 }
 

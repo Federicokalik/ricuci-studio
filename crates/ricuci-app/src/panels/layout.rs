@@ -12,6 +12,7 @@ use eframe::egui::{self, CornerRadius, Painter, Rect, Stroke, StrokeKind, Ui, Ve
 use crate::editor::{Editor, Mode, ShapeKind, Tool};
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
+use crate::pages::Page;
 use crate::panels::{check, glass, properties, sequence};
 use crate::theme::{self, Palette};
 
@@ -105,7 +106,38 @@ pub fn tool_bar_height(mode: Mode, tool: Tool, shape_kind: ShapeKind) -> f32 {
         }
         _ => {}
     }
-    height
+    // The links to the pages (P7): Testo, Appliqué.
+    height + OPTION_GAP + PAGE_LINKS.len() as f32 * button_h + TOOL_GAP
+}
+
+/// The pages the tool bar links to, in order (mockup `Main.dc.html`).
+pub const PAGE_LINKS: [Page; 2] = [Page::Lettering, Page::Applique];
+
+/// Visible name of a page link.
+#[must_use]
+pub fn page_link_name(page: Page) -> &'static str {
+    match page {
+        Page::Editor => tr("page.editor"),
+        Page::Lettering => tr("link.text"),
+        Page::Applique => tr("link.applique"),
+    }
+}
+
+/// Accessible name and tooltip of a page link, with its key.
+#[must_use]
+pub fn page_link_tooltip(page: Page) -> String {
+    match page {
+        Page::Editor => tr("page.editor").to_owned(),
+        Page::Lettering => tr_args("link.text_tooltip", &[("key", "T")]),
+        Page::Applique => tr_args("link.applique_tooltip", &[("key", "P")]),
+    }
+}
+
+fn page_icon(page: Page) -> &'static data::Icon {
+    match page {
+        Page::Editor | Page::Lettering => &data::LINK_TEXT,
+        Page::Applique => &data::LINK_APPLIQUE,
+    }
 }
 
 /// The rectangles of the floating panels in a window of `window`.
@@ -335,9 +367,11 @@ pub fn shape_icon(kind: ShapeKind) -> &'static data::Icon {
     }
 }
 
-/// Draws the tool bar: the tools available in the mode and the options of the
-/// active tool.
-pub fn tool_bar(ui: &mut Ui, palette: &Palette, editor: &mut Editor) {
+/// Draws the tool bar: the tools available in the mode, the options of the
+/// active tool, then the links to the pages. Returns the page whose link was
+/// clicked.
+pub fn tool_bar(ui: &mut Ui, palette: &Palette, editor: &mut Editor) -> Option<Page> {
+    let mut opened = None;
     let mode = editor.mode;
     let width = tool_width(mode);
     let height = tool_height(mode);
@@ -425,7 +459,27 @@ pub fn tool_bar(ui: &mut Ui, palette: &Palette, editor: &mut Editor) {
                 editor.smooth_curves = !editor.smooth_curves;
             }
         }
+        ui.add_space(OPTION_GAP - TOOL_GAP);
+        ui.separator();
+        for page in PAGE_LINKS {
+            let tooltip = page_link_tooltip(page);
+            let caption = with_caption.then(|| page_link_name(page));
+            let response = icons::icon_button(
+                ui,
+                palette,
+                page_icon(page),
+                &tooltip,
+                &tooltip,
+                Vec2::new(width, height),
+                false,
+                caption,
+            );
+            if response.clicked() {
+                opened = Some(page);
+            }
+        }
     });
+    opened
 }
 
 #[cfg(test)]

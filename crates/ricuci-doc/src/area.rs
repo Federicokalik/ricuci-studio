@@ -89,7 +89,8 @@ impl Object {
                 let points: Vec<Vec2> = vertices.into_iter().map(|v| v.point).collect();
                 stroke_within(&points, shape.closed, p.width / 2.0, work).map(Some)
             }
-            StitchSpec::Fill(_) => {
+            // P7 slice A: the appliqué also covers its border.
+            StitchSpec::Fill(_) | StitchSpec::Applique(_) => {
                 let added = std::iter::once(shape).chain(
                     contours
                         .iter()

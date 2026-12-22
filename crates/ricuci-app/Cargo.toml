@@ -18,6 +18,8 @@ log.workspace = true
 rfd.workspace = true
 ricuci-doc.workspace = true
 ricuci-formats.workspace = true
+ricuci-text.workspace = true
+ehttp.workspace = true
 toml.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

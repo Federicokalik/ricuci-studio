@@ -122,7 +122,7 @@ fn node_bits(doc: &Document) -> Vec<u64> {
         .iter()
         .filter_map(|o| match &o.body {
             ObjectBody::Shape { shape, .. } => Some(shape.nodes.clone()),
-            ObjectBody::StitchBlock { .. } => None,
+            ObjectBody::StitchBlock { .. } | ObjectBody::Text(_) => None,
         })
         .flatten()
         .flat_map(|n| [n.pos.x.to_bits(), n.pos.y.to_bits()])

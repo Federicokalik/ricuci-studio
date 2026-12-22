@@ -63,10 +63,13 @@ pub const MAX_STITCHES: u32 = 1_000_000;
 
 pub use ricuci_geom::{Path, Region, Seg, Vec2};
 
+mod applique;
+mod blanket;
 mod fill;
 mod quant;
 mod running;
 mod satin;
+mod satin_fill;
 mod ties;
 mod zones;
 
@@ -79,6 +82,10 @@ pub enum Kind {
     Jump,
     /// The thread is cut.
     Trim,
+    /// The machine stops; the same thread goes on after the user's action
+    /// (appliqué, ADR 0020). The document writes it as a machine stop or as a
+    /// colour change to the same thread.
+    Stop,
 }
 
 /// One machine record: integer tenths of a millimetre, y pointing **down** (as
@@ -209,6 +216,107 @@ impl Default for FillParams {
     }
 }
 
+/// Satin of a region with automatic directions, for letters (ADR 0019,
+/// point 8). `Default` is fabric profile 0 with long stitches split.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SatinFillParams {
+    /// Crossings per millimetre along each zone (4.5).
+    pub density: f64,
+    /// Running stitch along the middle of each zone before the cover (on).
+    pub underlay: bool,
+    /// Pull compensation: each crossing grows by this much at both ends, mm
+    /// (0.0).
+    pub pull_comp: f64,
+    /// A crossing longer than this, mm, gets a penetration in the middle,
+    /// staggered on alternate crossings, as [`SatinParams::split_mm`]
+    /// (`Some(7.0)`).
+    pub split_mm: Option<f64>,
+}
+
+impl Default for SatinFillParams {
+    fn default() -> Self {
+        Self {
+            density: 4.5,
+            underlay: true,
+            pull_comp: 0.0,
+            split_mm: Some(7.0),
+        }
+    }
+}
+
+/// Blanket stitch («festone») along a path (ADR 0020, point 3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlanketParams {
+    /// Length of each tooth, mm, square to the path (3.0).
+    pub width: f64,
+    /// Distance between teeth along the path, mm (2.5).
+    pub spacing: f64,
+    /// Maximum distance between a curve and its chords, mm (0.1).
+    pub curve_tolerance: f64,
+}
+
+impl Default for BlanketParams {
+    fn default() -> Self {
+        Self {
+            width: 3.0,
+            spacing: 2.5,
+            curve_tolerance: 0.1,
+        }
+    }
+}
+
+/// How the appliqué fabric is cut (ADR 0020, point 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppliqueMethod {
+    /// A larger piece is laid on the line and trimmed in the hoop: placement,
+    /// stop, tack-down (running stitch, two rounds), stop, border.
+    TrimInHoop,
+    /// A piece already cut to shape is laid in the line: placement, stop,
+    /// tack-down (light zigzag), border.
+    PreCut,
+}
+
+/// The border that covers the raw edge of the fabric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppliqueBorder {
+    /// Dense satin centred on the contour, with underlay.
+    Satin,
+    /// Blanket stitch («festone»): teeth towards the inside of the piece.
+    Blanket,
+    /// Open zigzag: satin with few crossings, no underlay.
+    Zigzag,
+}
+
+/// Appliqué parameters (ADR 0020). `Default` matches the mockup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppliqueParams {
+    /// How the fabric is cut.
+    pub method: AppliqueMethod,
+    /// The border.
+    pub border: AppliqueBorder,
+    /// Width of the border, mm (3.0).
+    pub border_width: f64,
+    /// Crossings per millimetre of a satin border (4.5); the zigzag border
+    /// uses a quarter of it.
+    pub density: f64,
+    /// Read by the document export, not by the generator: on, each
+    /// [`Kind::Stop`] becomes a machine stop; off, a colour change to the same
+    /// thread (ADR 0020, point 4). On by default.
+    pub auto_stops: bool,
+}
+
+impl Default for AppliqueParams {
+    fn default() -> Self {
+        Self {
+            method: AppliqueMethod::TrimInHoop,
+            border: AppliqueBorder::Satin,
+            border_width: 3.0,
+            density: 4.5,
+            auto_stops: true,
+        }
+    }
+}
+
 /// Why a generator refused its input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -227,6 +335,8 @@ pub enum StitchError {
     /// The shape is larger than [`MAX_COORDINATE_MM`], or the shape with its
     /// parameters would give more than [`MAX_STITCHES`] stitches.
     TooLarge,
+    /// Placeholder of the P7 contracts (W0); removed at the end of the phase.
+    NotImplemented,
 }
 
 impl fmt::Display for StitchError {
@@ -237,6 +347,7 @@ impl fmt::Display for StitchError {
             Self::NonFinite => f.write_str("the shape has a non-finite coordinate"),
             Self::OpenRegion => f.write_str("the region's contour is not closed"),
             Self::TooLarge => f.write_str("the shape would give too many stitches"),
+            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }
@@ -320,6 +431,57 @@ pub fn fill(region: &Region, params: &FillParams) -> Result<Vec<StitchPoint>, St
         cover + underlay + 4.0 * diagonal + vertices + hole_vertices as f64 + zone_overhead,
     )?;
     check_result(fill::generate(region, params)?)
+}
+
+/// Satin of a region with a direction chosen per zone (ADR 0019, point 8):
+/// the letters of a text.
+///
+/// The zones of the region at 0° (rows across x); a zone wider than tall is
+/// made again at 90°. In each zone the crossings go from one side to the
+/// other, alternately; [`SatinFillParams::split_mm`] splits the long ones.
+/// The zones are sewn in a fixed order with the hidden travel of [`fill`]:
+/// no jump inside one connected region.
+///
+/// # Errors
+///
+/// As [`fill`].
+pub fn satin_fill(
+    region: &Region,
+    params: &SatinFillParams,
+) -> Result<Vec<StitchPoint>, StitchError> {
+    check_path(&region.outer)?;
+    for hole in &region.holes {
+        check_path(hole)?;
+    }
+    check_result(satin_fill::generate(region, params)?)
+}
+
+/// Blanket stitch along a path: running stitch on the path, with a tooth of
+/// [`BlanketParams::width`] on the **left** of the direction of travel every
+/// [`BlanketParams::spacing`] (y up: the inside of a counter-clockwise ring).
+///
+/// # Errors
+///
+/// As [`running`].
+pub fn blanket(path: &Path, params: &BlanketParams) -> Result<Vec<StitchPoint>, StitchError> {
+    check_path(path)?;
+    check_result(blanket::generate(path, params)?)
+}
+
+/// The passes of an appliqué on a closed region (ADR 0020, point 3), with a
+/// [`Kind::Stop`] where the user acts. Every ring is sewn in each pass
+/// (outer first, then holes, in order), each pass starts where the previous
+/// one ended, without jumps.
+///
+/// # Errors
+///
+/// As [`fill`]; [`StitchError::OpenRegion`] for an open ring.
+pub fn applique(region: &Region, params: &AppliqueParams) -> Result<Vec<StitchPoint>, StitchError> {
+    check_path(&region.outer)?;
+    for hole in &region.holes {
+        check_path(hole)?;
+    }
+    check_result(applique::generate(region, params)?)
 }
 
 fn check_result(points: Vec<StitchPoint>) -> Result<Vec<StitchPoint>, StitchError> {

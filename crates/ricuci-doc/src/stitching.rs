@@ -64,7 +64,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ricuci_geom::{Area, BooleanError, Vec2, Work};
-use ricuci_stitch::{FillParams, RunningParams, SatinParams, StitchError, StitchPoint};
+use ricuci_stitch::{
+    AppliqueParams, FillParams, RunningParams, SatinParams, StitchError, StitchPoint,
+};
 
 use crate::area::{TASK_UNITS, cover_box, cut_within, reaches, shrunk_within, steps};
 use crate::document::Document;
@@ -207,6 +209,17 @@ fn put_stitch(sink: &mut dyn Sink, stitch: &StitchSpec) {
             sink.put(&[2]);
             put_fill(sink, &params);
         }
+        StitchSpec::Applique(AppliqueParams {
+            method,
+            border,
+            border_width,
+            density,
+            auto_stops,
+        }) => {
+            sink.put(&[3, method as u8, border as u8, u8::from(auto_stops)]);
+            put_f64(sink, border_width);
+            put_f64(sink, density);
+        }
     }
 }
 
@@ -222,6 +235,10 @@ fn put_geometry(sink: &mut dyn Sink, shape: &Shape, stitch: &StitchSpec, contour
             put_f64(sink, p.width);
         }
         StitchSpec::Fill(_) => sink.put(&[2]),
+        StitchSpec::Applique(p) => {
+            sink.put(&[3]);
+            put_f64(sink, p.border_width);
+        }
     }
     put_u64(sink, contours.len() as u64);
     for contour in contours {
@@ -782,6 +799,9 @@ impl StitchCache {
                 self.shape_stitches(object.id, shape, stitch)
             }
             ObjectBody::StitchBlock { .. } => Err(StitchError::EmptyGeometry),
+            // P7 slice D: layout with the font of the library, letters in
+            // writing order (ADR 0019, point 8).
+            ObjectBody::Text(_) => Err(StitchError::NotImplemented),
         }
     }
 
@@ -1018,6 +1038,9 @@ impl StitchCache {
                 StitchSpec::Running(p) => ricuci_stitch::running(&path, p),
                 StitchSpec::Satin(p) => ricuci_stitch::satin_line(&path, p),
                 StitchSpec::Fill(p) => ricuci_stitch::fill(&ricuci_stitch::Region::new(path), p),
+                StitchSpec::Applique(p) => {
+                    ricuci_stitch::applique(&ricuci_stitch::Region::new(path), p)
+                }
             })
             .map(Arc::from);
         self.entries
@@ -1041,7 +1064,7 @@ impl StitchCache {
                 } => entry
                     .inputs
                     .matches(|sink| put_geometry(sink, shape, stitch, contours)),
-                ObjectBody::StitchBlock { .. } => false,
+                ObjectBody::StitchBlock { .. } | ObjectBody::Text(_) => false,
             });
             if !keep {
                 *held = held.saturating_sub(entry.vertices());

@@ -316,7 +316,7 @@ mod tests {
             ObjectBody::StitchBlock { points, .. } => {
                 assert_eq!(points[1].pos, Vec2::new(1.0, 2.0));
             }
-            ObjectBody::Shape { .. } => panic!("a block"),
+            ObjectBody::Shape { .. } | ObjectBody::Text(_) => panic!("a block"),
         }
 
         let out = doc.to_machine(&mut StitchCache::new());
@@ -347,7 +347,7 @@ mod tests {
                 assert_eq!(points[0].pos, Vec2::new(-10.1, 15.0));
                 assert_eq!(points[1].pos, Vec2::new(10.0, -15.0));
             }
-            ObjectBody::Shape { .. } => panic!("a block"),
+            ObjectBody::Shape { .. } | ObjectBody::Text(_) => panic!("a block"),
         }
     }
 

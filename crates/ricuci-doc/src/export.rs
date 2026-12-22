@@ -229,7 +229,7 @@ fn object_records<'a>(
     tasks: &mut Tasks<'_>,
 ) -> Result<Records<'a>, StitchError> {
     match &object.body {
-        ObjectBody::Shape { .. } => cache
+        ObjectBody::Shape { .. } | ObjectBody::Text(_) => cache
             .stitches_at(doc, object, |id| positions.get(&id).copied(), tasks)
             .map(Records::Stitches),
         ObjectBody::StitchBlock { points, .. } => Ok(Records::Block(points)),
@@ -251,6 +251,9 @@ fn stitch_record(p: &StitchPoint) -> Record {
         Kind::Stitch => Command::Stitch,
         Kind::Jump => Command::Jump,
         Kind::Trim => Command::Trim,
+        // P7 slice A: `Command::ColorChange` to the same thread when the
+        // appliqué's automatic stops are off (ADR 0020, point 4).
+        Kind::Stop => Command::Stop,
     };
     Record::new(f64::from(p.x), f64::from(p.y), command)
 }

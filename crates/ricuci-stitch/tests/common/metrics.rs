@@ -125,6 +125,7 @@ pub fn fnv1a(points: &[StitchPoint]) -> u64 {
             Kind::Stitch => 0,
             Kind::Jump => 1,
             Kind::Trim => 2,
+            Kind::Stop => 3,
         };
         for byte in
             p.x.to_le_bytes()

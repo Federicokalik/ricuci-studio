@@ -18,7 +18,10 @@ use std::fmt;
 
 use crate::document::{DocSettings, Document, HoopSize};
 use crate::machine::Thread;
-use crate::object::{BlockPoint, Contour, Node, Object, ObjectBody, ObjectId, Shape, StitchSpec};
+use crate::object::{
+    BlockPoint, Contour, FontRef, Node, Object, ObjectBody, ObjectId, Shape, StitchSpec, TextSpec,
+    TextStitch,
+};
 use crate::transform::TransformOp;
 use std::collections::{HashMap, HashSet};
 
@@ -112,6 +115,16 @@ pub enum Command {
         /// The new records.
         points: Vec<BlockPoint>,
     },
+    /// Replaces the text and the stitches of a text object (ADR 0019, the
+    /// lettering page); the placement stays.
+    SetText {
+        /// A text object.
+        id: ObjectId,
+        /// What is written and how.
+        spec: TextSpec,
+        /// How the letters are sewn.
+        stitch: TextStitch,
+    },
     /// Replaces objects by id with the given copies: the inverse of the
     /// changes of geometry and parameters.
     ReplaceObjects {
@@ -174,6 +187,8 @@ pub enum CommandKind {
     Fix,
     /// Every correction of the check («Correggi tutto»).
     FixAll,
+    /// A text edited on the lettering page.
+    Text,
     /// Anything else (inverses, batches).
     Edit,
 }
@@ -201,6 +216,7 @@ impl Command {
             Self::SetKnockouts { .. } => CommandKind::Holes,
             Self::SetSettings { .. } => CommandKind::Settings,
             Self::SetBlockPoints { .. } => CommandKind::Fix,
+            Self::SetText { .. } => CommandKind::Text,
             Self::ReplaceObjects { .. } | Self::SetNextId(_) => CommandKind::Edit,
             Self::Batch(commands) => commands.first().map_or(CommandKind::Edit, Self::kind),
         }
@@ -232,6 +248,7 @@ impl Command {
             Self::SetBlockPoints { points, .. } => {
                 points.len().saturating_mul(size_of::<BlockPoint>())
             }
+            Self::SetText { spec, .. } => spec.text.len().saturating_add(font_bytes(&spec.font)),
             Self::SetSettings { .. } | Self::SetNextId(_) => 0,
             Self::Batch(commands) => commands
                 .iter()
@@ -272,6 +289,7 @@ impl Command {
             match &object.body {
                 ObjectBody::Shape { .. } => (object.node_count(), 0),
                 ObjectBody::StitchBlock { points, .. } => (0, points.len()),
+                ObjectBody::Text(_) => (0, 0),
             }
         }
         fn check_sizes(nodes: usize, points: usize) -> Result<(), E> {
@@ -551,6 +569,17 @@ impl Command {
                 crate::validate::object(&object)?;
                 Ok(replace(doc, positions, vec![object]))
             }
+            Self::SetText { id, spec, stitch } => {
+                let positions = indices(doc, &[*id])?;
+                let mut object = doc.objects[positions[0]].clone();
+                let ObjectBody::Text(text) = &mut object.body else {
+                    return Err(E::NotAText(*id));
+                };
+                text.spec.clone_from(spec);
+                text.stitch = *stitch;
+                crate::validate::object(&object)?;
+                Ok(replace(doc, positions, vec![object]))
+            }
             Self::SetNextId(value) => {
                 if doc.objects.iter().any(|o| o.id.0 >= *value) {
                     return Err(E::InvalidParameter("next_id"));
@@ -583,6 +612,20 @@ fn contours_bytes(contours: &[Contour]) -> usize {
     })
 }
 
+/// Texts of a font reference, bytes.
+fn font_bytes(font: &FontRef) -> usize {
+    match font {
+        FontRef::Builtin(_) => 0,
+        FontRef::Library {
+            key, family, url, ..
+        } => key
+            .len()
+            .saturating_add(family.len())
+            .saturating_add(url.len()),
+        FontRef::Local { family, .. } => family.len(),
+    }
+}
+
 /// Estimated memory of an object, bytes.
 fn object_bytes(object: &Object) -> usize {
     let body = match &object.body {
@@ -600,6 +643,7 @@ fn object_bytes(object: &Object) -> usize {
         ObjectBody::StitchBlock { points, .. } => {
             points.len().saturating_mul(size_of::<BlockPoint>())
         }
+        ObjectBody::Text(t) => t.spec.text.len().saturating_add(font_bytes(&t.spec.font)),
     };
     size_of::<Object>()
         .saturating_add(object.name.len())
@@ -640,6 +684,11 @@ pub enum CommandError {
     TooManyNodes,
     /// The command has no objects to work on.
     Empty,
+    /// The object is not a text.
+    NotAText(ObjectId),
+    /// A text only moves, rotates and scales proportionally (ADR 0019,
+    /// point 7): free scaling and mirroring are refused.
+    TextTransform(ObjectId),
 }
 
 impl fmt::Display for CommandError {
@@ -663,6 +712,12 @@ impl fmt::Display for CommandError {
             Self::TooManyObjects => f.write_str("too many objects"),
             Self::TooManyNodes => f.write_str("too many nodes"),
             Self::Empty => f.write_str("the command has no objects"),
+            Self::NotAText(id) => write!(f, "object {} is not a text", id.0),
+            Self::TextTransform(id) => write!(
+                f,
+                "object {} is a text: it only moves, rotates and scales proportionally",
+                id.0
+            ),
         }
     }
 }

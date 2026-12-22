@@ -155,6 +155,24 @@ impl Object {
                     };
                 }
             }
+            ObjectBody::Text(text) => {
+                // ADR 0019, point 7: move, rotate, scale proportionally.
+                let placement = &mut text.placement;
+                match *op {
+                    TransformOp::Translate(_) => {}
+                    TransformOp::Rotate { deg, .. } => {
+                        placement.angle_deg = (placement.angle_deg + deg).rem_euclid(360.0);
+                    }
+                    TransformOp::Scale { sx, sy, .. } if sx == sy => {
+                        text.spec.height_mm *= sx;
+                        text.spec.spacing_mm *= sx;
+                    }
+                    TransformOp::Scale { .. } | TransformOp::Mirror { .. } => {
+                        return Err(CommandError::TextTransform(self.id));
+                    }
+                }
+                placement.origin = op.apply_point(placement.origin);
+            }
             ObjectBody::StitchBlock {
                 points,
                 color_change_at,
@@ -200,6 +218,8 @@ impl Object {
                 (points, width)
             }
             ObjectBody::StitchBlock { points, .. } => (points.iter().map(|p| p.pos).collect(), 0.0),
+            // P7 slice D: the outlines need the font; the cache has them.
+            ObjectBody::Text(_) => return None,
         };
         let mut bounds = Bounds::point(*points.first()?);
         for p in points {
