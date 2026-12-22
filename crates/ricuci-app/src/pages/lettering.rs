@@ -747,17 +747,86 @@ fn rings_bounds(rings: &[Vec<Vec2>]) -> Option<Bounds> {
     bounds
 }
 
-fn monogram_bounds(font: Option<&Font>, spec: &TextSpec) -> Option<Bounds> {
-    let font = font?;
-    let rings = outline_rings(
-        font,
-        &spec.text,
-        spec.height_mm,
-        spec.spacing_mm,
-        spec.kerning,
-        TextLayout::Monogram,
-    );
-    rings_bounds(&rings)
+fn monogram_rings(font: Option<&Font>, spec: &TextSpec) -> Vec<Vec<Vec2>> {
+    font.map(|font| {
+        outline_rings(
+            font,
+            &spec.text,
+            spec.height_mm,
+            spec.spacing_mm,
+            spec.kerning,
+            TextLayout::Monogram,
+        )
+    })
+    .unwrap_or_default()
+}
+
+/// Whether every point of `rings` lies inside the closed `outline` and at
+/// least `clearance` mm from it.
+fn frame_clears(outline: &[Vec2], rings: &[Vec<Vec2>], clearance: f64) -> bool {
+    if outline.len() < 3 {
+        return false;
+    }
+    let edges = || {
+        outline
+            .iter()
+            .zip(outline.iter().cycle().skip(1))
+            .take(outline.len())
+    };
+    rings.iter().flatten().all(|&point| {
+        let mut inside = false;
+        for (&a, &b) in edges() {
+            if (a.y > point.y) != (b.y > point.y)
+                && point.x < a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x)
+            {
+                inside = !inside;
+            }
+            let ab = b - a;
+            let length = ab.x * ab.x + ab.y * ab.y;
+            let t = if length > 0.0 {
+                (((point - a).x * ab.x + (point - a).y * ab.y) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = point - (a + ab * t);
+            if d.x * d.x + d.y * d.y < clearance * clearance {
+                return false;
+            }
+        }
+        inside
+    })
+}
+
+/// The smallest scale from 1 to 2.5 at which the frame `make(scale)` keeps
+/// every point of `rings` at least `clearance` mm inside it: the frame
+/// keeps its proportions and grows until the letters fit. A fixed margin
+/// cuts through the outer letters of a diamond or a shield, whose sides
+/// slant in; a frame around the corners of the box is far too big for
+/// script letters, which leave the corners empty.
+fn frame_scale(rings: &[Vec<Vec2>], clearance: f64, make: impl Fn(f64) -> Shape) -> f64 {
+    const MOST: f64 = 2.5;
+    let clears = |scale: f64| {
+        make(scale)
+            .outline(0.1)
+            .is_some_and(|outline| frame_clears(&outline, rings, clearance))
+    };
+    if rings.is_empty() || clears(1.0) {
+        return 1.0;
+    }
+    if !clears(MOST) {
+        return MOST;
+    }
+    let (mut low, mut high) = (1.0, MOST);
+    // Ten halvings: within 0.15 % of the smallest scale.
+    for _ in 0..10 {
+        let mid = (low + high) / 2.0;
+        if clears(mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
 }
 
 fn fallback_monogram_bounds(height_mm: f64) -> Bounds {
@@ -783,25 +852,35 @@ fn frame_shapes(state: &State, spec: &TextSpec, font: Option<&Font>) -> Vec<(Sha
     if state.kind != Kind::Monogram || state.target.is_some() {
         return Vec::new();
     }
-    let bounds =
-        monogram_bounds(font, spec).unwrap_or_else(|| fallback_monogram_bounds(spec.height_mm));
+    let rings = monogram_rings(font, spec);
+    let bounds = rings_bounds(&rings).unwrap_or_else(|| fallback_monogram_bounds(spec.height_mm));
     let center = bounds.center();
     let half_w = bounds.width() / 2.0;
     let half_h = bounds.height() / 2.0;
+    // Half the satin of the frame plus 2 mm of fabric.
+    let clearance = FRAME_SATIN_WIDTH_MM / 2.0 + 2.0;
     match state.frame {
         FrameKind::None => Vec::new(),
-        FrameKind::Oval => vec![(
-            Shape::ellipse(center, half_w + 6.0, half_h + 5.0),
-            frame_satin(),
-        )],
-        FrameKind::Diamond => vec![(
-            Shape::polygon(center, half_w + 8.0, half_h + 7.0, 4),
-            frame_satin(),
-        )],
-        FrameKind::Shield => vec![(
-            Shape::shield(center, half_w + 7.0, half_h + 7.0),
-            frame_satin(),
-        )],
+        FrameKind::Oval => {
+            let (a, b) = (half_w + 6.0, half_h + 5.0);
+            let scale = frame_scale(&rings, clearance, |k| Shape::ellipse(center, a * k, b * k));
+            vec![(Shape::ellipse(center, a * scale, b * scale), frame_satin())]
+        }
+        FrameKind::Diamond => {
+            let (a, b) = (half_w + clearance, half_h + clearance);
+            let scale = frame_scale(&rings, clearance, |k| {
+                Shape::polygon(center, a * k, b * k, 4)
+            });
+            vec![(
+                Shape::polygon(center, a * scale, b * scale, 4),
+                frame_satin(),
+            )]
+        }
+        FrameKind::Shield => {
+            let (a, b) = (half_w + 7.0, half_h + 7.0);
+            let scale = frame_scale(&rings, clearance, |k| Shape::shield(center, a * k, b * k));
+            vec![(Shape::shield(center, a * scale, b * scale), frame_satin())]
+        }
         FrameKind::Leaves => Shape::laurel(center, half_w + 9.0, half_h + 8.0)
             .into_iter()
             .map(|shape| (shape, frame_running()))
@@ -2327,6 +2406,36 @@ mod tests {
         let points = points.iter().map(|&(x, y)| Pos2::new(x, y));
         thin_line(points, 0.25, &mut out);
         out
+    }
+
+    #[test]
+    fn the_frames_keep_clear_of_the_initials_in_every_font() {
+        let clearance = FRAME_SATIN_WIDTH_MM / 2.0 + 2.0;
+        for builtin in BuiltinFont::ALL {
+            let font = Font::builtin(builtin).expect("built-in font");
+            let mut state = State::defaults(builtin);
+            state.kind = Kind::Monogram;
+            let spec = state.spec();
+            let rings = monogram_rings(Some(&font), &spec);
+            let bounds = rings_bounds(&rings).expect("initials");
+            for frame in [FrameKind::Oval, FrameKind::Diamond, FrameKind::Shield] {
+                state.frame = frame;
+                let shapes = frame_shapes(&state, &spec, Some(&font));
+                let outline = shapes[0].0.outline(0.1).expect("frame outline");
+                assert!(
+                    frame_clears(&outline, &rings, clearance - 0.05),
+                    "{builtin:?} {frame:?} cuts the letters"
+                );
+                // Never beyond the frame around the corners of the box,
+                // twice its size.
+                let frame_bounds = rings_bounds(&[outline]).expect("bounds");
+                assert!(
+                    frame_bounds.width() <= 2.0 * (bounds.width() + 2.0 * clearance) + 1e-9,
+                    "{builtin:?} {frame:?}: {} mm wide",
+                    frame_bounds.width()
+                );
+            }
+        }
     }
 
     #[test]
