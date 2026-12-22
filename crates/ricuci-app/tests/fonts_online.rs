@@ -18,7 +18,7 @@ use egui_kittest::kittest::Queryable;
 use ricuci_app::editor::Editor;
 use ricuci_app::fonts_online::cache::{CachedFont, FontCache, Lookup};
 use ricuci_app::fonts_online::consent::Consent;
-use ricuci_app::fonts_online::http::{FetchRequest, Fetcher, Reply};
+use ricuci_app::fonts_online::http::{Collector, FetchRequest, Fetcher, Payload, Reply};
 use ricuci_app::fonts_online::{FontProblem, FontState, FontsOnline};
 use ricuci_app::i18n::{tr, tr_args};
 use ricuci_app::{RicuciApp, StartOptions, theme};
@@ -226,8 +226,13 @@ fn the_consent_is_saved_and_revoked_in_its_file() {
 }
 
 #[test]
-fn a_url_of_a_document_outside_the_hosts_is_never_asked_for() {
+fn a_url_of_a_document_that_is_not_of_the_library_is_never_asked_for() {
     for url in [
+        // The attacks of the security review.
+        "https://cdn.jsdelivr.net/gh/attacker/repo@1.0.0/latin-400-normal.ttf",
+        "https://cdn.jsdelivr.net/fontsource/fonts/caveat@5.2.8/../../../npm/evil@1/x.ttf",
+        "https://cdn.jsdelivr.net/fontsource/fonts/caveat@5.2.8/latin-400-normal.ttf?who=me",
+        "https://cdn.jsdelivr.net/fontsource/fonts/arvo@5.2.8/latin-400-normal.ttf",
         "http://cdn.jsdelivr.net/a.ttf",
         "https://cdn.jsdelivr.net:444/a.ttf",
         "https://me@cdn.jsdelivr.net/a.ttf",
@@ -241,6 +246,98 @@ fn a_url_of_a_document_outside_the_hosts_is_never_asked_for() {
         assert!(log.borrow().urls.is_empty(), "{url}");
         assert_eq!(fonts.state(&font), FontState::Failed(FontProblem::Host));
     }
+}
+
+/// A Google Fonts reference as a document has it.
+fn google_ref(key: &str, url: String) -> FontRef {
+    FontRef::Library {
+        source: SourceId::GoogleFonts,
+        key: key.into(),
+        family: "Caveat".into(),
+        url,
+        digest: FontDigest::of(BuiltinFont::Caveat.bytes()),
+    }
+}
+
+#[test]
+fn a_google_font_is_downloaded_again_only_from_the_shipped_list() {
+    let list = catalog::google_fonts().unwrap();
+    let entry = list.iter().find(|e| e.family == "Caveat").unwrap();
+    let ours = catalog::google_fonts_file(entry).unwrap().url;
+    let attack = "https://raw.githubusercontent.com/attacker/repo/main/x.ttf".to_owned();
+    for (key, url) in [
+        (entry.key.as_str(), attack.clone()),
+        (entry.key.as_str(), format!("{ours}?who=me")),
+        ("attacker/x.ttf", attack),
+        ("attacker/x.ttf", ours.clone()),
+    ] {
+        let (mut fonts, log) = fake(Box::new(|_| Some(Ok(caveat()))));
+        fonts.accept(SourceId::GoogleFonts);
+        let font = google_ref(key, url);
+        fonts.redownload(&font);
+        assert!(log.borrow().urls.is_empty(), "{font:?}");
+        assert_eq!(fonts.state(&font), FontState::Failed(FontProblem::Host));
+    }
+
+    // A document made with the list of another commit gets our file.
+    let other = ours.replace(catalog::GOOGLE_FONTS_COMMIT, &"0".repeat(40));
+    let (mut fonts, log) = fake(Box::new(|_| Some(Ok(caveat()))));
+    fonts.accept(SourceId::GoogleFonts);
+    let font = google_ref(&entry.key, other);
+    fonts.redownload(&font);
+    poll(&mut fonts, &mut Editor::new());
+    assert_eq!(log.borrow().urls, [ours]);
+    assert_eq!(fonts.state(&font), FontState::Ready);
+}
+
+/// A server that answers 301 with a `Location`: the rules of the real client
+/// ([`Collector`]) on its answer. The real client over a transport in memory
+/// is tested next to its code.
+#[test]
+fn a_redirect_is_an_error_and_nothing_else_is_asked_for() {
+    let (mut fonts, log) = fake(Box::new(|url| {
+        let mut collector = Collector::new(SourceId::Fontsource, Payload::Font);
+        let location = b"https://evil.example/x.ttf";
+        Some(
+            collector
+                .header(url, 301, None)
+                .and_then(|()| collector.chunk(location))
+                .map(|()| collector.finish()),
+        )
+    }));
+    let font = library_ref(CDN_URL);
+    fonts.accept(SourceId::Fontsource);
+    fonts.redownload(&font);
+    poll(&mut fonts, &mut Editor::new());
+    assert_eq!(fonts.state(&font), FontState::Failed(FontProblem::Redirect));
+    assert_eq!(log.borrow().urls, [CDN_URL]);
+    assert_eq!(
+        FontProblem::Redirect.text(),
+        "Il sito rimanda a un altro indirizzo: non lo seguo."
+    );
+}
+
+#[test]
+fn an_index_changed_by_hand_shows_only_what_the_app_can_write() {
+    let folder = TempFolder::new();
+    FontCache::in_folder(&folder.0).store(cached_caveat(), font());
+    let path = folder.0.join("index.json");
+    let good = std::fs::read_to_string(&path).unwrap();
+    let one = good
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let digest = font().digest().to_hex();
+    let other = |n: u8| FontDigest::of(&[n]).to_hex();
+    let long = one
+        .replace(&digest, &other(1))
+        .replace("\"Caveat\"", &format!("\"{}\"", "a".repeat(1_000_000)));
+    let elsewhere = one
+        .replace(&digest, &other(2))
+        .replace("/fontsource/fonts/", "/gh/attacker/");
+    assert!(long.len() > 1_000_000 && elsewhere.contains("attacker"));
+    std::fs::write(&path, format!("[{long},{one},{elsewhere}]")).unwrap();
+    assert_eq!(FontCache::in_folder(&folder.0).list(), [cached_caveat()]);
 }
 
 #[test]
@@ -298,7 +395,7 @@ fn the_cache_saves_and_reads_again_with_hexadecimal_names() {
     let entry = CachedFont {
         reference: FontRef::Library {
             source: SourceId::Fontsource,
-            key: "../../key".into(),
+            key: "caveat".into(),
             family: "..\\..\\evil".into(),
             url: CDN_URL.into(),
             digest,

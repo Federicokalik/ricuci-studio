@@ -21,8 +21,12 @@
 //!
 //! - Every request goes through `FontsOnline::request`: first the consent,
 //!   then the host ([`http::FetchRequest::new`]).
-//! - Caps, final URL and status: [`http::Collector`].
-//! - Digests: `FontsOnline::finish`, before [`Font::from_bytes`].
+//! - The address of every font file goes through `FontsOnline::request_font`:
+//!   only the ones [`catalog::library_file`] accepts, never one that a
+//!   document chose.
+//! - Redirects, caps and status: [`http::Collector`].
+//! - Digests: `FontsOnline::finish` and [`cache`], before
+//!   [`Font::from_bytes`].
 
 pub mod cache;
 pub mod consent;
@@ -57,8 +61,10 @@ use local::PickedFile;
 pub enum FontProblem {
     /// The user has not accepted the terms and the privacy of the library.
     NoConsent,
-    /// The URL, or the one after the redirects, is not of the library.
+    /// The URL is not one of the library.
     Host,
+    /// The server sent to another address: never followed.
+    Redirect,
     /// No connection, or the transfer broke.
     Network,
     /// The server answered with this HTTP status.
@@ -86,6 +92,7 @@ impl FontProblem {
         match self {
             Self::NoConsent => tr("fonts.error_consent").to_owned(),
             Self::Host => tr("fonts.error_host").to_owned(),
+            Self::Redirect => tr("fonts.error_redirect").to_owned(),
             Self::Network => tr("fonts.error_network").to_owned(),
             Self::Status(code) => tr_args("fonts.error_status", &[("code", &code.to_string())]),
             Self::Timeout => tr("fonts.error_timeout").to_owned(),
@@ -178,7 +185,7 @@ enum Task {
     /// The file of a font of a list.
     File { entry: CatalogEntry, file: FileRef },
     /// The file of a font a document refers to.
-    Again { font: CachedFont },
+    Again { font: CachedFont, file: FileRef },
 }
 
 /// A running request.
@@ -267,7 +274,12 @@ impl FontsOnline {
         let cache = FontCache::platform();
         #[cfg(target_arch = "wasm32")]
         let cache = FontCache::platform(waker.clone());
-        Self::assemble(Box::new(HttpFetcher), Consent::platform(), cache, waker)
+        Self::assemble(
+            Box::new(HttpFetcher::new()),
+            Consent::platform(),
+            cache,
+            waker,
+        )
     }
 
     /// With other parts: the tests use a fake client and a temporary folder.
@@ -374,10 +386,9 @@ impl FontsOnline {
         if self.cache.get(&digest).is_some() {
             return FontState::Ready;
         }
-        let downloading = self
-            .jobs
-            .iter()
-            .any(|job| matches!(&job.task, Task::Again { font } if font.digest() == Some(digest)));
+        let downloading = self.jobs.iter().any(
+            |job| matches!(&job.task, Task::Again { font, .. } if font.digest() == Some(digest)),
+        );
         if downloading || self.cache.is_pending(&digest) {
             return FontState::Busy;
         }
@@ -407,8 +418,10 @@ impl FontsOnline {
         }
     }
 
-    /// Downloads again a library font of a document, from the URL of its
-    /// reference; only a file with the same SHA-256 is accepted. Without
+    /// Downloads again a library font of a document, from the address of the
+    /// library for its key ([`catalog::library_file`]): a URL of the document
+    /// that is not that one is refused. Only a file with the same SHA-256 is
+    /// accepted. Without
     /// consent it opens the window on the terms of the library and starts
     /// after «Accetto». Follow it with [`Self::state`]. Built-in and local
     /// fonts cannot be downloaded: nothing happens.
@@ -416,9 +429,9 @@ impl FontsOnline {
         let FontRef::Library {
             source,
             key,
+            family,
             url,
             digest,
-            ..
         } = font
         else {
             return;
@@ -434,14 +447,21 @@ impl FontsOnline {
         }
         self.broken.remove(digest);
         let listed = self.catalog_entry(*source, key);
-        let task = Task::Again {
+        let started = self.request_font(*source, key, url, |file| Task::Again {
             font: CachedFont {
-                reference: font.clone(),
+                reference: FontRef::Library {
+                    source: *source,
+                    key: key.clone(),
+                    family: cache::clip_family(family),
+                    url: file.url.clone(),
+                    digest: *digest,
+                },
                 category: listed.as_ref().map(|e| e.category),
                 license: listed.as_ref().map(|e| e.license),
             },
-        };
-        if let Err(problem) = self.request(*source, url, Payload::Font, task) {
+            file,
+        });
+        if let Err(problem) = started {
             self.broken.insert(*digest, problem);
         }
     }
@@ -457,7 +477,7 @@ impl FontsOnline {
         let started = match entry.source {
             SourceId::GoogleFonts => catalog::google_fonts_file(entry)
                 .map_err(|_| FontProblem::BadList)
-                .and_then(|file| self.request_file(entry.clone(), file)),
+                .and_then(|file| self.request_file(entry.clone(), &file.url)),
             SourceId::Fontsource => catalog::fontsource_details_url(&entry.key)
                 .ok_or(FontProblem::BadList)
                 .and_then(|url| {
@@ -557,14 +577,23 @@ impl FontsOnline {
         Ok(())
     }
 
-    fn request_file(&mut self, entry: CatalogEntry, file: FileRef) -> Result<(), FontProblem> {
+    /// The only place the download of a font file starts from: the file is the
+    /// one of the library for `key`, whatever `url` says.
+    fn request_font(
+        &mut self,
+        source: SourceId,
+        key: &str,
+        url: &str,
+        task: impl FnOnce(FileRef) -> Task,
+    ) -> Result<(), FontProblem> {
+        let file = catalog::library_file(source, key, url).map_err(|_| FontProblem::Host)?;
         let url = file.url.clone();
-        self.request(
-            entry.source,
-            &url,
-            Payload::Font,
-            Task::File { entry, file },
-        )
+        self.request(source, &url, Payload::Font, task(file))
+    }
+
+    fn request_file(&mut self, entry: CatalogEntry, url: &str) -> Result<(), FontProblem> {
+        let key = entry.key.clone();
+        self.request_font(entry.source, &key, url, |file| Task::File { entry, file })
     }
 
     /// Starts the download of the Fontsource list, once.
@@ -599,7 +628,7 @@ impl FontsOnline {
                             .and_then(|files| files.into_iter().next())
                             .ok_or(FontProblem::BadList)
                     })
-                    .and_then(|file| self.request_file(entry, file));
+                    .and_then(|file| self.request_file(entry, &file.url));
                 if let Err(problem) = next {
                     self.failures.insert(id, problem);
                 }
@@ -630,16 +659,13 @@ impl FontsOnline {
                     }
                 }
             }
-            Task::Again { font: cached } => {
+            Task::Again { font: cached, file } => {
                 let Some(digest) = cached.digest() else {
                     return;
                 };
                 let checked = result.and_then(|bytes| {
-                    // Before anything reads the bytes.
-                    if FontDigest::of(&bytes) != digest {
-                        return Err(FontProblem::Integrity);
-                    }
-                    Font::from_bytes(Arc::from(bytes)).map_err(|e| FontProblem::of_font(&e))
+                    catalog::verify(&file, &bytes).map_err(|e| FontProblem::of_font(&e))?;
+                    cache::read_checked(digest, bytes, Font::from_bytes)
                 });
                 match checked {
                     Ok(font) => self.keep(cached, font),
@@ -695,7 +721,7 @@ impl FontsOnline {
         let digest = font.digest();
         let cached = CachedFont {
             reference: FontRef::Local {
-                family: family.to_owned(),
+                family: cache::clip_family(family),
                 digest,
             },
             category: None,
