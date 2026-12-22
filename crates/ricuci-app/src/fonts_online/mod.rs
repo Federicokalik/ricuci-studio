@@ -37,7 +37,7 @@ mod browser;
 mod dialog;
 mod local;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -245,6 +245,9 @@ pub struct FontsOnline {
     /// Chosen in the window, while the browser reads it.
     choosing: Option<FontRef>,
     chosen: Option<FontRef>,
+    /// Fonts of the cache already asked for by [`Self::load_user_fonts`]:
+    /// each is read once per session, found or not.
+    asked: BTreeSet<FontDigest>,
     #[cfg(not(target_arch = "wasm32"))]
     parent: Option<Arc<crate::files::ParentHook>>,
 }
@@ -314,6 +317,7 @@ impl FontsOnline {
             dialog: DialogState::default(),
             choosing: None,
             chosen: None,
+            asked: BTreeSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
             parent: None,
         }
@@ -395,6 +399,26 @@ impl FontsOnline {
         self.broken
             .get(&digest)
             .map_or(FontState::Missing, |problem| FontState::Failed(*problem))
+    }
+
+    /// Registers in `editor` every font of the cache («I miei caratteri»):
+    /// the Lettering page lists them with their heights and uses them.
+    /// Each is read once per session; in the browser it arrives with
+    /// [`Self::poll`]. No network.
+    pub fn load_user_fonts(&mut self, editor: &mut Editor) {
+        let wanted: Vec<FontDigest> = self
+            .cache
+            .list()
+            .iter()
+            .filter_map(CachedFont::digest)
+            .filter(|digest| !editor.fonts().contains(digest) && !self.asked.contains(digest))
+            .collect();
+        for digest in wanted {
+            self.asked.insert(digest);
+            if let Lookup::Found(font) = self.cache.load(digest) {
+                editor.add_font(font);
+            }
+        }
     }
 
     /// Registers in `editor` the library and local fonts of its texts that

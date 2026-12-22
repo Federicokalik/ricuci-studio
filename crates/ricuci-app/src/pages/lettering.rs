@@ -1092,6 +1092,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
     }
     state.last_frame = frame;
     let typing_before = ctx.egui_wants_keyboard_input();
+    // The downloaded and local fonts of earlier sessions, for the list.
+    app.fonts_online.load_user_fonts(&mut app.editor);
     if let Some(chosen) = app.fonts_online.take_chosen()
         && state.font != chosen
     {

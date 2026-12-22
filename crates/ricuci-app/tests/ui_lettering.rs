@@ -408,6 +408,44 @@ impl Fetcher for NoFetch {
     fn fetch(&self, _request: FetchRequest, _cancel: Arc<AtomicBool>, _reply: Reply) {}
 }
 
+/// A font downloaded or added in an earlier session is in the list of the
+/// page, ready to use, not «Non disponibile».
+#[test]
+fn a_font_of_an_earlier_session_is_ready_in_the_list() {
+    let folder = std::env::temp_dir().join(format!("ricuci-lettering-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let family = {
+        let mut earlier = FontsOnline::with_parts(
+            Box::new(NoFetch),
+            Consent::session(),
+            FontCache::in_folder(&folder),
+        );
+        earlier
+            .add_local("Caveat", BuiltinFont::Caveat.bytes().to_vec())
+            .unwrap()
+            .family()
+            .to_owned()
+    };
+
+    let mut harness = harness();
+    harness.state_mut().fonts_online = FontsOnline::with_parts(
+        Box::new(NoFetch),
+        Consent::session(),
+        FontCache::in_folder(&folder),
+    );
+    harness.run();
+    open_with_key(&mut harness);
+    let unavailable = format!("{family} \u{b7} {}", tr("lettering.font_unavailable"));
+    assert!(
+        harness.query_by_label(&unavailable).is_none(),
+        "{unavailable}"
+    );
+    // The built-in Caveat and the one of the earlier session.
+    assert!(harness.query_all_by_label_contains(&family).count() >= 2);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 #[test]
 fn a_font_chosen_in_other_fonts_changes_the_text() {
     let mut harness = harness();
