@@ -77,6 +77,9 @@ funzione di rete dell'app.
    assembler su Windows); sul web `fetch` di `web-sys` con
    `redirect: "error"`, `referrerPolicy: "no-referrer"`, un
    `AbortController` per la scadenza e il corpo letto a blocchi.
+   Sul desktop il client usa il proxy delle variabili d'ambiente
+   (`HTTPS_PROXY`, `ALL_PROXY`), se l'utente l'ha impostato: è una sua
+   scelta di rete, come nel browser.
    Hash con `sha1` e `sha2` (MIT/Apache-2.0). Licenza nuova ammessa solo per
    `webpki-roots` (CDLA-Permissive-2.0, l'elenco dei certificati radice di
    Mozilla), come eccezione in `deny.toml`.
