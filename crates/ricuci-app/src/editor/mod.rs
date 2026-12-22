@@ -27,6 +27,7 @@ pub mod overlay;
 pub mod select;
 pub mod tools;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,6 +204,8 @@ pub struct Editor {
     /// Order with the fewest colour changes and the generation it was
     /// computed for (the Sequence panel asks for it at every frame).
     optimal_order: Option<(u64, Arc<Vec<ObjectId>>)>,
+    /// Outlines the overlay draws, ready in the design.
+    outlines: RefCell<overlay::OutlineCache>,
 }
 
 impl Default for Editor {
@@ -249,6 +252,7 @@ impl Editor {
             issues: Vec::new(),
             density: None,
             optimal_order: None,
+            outlines: RefCell::default(),
         };
         editor.refresh();
         editor
@@ -459,6 +463,19 @@ impl Editor {
             .unwrap_or_default()
     }
 
+    /// The outline of `object`, an object of the document, for the overlay:
+    /// flattened within `tolerance` mm, made once and kept until the object
+    /// changes.
+    pub(crate) fn outline(&self, object: &Object, tolerance: f64) -> Option<Arc<overlay::Outline>> {
+        self.outlines.borrow_mut().get(
+            object,
+            tolerance,
+            (!self.stale).then_some(self.generation),
+            || self.bounds_of(&[object.id]).is_some(),
+            || self.cache.text_rings(object),
+        )
+    }
+
     /// The topmost object under `point`, texts included
     /// ([`Document::pick_with`]).
     #[must_use]
@@ -503,6 +520,7 @@ impl Editor {
         self.stale = false;
         let output = self.doc.to_machine(&mut self.cache);
         self.cache.retain(&self.doc);
+        self.outlines.get_mut().retain(&self.doc.objects);
         self.mesh = Arc::new(mesh::build_from(&output, &self.doc));
         self.errors = output
             .skipped
@@ -619,6 +637,25 @@ impl Editor {
         };
         self.execute_as(addition.command, kind)?;
         Ok(addition.effect)
+    }
+
+    /// Adds `objects` in their order at the end of the sewing order, each as
+    /// [`Self::add_object`] would, in one step: a monogram with its frame.
+    ///
+    /// # Errors
+    ///
+    /// The error of the command; nothing changes.
+    pub fn add_objects(&mut self, objects: Vec<Object>) -> Result<(), CommandError> {
+        let mut scratch = self.doc.clone();
+        let mut history = History::new();
+        let mut commands = Vec::with_capacity(objects.len());
+        for object in objects {
+            let index = scratch.objects.len();
+            let addition = auto::on_add(&scratch, index, object, &mut self.cache);
+            history.execute(&mut scratch, addition.command.clone())?;
+            commands.push(addition.command);
+        }
+        self.execute_as(Command::Batch(commands), CommandKind::Add)
     }
 
     /// Generation of the current mesh: changes at every rebuild.

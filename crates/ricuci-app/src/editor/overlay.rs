@@ -4,12 +4,27 @@
 //! the Contorni view, the selected and hovered contours, the selection box
 //! with its handles, the nodes and curve handles, the drawing in progress and
 //! the measure (ADR 0015, point 10).
+//!
+//! # Work of a frame
+//!
+//! A small file can hold millions of outline points, so the drawing has a
+//! budget ([`Ink`]):
+//!
+//! - the outlines stay ready in the design ([`OutlineCache`], kept by the
+//!   [`Editor`]) and are made again only when their object changes;
+//! - an outline outside the view costs only the test of its box, and points
+//!   closer than half a pixel are skipped;
+//! - past [`MAX_DASHES`] dashes in a frame the dashed outlines are solid; an
+//!   outline that does not fit in [`MAX_SEGMENTS`] is drawn as its box.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Order, Pos2, RichText, Role,
     Shadow, Stroke, StrokeKind, Vec2, WidgetInfo,
 };
-use ricuci_doc::{ContourRole, Object, ObjectBody, ObjectId, Shape, Vec2 as ModelVec2};
+use ricuci_doc::{ContourRole, Object, ObjectBody, ObjectId, Shape, TextObject, Vec2 as ModelVec2};
 
 use crate::camera::Camera;
 use crate::editor::tools::{
@@ -53,6 +68,12 @@ fn outline_tolerance(camera: &Camera) -> f64 {
     }
 }
 
+/// The tolerance of the outlines kept across frames: the power of two below
+/// [`outline_tolerance`], so that a zoom makes them again only now and then.
+fn kept_tolerance(camera: &Camera) -> f64 {
+    outline_tolerance(camera).log2().floor().exp2()
+}
+
 /// Screen points of a shape outline, or `None` for a degenerate shape.
 fn outline_points(shape: &Shape, camera: &Camera, viewport: egui::Rect) -> Option<Vec<Pos2>> {
     let outline = shape.outline(outline_tolerance(camera))?;
@@ -67,10 +88,209 @@ fn outline_points(shape: &Shape, camera: &Camera, viewport: egui::Rect) -> Optio
     )
 }
 
-/// Largest number of dashes of one polyline; a longer one is drawn solid
-/// (egui makes one shape per dash: a file with a long zig-zag outline cost
-/// seconds and gigabytes per frame).
-const MAX_DASHES: f32 = 4_000.0;
+/// Largest number of dashes in one frame; past it the outlines are solid
+/// (egui makes one shape per dash: a file with long outlines cost seconds and
+/// gigabytes per frame).
+const MAX_DASHES: f32 = 8_000.0;
+/// Largest number of outline segments in one frame; an outline that does not
+/// fit is drawn as its box.
+const MAX_SEGMENTS: usize = 40_000;
+/// Largest number of outline points read in one frame.
+const MAX_POINTS_READ: usize = 500_000;
+/// Segments a separate polyline counts for, besides its own.
+const LINE_COST: usize = 2;
+/// Points closer than this to the one before are skipped, in pixels.
+const MIN_STEP_PX: f32 = 0.5;
+
+/// What is left of the budget of one frame (module documentation).
+#[derive(Debug)]
+struct Ink {
+    dashes: f32,
+    segments: usize,
+    points: usize,
+}
+
+impl Ink {
+    const fn new() -> Self {
+        Self {
+            dashes: MAX_DASHES,
+            segments: MAX_SEGMENTS,
+            points: MAX_POINTS_READ,
+        }
+    }
+}
+
+/// One polyline of an outline, in the design (mm, y up).
+#[derive(Debug)]
+struct OutlineLine {
+    points: Vec<egui::Vec2>,
+    /// Smallest and largest coordinates.
+    min: egui::Vec2,
+    max: egui::Vec2,
+    length: f32,
+}
+
+impl OutlineLine {
+    /// The polyline of `points`, back to its first point when `closed`;
+    /// `None` with fewer than two points.
+    fn new(points: &[ModelVec2], closed: bool) -> Option<Self> {
+        let to_f32 = |p: &ModelVec2| egui::vec2(p.x as f32, p.y as f32);
+        let mut line: Vec<egui::Vec2> = Vec::with_capacity(points.len() + 1);
+        line.extend(points.iter().map(to_f32));
+        if line.len() < 2 {
+            return None;
+        }
+        if closed && line.first() != line.last() {
+            line.push(line[0]);
+        }
+        let (min, max) = line.iter().fold((line[0], line[0]), |(min, max), &p| {
+            (min.min(p), max.max(p))
+        });
+        let length = line.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        Some(Self {
+            points: line,
+            min,
+            max,
+            length,
+        })
+    }
+
+    /// The box on the screen.
+    fn rect(&self, camera: &Camera, viewport: egui::Rect) -> egui::Rect {
+        screen_rect(self.min, self.max, camera, viewport)
+    }
+}
+
+fn screen_rect(
+    min: egui::Vec2,
+    max: egui::Vec2,
+    camera: &Camera,
+    viewport: egui::Rect,
+) -> egui::Rect {
+    egui::Rect::from_two_pos(
+        camera.to_screen(min, viewport),
+        camera.to_screen(max, viewport),
+    )
+}
+
+/// The outline of an object, ready to draw.
+#[derive(Debug)]
+pub(crate) struct Outline {
+    lines: Vec<OutlineLine>,
+    min: egui::Vec2,
+    max: egui::Vec2,
+}
+
+impl Outline {
+    fn new(lines: Vec<OutlineLine>) -> Option<Self> {
+        let min = lines.iter().map(|l| l.min).reduce(egui::Vec2::min)?;
+        let max = lines.iter().map(|l| l.max).reduce(egui::Vec2::max)?;
+        Some(Self { lines, min, max })
+    }
+}
+
+/// What an outline was made from.
+#[derive(Debug, PartialEq)]
+enum Source {
+    Text(Box<TextObject>),
+    /// A shape and the tolerance of its flattening.
+    Shape(Shape, f64),
+}
+
+impl Source {
+    /// The outline of `object` at `tolerance` would be the same; the object
+    /// itself is known to be the same when `same_object`.
+    fn matches(&self, object: &Object, tolerance: f64, same_object: bool) -> bool {
+        match (self, &object.body) {
+            (Self::Text(text), ObjectBody::Text(now)) => same_object || **text == *now,
+            (Self::Shape(shape, made), ObjectBody::Shape { shape: now, .. }) => {
+                *made == tolerance && (same_object || shape == now)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct KeptOutline {
+    source: Source,
+    /// Generation of the document it was last found right for.
+    generation: Option<u64>,
+    outline: Option<Arc<Outline>>,
+}
+
+/// The outlines drawn so far, by object: made when the overlay first needs
+/// them and again when the object changes.
+#[derive(Debug, Default)]
+pub(crate) struct OutlineCache {
+    kept: HashMap<ObjectId, KeptOutline>,
+}
+
+impl OutlineCache {
+    /// The outline of `object`, `None` for a stitch block and for an object
+    /// without one.
+    ///
+    /// - `generation` is the one of the document, `None` while it changes;
+    /// - `laid_out` tells whether a text has its letters in the stitch cache,
+    ///   and `rings` gives them.
+    pub(crate) fn get(
+        &mut self,
+        object: &Object,
+        tolerance: f64,
+        generation: Option<u64>,
+        laid_out: impl FnOnce() -> bool,
+        rings: impl FnOnce() -> Vec<Vec<ModelVec2>>,
+    ) -> Option<Arc<Outline>> {
+        if let Some(kept) = self.kept.get_mut(&object.id) {
+            let same_object = generation.is_some() && kept.generation == generation;
+            if kept.source.matches(object, tolerance, same_object)
+                && (same_object
+                    || matches!(kept.source, Source::Shape(..))
+                    || laid_out() == kept.outline.is_some())
+            {
+                kept.generation = generation;
+                return kept.outline.clone();
+            }
+        }
+        let (source, lines) = match &object.body {
+            ObjectBody::Text(text) => (
+                Source::Text(Box::new(text.clone())),
+                rings()
+                    .iter()
+                    .filter_map(|ring| OutlineLine::new(ring, true))
+                    .collect(),
+            ),
+            ObjectBody::Shape { shape, .. } => (
+                Source::Shape(shape.clone(), tolerance),
+                shape
+                    .outline(tolerance)
+                    .and_then(|points| OutlineLine::new(&points, false))
+                    .into_iter()
+                    .collect(),
+            ),
+            ObjectBody::StitchBlock { .. } => return None,
+        };
+        let outline = Outline::new(lines).map(Arc::new);
+        self.kept.insert(
+            object.id,
+            KeptOutline {
+                source,
+                generation,
+                outline: outline.clone(),
+            },
+        );
+        outline
+    }
+
+    /// Drops the outlines of the objects that are not in `objects`.
+    pub(crate) fn retain(&mut self, objects: &[Object]) {
+        if self.kept.is_empty() {
+            return;
+        }
+        let ids: HashSet<ObjectId> = objects.iter().map(|object| object.id).collect();
+        self.kept.retain(|id, _| ids.contains(id));
+    }
+}
 
 /// The runs of consecutive segments of `points` that touch `clip`: the parts
 /// of an outline the canvas shows.
@@ -103,23 +323,146 @@ fn paint_solid(painter: &egui::Painter, points: &[Pos2], stroke: Stroke) {
     }
 }
 
-/// Dashed polyline, only where it is visible; solid beyond [`MAX_DASHES`].
-fn paint_dashed(painter: &egui::Painter, points: &[Pos2], stroke: Stroke, dash: f32, gap: f32) {
-    let runs = visible_runs(points, painter.clip_rect());
+/// Dashed polylines, already cut to the view; all solid when their dashes do
+/// not fit in what is left of [`MAX_DASHES`].
+fn paint_dashed(
+    painter: &egui::Painter,
+    runs: &[Vec<Pos2>],
+    stroke: Stroke,
+    (dash, gap): (f32, f32),
+    ink: &mut Ink,
+) {
     let length: f32 = runs
         .iter()
         .flat_map(|run| run.windows(2).map(|w| w[0].distance(w[1])))
         .sum();
+    // A dash over a vertex is drawn as two: the vertices under a dash count.
+    let vertices: usize = runs.iter().map(Vec::len).sum();
     let period = (dash + gap).max(1.0);
-    if !length.is_finite() || length / period > MAX_DASHES {
+    let dashes = (length + vertices as f32 * dash) / period + runs.len() as f32;
+    if !dashes.is_finite() || dashes > ink.dashes {
         for run in runs {
-            painter.add(egui::Shape::line(run, stroke));
+            painter.add(egui::Shape::line(run.clone(), stroke));
         }
         return;
     }
+    ink.dashes -= dashes;
     for run in runs {
-        for shape in egui::Shape::dashed_line(&run, stroke, dash, gap) {
-            painter.add(shape);
+        painter.extend(egui::Shape::dashed_line(run, stroke, dash, gap));
+    }
+}
+
+/// `line` on the screen without the points closer than `step` to the one
+/// before; the last point stays.
+fn thinned(line: &OutlineLine, camera: &Camera, viewport: egui::Rect, step: f32) -> Vec<Pos2> {
+    let mut out: Vec<Pos2> = Vec::new();
+    let last = line.points.len().saturating_sub(1);
+    for (index, &point) in line.points.iter().enumerate() {
+        let pos = camera.to_screen(point, viewport);
+        if index == last
+            || out
+                .last()
+                .is_none_or(|before| before.distance_sq(pos) >= step * step)
+        {
+            out.push(pos);
+        }
+    }
+    out
+}
+
+/// How one pass over an outline is drawn.
+#[derive(Debug, Clone, Copy)]
+struct Pass {
+    stroke: Stroke,
+    /// Length of the dashes and of the gaps; `None` for a solid line.
+    dash: Option<(f32, f32)>,
+}
+
+/// The parts of `outline` in the view, thinned to the screen; `None` when
+/// drawing them `passes` times does not fit in what is left of `ink`.
+fn outline_runs(
+    outline: &Outline,
+    camera: &Camera,
+    viewport: egui::Rect,
+    clip: egui::Rect,
+    step: f32,
+    passes: usize,
+    ink: &mut Ink,
+) -> Option<Vec<Vec<Pos2>>> {
+    let scale = camera.points_per_mm();
+    let allowed = ink.segments / passes.max(1);
+    // From the lengths first: most of what does not fit is not even read.
+    let mut lines = Vec::new();
+    let (mut whole, mut read) = (0_usize, 0_usize);
+    for line in &outline.lines {
+        let rect = line.rect(camera, viewport);
+        if !rect.intersects(clip) {
+            continue;
+        }
+        read = read.saturating_add(line.points.len());
+        if clip.contains_rect(rect) {
+            let by_length = (line.length * scale / step) as usize;
+            whole = whole.saturating_add(line.points.len().min(by_length) / 2 + LINE_COST);
+        }
+        lines.push(line);
+    }
+    if whole > allowed || read > ink.points {
+        return None;
+    }
+    ink.points -= read;
+    let mut runs = Vec::new();
+    let mut segments = 0_usize;
+    for line in lines {
+        for run in visible_runs(&thinned(line, camera, viewport, step), clip) {
+            segments += run.len() + LINE_COST;
+            runs.push(run);
+        }
+        if segments > allowed {
+            return None;
+        }
+    }
+    ink.segments = ink.segments.saturating_sub(segments * passes);
+    Some(runs)
+}
+
+/// Draws `outline` with each of `passes`, or its box (module documentation).
+fn paint_outline(
+    painter: &egui::Painter,
+    camera: &Camera,
+    viewport: egui::Rect,
+    outline: &Outline,
+    passes: &[Pass],
+    ink: &mut Ink,
+) {
+    let clip = painter.clip_rect();
+    let rect = screen_rect(outline.min, outline.max, camera, viewport);
+    if passes.is_empty() || !rect.expand(4.0).intersects(clip) {
+        return;
+    }
+    let step = MIN_STEP_PX / painter.pixels_per_point().max(0.1);
+    let count = passes.len();
+    let Some(runs) = outline_runs(
+        outline,
+        camera,
+        viewport,
+        clip.expand(4.0),
+        step,
+        count,
+        ink,
+    ) else {
+        for pass in passes {
+            painter.rect_stroke(rect, 0, pass.stroke, StrokeKind::Middle);
+        }
+        return;
+    };
+    for pass in passes {
+        match pass.dash {
+            Some(dash) => paint_dashed(painter, &runs, pass.stroke, dash, ink),
+            None => {
+                for run in &runs {
+                    painter.add(egui::Shape::line(run.clone(), pass.stroke));
+                }
+            }
         }
     }
 }
@@ -137,6 +480,8 @@ fn paint_shape_nodes(
     selected_node: Option<NodeRef>,
     p: &Palette,
 ) {
+    // Nodes far from the view are not drawn.
+    let clip = painter.clip_rect().expand(HANDLE_SIZE_PT);
     for (index, node) in shape.nodes.iter().enumerate() {
         let Some((handle_in, handle_out)) = shape.handles(index) else {
             continue;
@@ -147,12 +492,18 @@ fn paint_shape_nodes(
                 continue;
             }
             let tip = to_screen(camera, viewport, node.pos + handle);
+            if !egui::Rect::from_two_pos(origin, tip).intersects(clip) {
+                continue;
+            }
             painter.line_segment([origin, tip], Stroke::new(1.0, p.acc));
             painter.circle(tip, HANDLE_DOT_PT, p.panel_solid, Stroke::new(1.4, p.acc));
         }
     }
     for (index, node) in shape.nodes.iter().enumerate() {
         let pos = to_screen(camera, viewport, node.pos);
+        if !clip.contains(pos) {
+            continue;
+        }
         let rect = egui::Rect::from_center_size(pos, Vec2::splat(HANDLE_SIZE_PT));
         let on = selected_node
             == Some(NodeRef {
@@ -180,100 +531,55 @@ pub fn paint(
     p: &Palette,
     view: ViewMode,
 ) {
-    // Outlines of the shapes and error contours.
+    let mut ink = Ink::new();
+    let tolerance = kept_tolerance(camera);
+    let selected_ids: HashSet<ObjectId> = editor.selection().iter().copied().collect();
+    // Outlines of the shapes and of the letters of the texts, and error
+    // contours.
     for (index, object) in editor.document().objects.iter().enumerate() {
-        let selected = editor.is_selected(object.id);
+        let selected = selected_ids.contains(&object.id);
         let hovered = state.hover == Some(object.id);
-        let error = editor.stitch_error(object.id).is_some();
-        match &object.body {
-            ObjectBody::Shape { shape, .. } => {
-                // The outline is flattened only when something draws it.
-                let needed = error || selected || hovered || view == ViewMode::Outlines;
-                let points = if needed {
-                    outline_points(shape, camera, viewport)
+        if let ObjectBody::StitchBlock { .. } = &object.body {
+            if (selected || hovered)
+                && let Some(bounds) = object.bounds()
+            {
+                let rect = bounds_screen_rect(camera, viewport, bounds);
+                let stroke = if selected {
+                    Stroke::new(1.6, p.acc)
                 } else {
-                    None
+                    Stroke::new(1.0, p.ink3)
                 };
-                if error {
-                    if let Some(points) = &points {
-                        paint_dashed(painter, points, Stroke::new(1.6, p.err), 6.0, 3.0);
-                    }
-                } else if view == ViewMode::Outlines
-                    && let Some(points) = &points
-                {
-                    paint_solid(
-                        painter,
-                        points,
-                        Stroke::new(1.4, object_color(index, object)),
-                    );
-                }
-                if selected {
-                    if let Some(points) = &points {
-                        paint_solid(painter, points, Stroke::new(1.6, p.acc));
-                    }
-                } else if hovered && let Some(points) = &points {
-                    paint_solid(painter, points, Stroke::new(1.0, p.ink3));
-                }
+                painter.rect_stroke(rect, 0, stroke, StrokeKind::Outside);
             }
-            // The outline of a text: its glyph rings, in the design.
-            ObjectBody::Text(_) => {
-                let needed = error || selected || hovered || view == ViewMode::Outlines;
-                if needed {
-                    let rings: Vec<Vec<Pos2>> = editor
-                        .text_rings(object.id)
-                        .into_iter()
-                        .filter_map(|ring| {
-                            let mut points: Vec<Pos2> = ring
-                                .into_iter()
-                                .map(|point| to_screen(camera, viewport, point))
-                                .collect();
-                            if let (Some(first), Some(last)) =
-                                (points.first().copied(), points.last().copied())
-                                && points.len() >= 2
-                                && first != last
-                            {
-                                points.push(first);
-                            }
-                            (points.len() >= 2).then_some(points)
-                        })
-                        .collect();
-                    if error {
-                        for ring in &rings {
-                            paint_dashed(painter, ring, Stroke::new(1.6, p.err), 6.0, 3.0);
-                        }
-                    } else if view == ViewMode::Outlines {
-                        for ring in &rings {
-                            paint_solid(
-                                painter,
-                                ring,
-                                Stroke::new(1.4, object_color(index, object)),
-                            );
-                        }
-                    }
-                    if selected {
-                        for ring in &rings {
-                            paint_solid(painter, ring, Stroke::new(1.6, p.acc));
-                        }
-                    } else if hovered {
-                        for ring in &rings {
-                            paint_solid(painter, ring, Stroke::new(1.0, p.ink3));
-                        }
-                    }
-                }
-            }
-            ObjectBody::StitchBlock { .. } => {
-                if (selected || hovered)
-                    && let Some(bounds) = object.bounds()
-                {
-                    let rect = bounds_screen_rect(camera, viewport, bounds);
-                    let stroke = if selected {
-                        Stroke::new(1.6, p.acc)
-                    } else {
-                        Stroke::new(1.0, p.ink3)
-                    };
-                    painter.rect_stroke(rect, 0, stroke, StrokeKind::Outside);
-                }
-            }
+            continue;
+        }
+        let solid = |width: f32, color: Color32| Pass {
+            stroke: Stroke::new(width, color),
+            dash: None,
+        };
+        let state_pass = if editor.stitch_error(object.id).is_some() {
+            Some(Pass {
+                stroke: Stroke::new(1.6, p.err),
+                dash: Some((6.0, 3.0)),
+            })
+        } else if view == ViewMode::Outlines {
+            Some(solid(1.4, object_color(index, object)))
+        } else {
+            None
+        };
+        let pointer_pass = if selected {
+            Some(solid(1.6, p.acc))
+        } else if hovered {
+            Some(solid(1.0, p.ink3))
+        } else {
+            None
+        };
+        // The outline is made only when something draws it.
+        let passes: Vec<Pass> = state_pass.into_iter().chain(pointer_pass).collect();
+        if !passes.is_empty()
+            && let Some(outline) = editor.outline(object, tolerance)
+        {
+            paint_outline(painter, camera, viewport, &outline, &passes, &mut ink);
         }
     }
 
@@ -340,10 +646,10 @@ pub fn paint(
                 };
                 paint_dashed(
                     painter,
-                    &points,
+                    &visible_runs(&points, painter.clip_rect()),
                     Stroke::new(1.2, p.acc.gamma_multiply(0.75)),
-                    dash,
-                    gap,
+                    (dash, gap),
+                    &mut ink,
                 );
             }
             paint_shape_nodes(
@@ -371,20 +677,20 @@ pub fn paint(
         if let (Some(&last), Some(hover_pos)) = (points.last(), hover) {
             paint_dashed(
                 painter,
-                &[last, hover_pos],
+                &[vec![last, hover_pos]],
                 Stroke::new(1.2, p.acc),
-                4.0,
-                3.0,
+                (4.0, 3.0),
+                &mut ink,
             );
             if drawing.closed
                 && let Some(&first) = points.first()
             {
                 paint_dashed(
                     painter,
-                    &[hover_pos, first],
+                    &[vec![hover_pos, first]],
                     Stroke::new(1.2, p.acc),
-                    4.0,
-                    3.0,
+                    (4.0, 3.0),
+                    &mut ink,
                 );
             }
         }
@@ -601,5 +907,97 @@ mod tests {
             .map(|i| Pos2::new(1_000.0 + i as f32, if i % 2 == 0 { 500.0 } else { 900.0 }))
             .collect();
         assert!(visible_runs(&points, clip).is_empty());
+    }
+
+    fn viewport() -> egui::Rect {
+        egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))
+    }
+
+    fn circles(count: usize, points: usize) -> Outline {
+        let lines = (0..count)
+            .map(|i| {
+                let ring: Vec<ModelVec2> = (0..points)
+                    .map(|n| {
+                        let angle = n as f64 / points as f64 * std::f64::consts::TAU;
+                        ModelVec2::new(angle.cos() * 20.0 + i as f64 * 1e-3, angle.sin() * 20.0)
+                    })
+                    .collect();
+                OutlineLine::new(&ring, true).unwrap()
+            })
+            .collect();
+        Outline::new(lines).unwrap()
+    }
+
+    fn shapes_of(outlines: &[Outline], dash: Option<(f32, f32)>) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().with_clip_rect(viewport());
+            let mut ink = Ink::new();
+            let pass = Pass {
+                stroke: Stroke::new(1.0, Color32::RED),
+                dash,
+            };
+            for outline in outlines {
+                paint_outline(
+                    &painter,
+                    &Camera::new(),
+                    viewport(),
+                    outline,
+                    &[pass],
+                    &mut ink,
+                );
+            }
+        });
+        output.textures_delta.clear();
+        output.shapes.into_iter().map(|s| s.shape).collect()
+    }
+
+    #[test]
+    fn the_dashes_of_a_frame_have_a_ceiling() {
+        let few = shapes_of(&[circles(1, 200)], Some((6.0, 3.0)));
+        assert!(few.len() > 20, "{} dashes", few.len());
+        // Each on its own has few dashes; together they would have 60 000.
+        let outlines: Vec<Outline> = (0..1200).map(|_| circles(1, 20)).collect();
+        let many = shapes_of(&outlines, Some((6.0, 3.0)));
+        assert!(many.len() as f32 <= MAX_DASHES * 1.2 + 1200.0);
+        assert!(many.len() > 1200);
+    }
+
+    #[test]
+    fn an_outline_that_does_not_fit_is_its_box() {
+        let shapes = shapes_of(&[circles(2_000, 200)], None);
+        assert_eq!(shapes.len(), 1);
+        assert!(matches!(shapes[0], egui::Shape::Rect(_)));
+    }
+
+    #[test]
+    fn a_kept_outline_follows_its_object() {
+        let mut object = Object {
+            id: ObjectId(3),
+            name: String::new(),
+            thread: None,
+            body: ObjectBody::shape(
+                Shape::rect(ModelVec2::ZERO, ModelVec2::new(10.0, 10.0)),
+                ricuci_doc::StitchSpec::default_for(ricuci_doc::StitchKind::Fill),
+            ),
+        };
+        let mut cache = OutlineCache::default();
+        let mut get = |object: &Object, tolerance: f64, generation: Option<u64>| {
+            cache
+                .get(object, tolerance, generation, || false, Vec::new)
+                .unwrap()
+        };
+        let first = get(&object, 0.1, Some(1));
+        assert!(Arc::ptr_eq(&first, &get(&object, 0.1, Some(1))));
+        assert!(Arc::ptr_eq(&first, &get(&object, 0.1, Some(2))));
+        assert!(!Arc::ptr_eq(&first, &get(&object, 0.05, Some(2))));
+        // Changed in the middle of a frame: the generation is not known yet.
+        if let ObjectBody::Shape { shape, .. } = &mut object.body {
+            shape.nodes[0].pos = ModelVec2::new(-5.0, -5.0);
+        }
+        let moved = get(&object, 0.05, None);
+        assert_eq!(moved.min, Vec2::new(-5.0, -5.0));
+        cache.retain(&[]);
+        assert!(cache.kept.is_empty());
     }
 }
