@@ -15,7 +15,9 @@ use skrifa::GlyphId;
 
 use crate::kern::Kerning;
 use crate::outline::{Face, point_count};
-use crate::{Font, MAX_LAYOUT_POINTS, MAX_TEXT_CHARS, MONOGRAM_CENTRE_SCALE, TextError};
+use crate::{
+    Font, LAYOUT_BASE_WORK, MAX_LAYOUT_POINTS, MAX_TEXT_CHARS, MONOGRAM_CENTRE_SCALE, TextError,
+};
 
 /// Below this absolute curvature a text is a straight line.
 const MIN_CURVATURE: f64 = 1e-9;
@@ -91,6 +93,9 @@ pub struct Layout {
     pub missing: Vec<char>,
 }
 
+/// Work of a point of the layout, scaled and placed.
+const POINT_WORK: u64 = 4;
+
 /// Lays out `spec` with `font`.
 ///
 /// # Errors
@@ -98,9 +103,30 @@ pub struct Layout {
 /// [`TextError::InvalidParameter`] for a height that is not finite and
 /// positive, a spacing or curvature out of range; [`TextError::TooLarge`]
 /// over [`crate::MAX_TEXT_CHARS`], [`crate::MAX_GLYPH_POINTS`] or
-/// [`crate::MAX_LAYOUT_POINTS`]; [`TextError::Malformed`] for a glyph that
-/// does not read.
+/// [`crate::MAX_LAYOUT_POINTS`], or past [`crate::MAX_LAYOUT_WORK`];
+/// [`TextError::Malformed`] for a glyph that does not read.
 pub fn layout(font: &Font, spec: &LayoutSpec) -> Result<Layout, TextError> {
+    layout_with_work(font, spec).0
+}
+
+/// As [`layout`], with the work it took, an error included: at most
+/// [`crate::MAX_LAYOUT_WORK`] units of a few nanoseconds each. The work
+/// depends on the font and on `spec` only (ADR 0018).
+pub fn layout_with_work(font: &Font, spec: &LayoutSpec) -> (Result<Layout, TextError>, u64) {
+    if let Err(error) = check(spec) {
+        return (Err(error), 0);
+    }
+    match Face::new(font.bytes()) {
+        Ok(face) => {
+            let placed = place(&face, spec);
+            (placed, face.work())
+        }
+        Err(error) => (Err(error), LAYOUT_BASE_WORK),
+    }
+}
+
+/// The parameters are in range.
+fn check(spec: &LayoutSpec) -> Result<(), TextError> {
     if !(spec.height_mm.is_finite() && spec.height_mm > 0.0) {
         return Err(TextError::InvalidParameter { name: "height_mm" });
     }
@@ -115,7 +141,11 @@ pub fn layout(font: &Font, spec: &LayoutSpec) -> Result<Layout, TextError> {
     if spec.text.chars().nth(MAX_TEXT_CHARS).is_some() {
         return Err(TextError::TooLarge);
     }
-    let face = Face::new(font.bytes())?;
+    Ok(())
+}
+
+fn place(face: &Face<'_>, spec: &LayoutSpec) -> Result<Layout, TextError> {
+    face.charge(LAYOUT_BASE_WORK)?;
     let mut setter = Setter {
         scale: spec.height_mm / face.cap_height()?,
         face,
@@ -146,7 +176,7 @@ struct Letter {
 
 /// A layout in progress.
 struct Setter<'a> {
-    face: Face<'a>,
+    face: &'a Face<'a>,
     /// Millimetres per font unit.
     scale: f64,
     points: usize,
@@ -197,7 +227,9 @@ impl Setter<'_> {
         if rings.is_empty() {
             return Ok(());
         }
-        self.points += point_count(&rings);
+        let points = point_count(&rings);
+        self.face.charge(POINT_WORK * points as u64)?;
+        self.points += points;
         if self.points > MAX_LAYOUT_POINTS {
             return Err(TextError::TooLarge);
         }
@@ -225,6 +257,7 @@ impl Setter<'_> {
         } else {
             Kerning::None
         };
+        self.face.charge(kerning.setup_work())?;
         // End of the last advance; the spacing goes between two letters.
         let mut length = 0.0;
         let mut previous: Option<GlyphId> = None;
@@ -233,6 +266,7 @@ impl Setter<'_> {
                 length += spec.spacing_mm;
             }
             if let (Some(left), Some(right)) = (previous, letter.glyph) {
+                self.face.charge(kerning.pair_work())?;
                 length += kerning.pair(left, right) * self.scale;
             }
             letter.x = length;
