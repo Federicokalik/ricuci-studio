@@ -44,6 +44,8 @@ js-sys = "=0.3.107"
 # closures of the IndexedDB callbacks need wasm-bindgen itself (same version
 # eframe already uses).
 web-sys = { version = "=0.3.107", features = [
+    "AbortController",
+    "AbortSignal",
     "Blob",
     "BlobPropertyBag",
     "Document",
@@ -51,6 +53,7 @@ web-sys = { version = "=0.3.107", features = [
     "Element",
     "Event",
     "File",
+    "Headers",
     "HtmlAnchorElement",
     "IdbDatabase",
     "IdbFactory",
@@ -60,6 +63,15 @@ web-sys = { version = "=0.3.107", features = [
     "IdbTransaction",
     "IdbTransactionMode",
     "IdbVersionChangeEvent",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReferrerPolicy",
+    "Request",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestMode",
+    "RequestRedirect",
+    "Response",
     "Storage",
     "Url",
     "Window",
@@ -81,6 +93,13 @@ sha2 = { version = "=0.11.3", default-features = false }
 # with ring (no C toolchain beyond the one Rust already needs), browser
 # through fetch; streaming to stop a download over the size cap.
 ehttp = { version = "=0.8.0", default-features = false, features = ["rustls-ring", "streaming"] }
+# Our own font client (security review of the P7, ADR 0021 point 5): ehttp
+# follows redirects and cannot turn them off. Same versions ehttp already
+# brings into the lockfile: ureq on the desktop (no redirects, HTTPS only,
+# one overall timeout), rustls with ring as its crypto provider; fetch with
+# redirect "error" in the browser (web-sys features above).
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring"] }
 
 # Developer tooling (xtask only).
 cargo_metadata = "=0.23.1"
