@@ -401,7 +401,6 @@ fn a_font_of_the_computer_is_checked_and_added() {
 }
 
 #[test]
-#[ignore = "P7 N: catalog"]
 fn a_google_font_arrives_to_the_editor_with_its_reference() {
     let (mut fonts, log) = fake(Box::new(|_| Some(Ok(caveat()))));
     let mut editor = Editor::new();
@@ -428,7 +427,6 @@ fn a_google_font_arrives_to_the_editor_with_its_reference() {
 }
 
 #[test]
-#[ignore = "P7 N: catalog"]
 fn a_google_font_with_another_content_is_refused() {
     let (mut fonts, _) = fake(Box::new(|_| {
         Some(Ok(BuiltinFont::Pacifico.bytes().to_vec()))
@@ -604,7 +602,6 @@ fn my_fonts_are_filtered_and_chosen() {
 }
 
 #[test]
-#[ignore = "P7 N: catalog"]
 fn a_fontsource_font_is_found_downloaded_and_chosen() {
     let (fonts, log) = fake(Box::new(fontsource));
     let mut harness = window(fonts);
@@ -647,7 +644,6 @@ fn a_fontsource_font_is_found_downloaded_and_chosen() {
 }
 
 #[test]
-#[ignore = "P7 N: catalog"]
 fn the_list_builds_only_the_rows_in_view() {
     let (mut fonts, _) = fake(Box::new(|_| None));
     fonts.accept(SourceId::GoogleFonts);
