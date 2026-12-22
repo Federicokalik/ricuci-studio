@@ -1,0 +1,18 @@
+[package]
+name = "ricuci-print"
+description = "Work sheets and 1:1 placement prints of Ricuci Studio, as PDF: page model in millimetres, layouts, deterministic PDF."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# New dependencies only through the coordinator (ADR 0009, ADR 0024).
+[dependencies]
+ricuci-doc.workspace = true
+pdf-writer.workspace = true
+skrifa.workspace = true
+miniz_oxide.workspace = true
+
+[lints]
+workspace = true
