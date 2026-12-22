@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::time::Instant;
+
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -1135,12 +1137,16 @@ fn merge_and_subtract_run_from_the_palette_and_are_off_with_a_reason() {
     harness.get_by_label(tr("command.reason_refusal_exactly_two"));
 }
 
+const RELEASE: bool = !cfg!(debug_assertions);
+
 /// `count` stars of `nodes` nodes, named «r0», «r1» and so on: small and in
-/// rows of a hundred, or large and nearly over each other.
+/// rows of a hundred, or large and nearly over each other. The threads are the
+/// first `colours` of the palette, in turn.
 fn add_stars(
     harness: &mut Harness<'static, RicuciApp>,
     count: usize,
     nodes: usize,
+    colours: usize,
 ) -> Vec<ObjectId> {
     let ids = harness.state().editor().document().new_ids(count);
     let small = nodes < 100;
@@ -1165,7 +1171,7 @@ fn add_stars(
             Object {
                 id,
                 name: format!("r{i}"),
-                thread: None,
+                thread: Some(threads::thread(i % colours)),
                 body: ObjectBody::shape(
                     Shape {
                         nodes,
@@ -1227,7 +1233,7 @@ fn wheel(harness: &mut Harness<'static, RicuciApp>, pos: Pos2, delta: f32) {
 fn the_sequence_draws_only_the_rows_in_view() {
     let count = 300;
     let mut harness = harness();
-    let ids = add_stars(&mut harness, count, 4);
+    let ids = add_stars(&mut harness, count, 4, 1);
     open_sequence(&mut harness);
     // A window of 700 points has room for less than twenty rows; a few more
     // are drawn above and below.
@@ -1269,7 +1275,7 @@ fn the_sequence_draws_only_the_rows_in_view() {
 #[test]
 fn tab_reaches_the_rows_out_of_view() {
     let mut harness = harness();
-    let _ = add_stars(&mut harness, 120, 4);
+    let _ = add_stars(&mut harness, 120, 4, 1);
     open_sequence(&mut harness);
     let drawn = sequence_rows(&harness).len();
     let label = tr_args("sequence.move_down_name", &[("name", "r0")]);
@@ -1288,4 +1294,61 @@ fn tab_reaches_the_rows_out_of_view() {
         &[("name", &format!("r{target}"))],
     );
     assert!(harness.get_by_label(&label).accesskit_node().is_focused());
+}
+
+/// The best of a few still frames, interface and tessellation, ms.
+fn still_ms(harness: &mut Harness<'static, RicuciApp>, name: &str) -> f64 {
+    let mut best = [f64::MAX; 2];
+    for _ in 0..8 {
+        let start = Instant::now();
+        harness.step();
+        let interface = start.elapsed().as_secs_f64() * 1e3;
+        let output = harness.output();
+        let (shapes, scale) = (output.shapes.clone(), output.pixels_per_point);
+        let start = Instant::now();
+        let _ = harness.ctx.tessellate(shapes, scale);
+        let tessellation = start.elapsed().as_secs_f64() * 1e3;
+        if interface + tessellation < best[0] + best[1] {
+            best = [interface, tessellation];
+        }
+    }
+    println!("{name}: {:.1} + {:.1} ms", best[0], best[1]);
+    best[0] + best[1]
+}
+
+#[test]
+fn many_shapes_still_and_selected_draw_within_a_frame() {
+    let cases = if RELEASE {
+        [(39, 5_000, 1), (9_000, 4, 1), (9_000, 4, 2)]
+    } else {
+        [(2, 100, 1), (40, 4, 1), (40, 4, 2)]
+    };
+    let mut slow = Vec::new();
+    for (count, nodes, colours) in cases {
+        let mut harness = harness();
+        let ids = add_stars(&mut harness, count, nodes, colours);
+        for tab in [None, Some("panel.properties"), Some("panel.sequence")] {
+            harness.state_mut().editor_mut().clear_selection();
+            if let Some(tab) = tab {
+                harness.state_mut().editor_mut().mode = Mode::Expert;
+                harness.run();
+                harness.get_by_label(tr(tab)).click();
+            }
+            harness.run();
+            for selected in [false, true] {
+                if selected {
+                    harness.state_mut().editor_mut().set_selection(ids.clone());
+                    harness.run();
+                }
+                let tab = tab.unwrap_or("simple");
+                let name =
+                    format!("{count} x {nodes}, {colours} colours, {tab}, selected {selected}");
+                let ms = still_ms(&mut harness, &name);
+                if RELEASE && ms >= 16.0 {
+                    slow.push(format!("{name}: {ms:.1} ms"));
+                }
+            }
+        }
+    }
+    assert!(slow.is_empty(), "over 16 ms: {slow:?}");
 }
