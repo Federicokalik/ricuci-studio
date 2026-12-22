@@ -22,6 +22,7 @@ use crate::document::Document;
 use crate::object::{
     Bounds, ContourRole, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec,
 };
+use crate::stitching::StitchCache;
 use ricuci_geom::flatten;
 
 /// The line a mirror reflects across.
@@ -192,7 +193,8 @@ impl Object {
 
     /// Bounding box of what the object sews: the curve of a shape and of its
     /// added contours (satin width included), the records of a block. `None`
-    /// for an empty object.
+    /// for an empty object, and for a text: its outlines need the font
+    /// ([`Document::bounds_of_with`]).
     #[must_use]
     pub fn bounds(&self) -> Option<Bounds> {
         let (points, width): (Vec<Vec2>, f64) = match &self.body {
@@ -219,7 +221,6 @@ impl Object {
                 (points, width)
             }
             ObjectBody::StitchBlock { points, .. } => (points.iter().map(|p| p.pos).collect(), 0.0),
-            // P7 slice D: the outlines need the font; the cache has them.
             ObjectBody::Text(_) => return None,
         };
         let mut bounds = Bounds::point(*points.first()?);
@@ -243,7 +244,16 @@ impl Document {
             .reduce(Bounds::union)
     }
 
-    /// Bounding box of every object.
+    /// As [`Self::bounds_of`], texts included, with the fonts and the
+    /// outlines of `cache`.
+    #[must_use]
+    pub fn bounds_of_with(&self, cache: &StitchCache, ids: &[ObjectId]) -> Option<Bounds> {
+        ids.iter()
+            .filter_map(|&id| cache.peek_bounds(self.object(id)?))
+            .reduce(Bounds::union)
+    }
+
+    /// Bounding box of every object, texts left out.
     #[must_use]
     pub fn bounds(&self) -> Option<Bounds> {
         self.objects

@@ -281,6 +281,9 @@ struct SatinFillFile {
     underlay: bool,
     pull_comp: f64,
     split_mm: Option<f64>,
+    /// Written only when it is not zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    angle_deg: f64,
 }
 #[derive(Serialize, Deserialize)]
 struct AppliqueFile {
@@ -433,6 +436,11 @@ struct SettingsFile {
     #[serde(default)]
     auto_merge: bool,
 }
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature serde asks for.
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
 fn default_overlap_mm() -> f64 {
     DocSettings::default().overlap_mm
 }
@@ -813,6 +821,7 @@ impl From<TextObject> for TextFile {
                     underlay: p.underlay,
                     pull_comp: p.pull_comp,
                     split_mm: p.split_mm,
+                    angle_deg: p.angle_deg,
                 }),
                 TextStitch::Fill(p) => TextStitchFile::Fill(p.into()),
                 TextStitch::Running(p) => TextStitchFile::Running(p.into()),
@@ -862,6 +871,7 @@ impl From<TextFile> for TextObject {
                     underlay: p.underlay,
                     pull_comp: p.pull_comp,
                     split_mm: p.split_mm,
+                    angle_deg: p.angle_deg,
                 }),
                 TextStitchFile::Fill(p) => TextStitch::Fill(p.into()),
                 TextStitchFile::Running(p) => TextStitch::Running(p.into()),

@@ -22,6 +22,12 @@
 //!   ([`Object::bounds`]) of a shape are kept too, with what they read:
 //!   shape, contours, stitch type and satin width. An error of the geometry
 //!   is kept like a result.
+//! - **Texts** ([`crate::text`]): what a text reads is its text, layout,
+//!   placement and the digest of its font (or that it is missing: a text
+//!   that waited for a font is computed again once [`StitchCache::add_font`]
+//!   has it). Its outline is kept with its cover; its groups of letters are
+//!   the cover task, charged like the cover of a fill, also for a running
+//!   stitch, which has groups but covers nothing.
 //! - Deterministic: the same shape and parameters give the same stitches.
 //!
 //! # Work of the boolean operations (second and third round of the review)
@@ -65,14 +71,20 @@ use std::sync::Arc;
 
 use ricuci_geom::{Area, BooleanError, Vec2, Work};
 use ricuci_stitch::{
-    AppliqueParams, FillParams, RunningParams, SatinParams, StitchError, StitchPoint,
+    AppliqueParams, FillParams, RunningParams, SatinFillParams, SatinParams, StitchError,
+    StitchPoint,
 };
+use ricuci_text::{FontDigest, TextLayout};
 
 use crate::area::{TASK_UNITS, cover_box, cut_within, reaches, shrunk_within, steps};
 use crate::document::Document;
 use crate::export::DOC_WORK_UNITS;
 use crate::fonts::FontLibrary;
-use crate::object::{Bounds, Contour, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec};
+use crate::object::{
+    Bounds, Contour, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec, TextObject,
+    TextStitch,
+};
+use crate::text::{Group, MISSING_FONT, Outline};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -248,6 +260,88 @@ fn put_geometry(sink: &mut dyn Sink, shape: &Shape, stitch: &StitchSpec, contour
     }
 }
 
+/// What the outline and the groups of a text read, with the digest of its
+/// font (`None` when it is missing). The first byte is none of [`put_shape`].
+fn put_text(sink: &mut dyn Sink, text: &TextObject, font: Option<FontDigest>) {
+    sink.put(&[9]);
+    match font {
+        Some(digest) => {
+            sink.put(&[1]);
+            sink.put(&digest.0);
+        }
+        None => sink.put(&[0]),
+    }
+    let spec = &text.spec;
+    put_u64(sink, spec.text.len() as u64);
+    sink.put(spec.text.as_bytes());
+    put_f64(sink, spec.height_mm);
+    put_f64(sink, spec.spacing_mm);
+    sink.put(&[u8::from(spec.kerning)]);
+    match spec.layout {
+        TextLayout::Line { curvature } => {
+            sink.put(&[0]);
+            put_f64(sink, curvature);
+        }
+        TextLayout::Monogram => sink.put(&[1]),
+    }
+    let placement = &text.placement;
+    for v in [placement.origin.x, placement.origin.y, placement.angle_deg] {
+        put_f64(sink, v);
+    }
+}
+
+/// How the letters of a text are sewn.
+fn put_text_stitch(sink: &mut dyn Sink, stitch: &TextStitch) {
+    match *stitch {
+        TextStitch::Satin(SatinFillParams {
+            density,
+            underlay,
+            pull_comp,
+            split_mm,
+            angle_deg,
+        }) => {
+            sink.put(&[9, u8::from(underlay), u8::from(split_mm.is_some())]);
+            for v in [density, pull_comp, split_mm.unwrap_or(0.0), angle_deg] {
+                put_f64(sink, v);
+            }
+        }
+        TextStitch::Fill(params) => put_stitch(sink, &StitchSpec::Fill(params)),
+        TextStitch::Running(params) => put_stitch(sink, &StitchSpec::Running(params)),
+    }
+}
+
+/// What the geometry of `object` reads ([`put_geometry`], [`put_text`]);
+/// nothing for a stitch block.
+fn put_object(sink: &mut dyn Sink, object: &Object, font: Option<FontDigest>) {
+    match &object.body {
+        ObjectBody::Shape {
+            shape,
+            stitch,
+            contours,
+            ..
+        } => put_geometry(sink, shape, stitch, contours),
+        ObjectBody::Text(text) => put_text(sink, text, font),
+        ObjectBody::StitchBlock { .. } => {}
+    }
+}
+
+/// The digest of the font of a text, when `fonts` has it.
+fn digest_of(fonts: &FontLibrary, object: &Object) -> Option<FontDigest> {
+    match &object.body {
+        ObjectBody::Text(text) => fonts.get(&text.spec.font).map(ricuci_text::Font::digest),
+        _ => None,
+    }
+}
+
+/// A text sewn with a running stitch, or a running shape: no cover.
+fn covers_nothing(object: &Object) -> bool {
+    match &object.body {
+        ObjectBody::Shape { stitch, .. } => matches!(stitch, StitchSpec::Running(_)),
+        ObjectBody::Text(text) => matches!(text.stitch, TextStitch::Running(_)),
+        ObjectBody::StitchBlock { .. } => true,
+    }
+}
+
 /// The inputs of an entry as bytes (module contract).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inputs(Box<[u8]>);
@@ -312,6 +406,8 @@ pub(crate) struct Cover {
     pub(crate) key: Fingerprint,
     /// Keys of the object covers it comes from, sorted, each once.
     pub(crate) bases: Vec<Fingerprint>,
+    /// The groups of letters of a text, whose pieces are those of `area`.
+    pub(crate) groups: Vec<Group>,
 }
 
 impl Cover {
@@ -323,6 +419,15 @@ impl Cover {
             area,
             key,
             bases: vec![key],
+            groups: Vec::new(),
+        }
+    }
+
+    /// The cover of a text, with its groups of letters.
+    fn of_text((area, groups): (Area, Vec<Group>), key: Fingerprint) -> Self {
+        Self {
+            groups,
+            ..Self::new(area, key)
         }
     }
 
@@ -337,6 +442,7 @@ impl Cover {
             area,
             key: common_key(a.key, b.key),
             bases,
+            groups: Vec::new(),
         }
     }
 }
@@ -519,15 +625,17 @@ fn cover_vertices(cover: &Option<Arc<Cover>>) -> usize {
     cover.as_ref().map_or(0, |c| c.vertices)
 }
 
-/// The geometry of one shape object: its bounding box, its cover and its
-/// shrunk cover.
+/// The geometry of one shape or text object: its bounding box, its cover and
+/// its shrunk cover; the outline of a text.
 #[derive(Clone, Debug)]
 struct CoverEntry {
-    /// What they read ([`put_geometry`]).
+    /// What they read ([`put_object`]).
     inputs: Inputs,
     /// The fingerprint of `inputs`: the key of the cover.
     key: Fingerprint,
     bounds: Option<Option<Bounds>>,
+    /// The outline of a text.
+    outline: Option<Outlined>,
     cover: Option<Costed<Option<Arc<Cover>>>>,
     /// The bits of `overlap_mm`, and the cover shrunk by it.
     shrunk: Option<(u64, Costed<Arc<Area>>)>,
@@ -539,6 +647,17 @@ impl CoverEntry {
             .saturating_add(costed_vertices(self.shrunk.as_ref().map(|s| &s.1), |a| {
                 a.vertex_count()
             }))
+            .saturating_add(outline_vertices(self.outline.as_ref()))
+    }
+}
+
+/// The outline of a text, or why it has none.
+pub(crate) type Outlined = Result<Arc<Outline>, StitchError>;
+
+fn outline_vertices(outline: Option<&Outlined>) -> usize {
+    match outline {
+        Some(Ok(outline)) => outline.vertices,
+        _ => 0,
     }
 }
 
@@ -550,6 +669,9 @@ enum Entry {
     Plain(Inputs, Stitched),
     /// A fill with contours or knockouts.
     Sewn(Box<SewnEntry>),
+    /// A text: its stitch, `tie_letters` and `trim_jump_mm`, the cover it was
+    /// made from, and its stitches.
+    Text(Inputs, Arc<Cover>, Stitched),
 }
 
 /// The difference of a fill and its stitches.
@@ -710,12 +832,22 @@ impl StitchCache {
         Self::default()
     }
 
-    /// The stitches of the shape `object` of `doc` (ADR 0017, point 4):
+    /// An empty cache whose texts can use `fonts`.
+    #[must_use]
+    pub fn with_fonts(fonts: FontLibrary) -> Self {
+        Self {
+            fonts,
+            ..Self::default()
+        }
+    }
+
+    /// The stitches of the object `object` of `doc` (ADR 0017, point 4):
     ///
     /// - without more contours and knockouts, [`Self::shape_stitches`]: the
     ///   path of the P5, with its curves;
     /// - otherwise the sewn area ([`Document::sewn_area`]), piece by piece,
     ///   within a budget of [`DOC_WORK_UNITS`];
+    /// - a text, group of letters by group ([`crate::text`]);
     /// - a stitch block has no generated stitches: [`StitchError::EmptyGeometry`].
     ///
     /// [`Document::sewn_area`]: crate::Document::sewn_area
@@ -774,7 +906,7 @@ impl StitchCache {
                         continue;
                     };
                     let knockout = &doc.objects[above];
-                    if matches!(knockout.body, ObjectBody::Shape { .. })
+                    if !matches!(knockout.body, ObjectBody::StitchBlock { .. })
                         && reaches(own, cover_box(knockout, self.bounds(knockout)))
                     {
                         live.push(above);
@@ -808,9 +940,23 @@ impl StitchCache {
                 self.shape_stitches(object.id, shape, stitch)
             }
             ObjectBody::StitchBlock { .. } => Err(StitchError::EmptyGeometry),
-            // P7 slice D: layout with the font of the library, letters in
-            // writing order (ADR 0019, point 8).
-            ObjectBody::Text(_) => Err(StitchError::NotImplemented),
+            ObjectBody::Text(text) => {
+                let outline = self.outline(object).unwrap_or(Err(MISSING_FONT))?;
+                let index = position(object.id).filter(|_| !covers_nothing(object));
+                let letters = match index {
+                    Some(index) => tasks.cover(self, index, object),
+                    // Read once in an export: the stitches of a running text.
+                    None => self.letters(object, tasks.budget),
+                };
+                match letters {
+                    Ok(Ok(Some(cover))) => {
+                        self.text_stitches(doc, object.id, text, &outline, &cover)
+                    }
+                    Ok(Ok(None)) => Err(StitchError::EmptyGeometry),
+                    Ok(Err(error)) => Err(refused(error)),
+                    Err(Spent) => Err(StitchError::TooLarge),
+                }
+            }
         }
     }
 
@@ -846,19 +992,87 @@ impl StitchCache {
         outcome
     }
 
-    /// The geometry entry of the shape `object`, emptied when what it reads
-    /// changed; `None` for a stitch block.
-    fn geometry(&mut self, object: &Object) -> Option<&mut CoverEntry> {
-        let ObjectBody::Shape {
-            shape,
-            stitch,
-            contours,
-            ..
-        } = &object.body
-        else {
+    /// The stitches of the text `id`, from its outline and its cover.
+    fn text_stitches(
+        &mut self,
+        doc: &Document,
+        id: ObjectId,
+        text: &TextObject,
+        outline: &Outline,
+        cover: &Arc<Cover>,
+    ) -> Stitched {
+        let trim_jump_mm = doc.settings.trim_jump_mm;
+        let encode = |sink: &mut dyn Sink| {
+            put_text_stitch(sink, &text.stitch);
+            sink.put(&[u8::from(text.spec.tie_letters)]);
+            put_f64(sink, trim_jump_mm);
+        };
+        if let Some(Entry::Text(inputs, from, result)) = self.entries.get(&id)
+            && Arc::ptr_eq(from, cover)
+            && inputs.matches(encode)
+        {
+            return result.clone();
+        }
+        let result = crate::text::stitches(text, outline, cover, trim_jump_mm);
+        let entry = Entry::Text(Inputs::of(encode), Arc::clone(cover), result.clone());
+        self.entries.insert(id, entry);
+        result
+    }
+
+    /// The outline of the text `object`; `None` when its font is missing, or
+    /// for an object that is not a text.
+    pub(crate) fn outline(&mut self, object: &Object) -> Option<Outlined> {
+        let ObjectBody::Text(text) = &object.body else {
             return None;
         };
-        let encode = |sink: &mut dyn Sink| put_geometry(sink, shape, stitch, contours);
+        self.fonts.get(&text.spec.font)?;
+        if let Some(outline) = &self.geometry(object)?.outline {
+            return Some(outline.clone());
+        }
+        let outline = crate::text::outline(self.fonts.get(&text.spec.font)?, text).map(Arc::new);
+        if self.room(outline_vertices(Some(&outline)))
+            && let Some(entry) = self.covers.get_mut(&object.id)
+        {
+            entry.outline = Some(outline.clone());
+        }
+        Some(outline)
+    }
+
+    /// As [`Self::outline`], without changing the cache: the outline kept,
+    /// or a new one that is not kept. For the pointer and the selection.
+    pub(crate) fn peek_outline(&self, object: &Object) -> Option<Outlined> {
+        let ObjectBody::Text(text) = &object.body else {
+            return None;
+        };
+        let font = self.fonts.get(&text.spec.font)?;
+        if let Some(entry) = self.covers.get(&object.id)
+            && let Some(outline) = &entry.outline
+            && entry
+                .inputs
+                .matches(|sink| put_text(sink, text, Some(font.digest())))
+        {
+            return Some(outline.clone());
+        }
+        Some(crate::text::outline(font, text).map(Arc::new))
+    }
+
+    /// The bounding box of `object` ([`Object::bounds`]; the outlines of the
+    /// letters for a text), without changing the cache.
+    pub(crate) fn peek_bounds(&self, object: &Object) -> Option<Bounds> {
+        match &object.body {
+            ObjectBody::Text(_) => self.peek_outline(object)?.ok()?.bounds,
+            _ => object.bounds(),
+        }
+    }
+
+    /// The geometry entry of the shape or text `object`, emptied when what it
+    /// reads changed; `None` for a stitch block.
+    fn geometry(&mut self, object: &Object) -> Option<&mut CoverEntry> {
+        if matches!(object.body, ObjectBody::StitchBlock { .. }) {
+            return None;
+        }
+        let font = digest_of(&self.fonts, object);
+        let encode = |sink: &mut dyn Sink| put_object(sink, object, font);
         let current = self
             .covers
             .get(&object.id)
@@ -869,6 +1083,7 @@ impl StitchCache {
                 key: inputs.fingerprint(),
                 inputs,
                 bounds: None,
+                outline: None,
                 cover: None,
                 shrunk: None,
             };
@@ -889,21 +1104,31 @@ impl StitchCache {
         true
     }
 
-    /// The cover of `object` ([`Object::coverage`]), a task of `budget`.
+    /// The cover of `object` ([`Object::coverage`]; the letters of a text), a
+    /// task of `budget`.
     pub(crate) fn cover(
         &mut self,
         object: &Object,
         budget: &mut Budget,
     ) -> Outcome<Option<Arc<Cover>>> {
-        if matches!(
-            object.body,
-            ObjectBody::Shape {
-                stitch: StitchSpec::Running(_),
-                ..
-            }
-        ) {
+        if covers_nothing(object) {
             return Ok(Ok(None));
         }
+        self.letters(object, budget)
+    }
+
+    /// As [`Self::cover`], also for a text sewn with a running stitch: its
+    /// groups of letters. `None` for a text without an outline.
+    pub(crate) fn letters(
+        &mut self,
+        object: &Object,
+        budget: &mut Budget,
+    ) -> Outcome<Option<Arc<Cover>>> {
+        let outline = match (&object.body, self.outline(object)) {
+            (ObjectBody::Text(_), Some(Ok(outline))) => Some(outline),
+            (ObjectBody::Text(_), _) => return Ok(Ok(None)),
+            _ => None,
+        };
         let Some(entry) = self.geometry(object) else {
             return Ok(Ok(None));
         };
@@ -911,10 +1136,13 @@ impl StitchCache {
         let mut slot = entry.cover.take();
         let before = costed_vertices(slot.as_ref(), cover_vertices);
         self.held = self.held.saturating_sub(before);
-        let result = budget.task(&mut slot, |work| {
-            object
+        let result = budget.task(&mut slot, |work| match &outline {
+            Some(outline) => outline
+                .groups_within(work)
+                .map(|letters| Some(Arc::new(Cover::of_text(letters, key)))),
+            None => object
                 .coverage_within(work)
-                .map(|area| area.map(|area| Arc::new(Cover::new(area, key))))
+                .map(|area| area.map(|area| Arc::new(Cover::new(area, key)))),
         });
         if self.room(costed_vertices(slot.as_ref(), cover_vertices))
             && let Some(entry) = self.covers.get_mut(&object.id)
@@ -1017,6 +1245,9 @@ impl StitchCache {
     /// The bounding box of `object` ([`Object::bounds`]), computed when
     /// what it reads changed; a stitch block's is not kept.
     pub(crate) fn bounds(&mut self, object: &Object) -> Option<Bounds> {
+        if matches!(object.body, ObjectBody::Text(_)) {
+            return self.outline(object)?.ok()?.bounds;
+        }
         let Some(entry) = self.geometry(object) else {
             return object.bounds();
         };
@@ -1065,7 +1296,7 @@ impl StitchCache {
 
     /// Adds a downloaded or local font (ADR 0021, point 6) and returns its
     /// digest. The texts that were waiting for it get their stitches at the
-    /// next request (P7 slice D: their entries are dropped here).
+    /// next request: the digest of the font is among what they read.
     pub fn add_font(&mut self, font: ricuci_text::Font) -> ricuci_text::FontDigest {
         self.fonts.add(font)
     }
@@ -1118,18 +1349,12 @@ impl StitchCache {
     pub fn retain(&mut self, doc: &Document) {
         let objects: HashMap<ObjectId, &Object> = doc.objects.iter().map(|o| (o.id, o)).collect();
         self.entries.retain(|id, _| objects.contains_key(id));
-        let held = &mut self.held;
+        let (held, fonts) = (&mut self.held, &self.fonts);
         self.covers.retain(|id, entry| {
-            let keep = objects.get(id).is_some_and(|object| match &object.body {
-                ObjectBody::Shape {
-                    shape,
-                    stitch,
-                    contours,
-                    ..
-                } => entry
-                    .inputs
-                    .matches(|sink| put_geometry(sink, shape, stitch, contours)),
-                ObjectBody::StitchBlock { .. } | ObjectBody::Text(_) => false,
+            let keep = objects.get(id).is_some_and(|object| {
+                let font = digest_of(fonts, object);
+                !matches!(object.body, ObjectBody::StitchBlock { .. })
+                    && entry.inputs.matches(|sink| put_object(sink, object, font))
             });
             if !keep {
                 *held = held.saturating_sub(entry.vertices());
@@ -1187,6 +1412,18 @@ fn fill_pieces(
         pieces.push(stitches);
     }
     let mut points: Vec<StitchPoint> = Vec::new();
+    chain_pieces(&mut points, pieces, Some(doc.settings.trim_jump_mm))?;
+    Ok(Arc::from(points))
+}
+
+/// Adds `pieces`, each with its first jump, after `points`: the nearest to
+/// the last point next, the first one first when there is none. With
+/// `trim_jump_mm`, a trim before a jump longer than it.
+pub(crate) fn chain_pieces(
+    points: &mut Vec<StitchPoint>,
+    mut pieces: Vec<Vec<StitchPoint>>,
+    trim_jump_mm: Option<f64>,
+) -> Result<(), StitchError> {
     while !pieces.is_empty() {
         let chosen = if let Some(last) = points.last() {
             pieces
@@ -1204,10 +1441,12 @@ fn fill_pieces(
             0
         };
         let piece = pieces.remove(chosen);
-        if let (Some(last), Some(first)) = (points.last().copied(), piece.first()) {
+        if let (Some(trim), Some(last), Some(first)) =
+            (trim_jump_mm, points.last().copied(), piece.first())
+        {
             let dx = f64::from(first.x) - f64::from(last.x);
             let dy = f64::from(first.y) - f64::from(last.y);
-            let limit = doc.settings.trim_jump_mm * 10.0;
+            let limit = trim * 10.0;
             if dx * dx + dy * dy > limit * limit {
                 points.push(StitchPoint {
                     kind: ricuci_stitch::Kind::Trim,
@@ -1220,7 +1459,7 @@ fn fill_pieces(
         }
         points.extend(piece);
     }
-    Ok(Arc::from(points))
+    Ok(())
 }
 
 #[cfg(test)]

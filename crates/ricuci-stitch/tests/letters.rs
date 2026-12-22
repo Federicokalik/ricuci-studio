@@ -109,6 +109,47 @@ fn long_crossings_are_split() {
     assert!(longest <= 7.0 + 0.15, "{longest}");
 }
 
+/// A turned letter with its angle is crossed as the upright one: seen in
+/// the frame of the letter, the wings of the bar of a «T» up and down, the
+/// stem from side to side. (The points are not the same ones turned: a
+/// rounding can change the side a zone starts from.)
+#[test]
+fn the_direction_turns_with_the_letter() {
+    for deg in [0.0, 10.0, 30.0, 45.0, 90.0, -63.0, 180.0] {
+        let (sin, cos) = ricuci_geom::sin_cos_deg(deg);
+        let turned = Region::new(letter_t().outer.map(|p| p.rotated(sin, cos)));
+        let params = SatinFillParams {
+            angle_deg: deg,
+            ..SatinFillParams::default()
+        };
+        let points = satin_fill(&turned, &params).unwrap();
+        assert!(points[1..].iter().all(|p| p.kind == Kind::Stitch), "{deg}");
+        let (mut wings, mut stem) = (0, 0);
+        for w in points.windows(2) {
+            let (a, b) = (w[0].to_mm(), w[1].to_mm());
+            let (a, b) = (a.rotated(-sin, cos), b.rotated(-sin, cos));
+            let (middle, d) = (a.lerp(b, 0.5), b - a);
+            // Longer than the underlay and the travel: a crossing.
+            if d.length() <= 2.6 {
+                continue;
+            }
+            if middle.y > 17.2 && !(6.0..=10.0).contains(&middle.x) {
+                assert!(d.y.abs() > 4.0 * d.x.abs(), "{deg}: wing {a:?} {b:?}");
+                wings += 1;
+            } else if middle.y < 16.0 {
+                assert!(d.x.abs() > 4.0 * d.y.abs(), "{deg}: stem {a:?} {b:?}");
+                stem += 1;
+            }
+        }
+        assert!(wings > 40 && stem > 60, "{deg}: {wings} and {stem}");
+    }
+    let bad = SatinFillParams {
+        angle_deg: f64::NAN,
+        ..SatinFillParams::default()
+    };
+    assert!(satin_fill(&letter_t(), &bad).is_err());
+}
+
 /// Hashes of L, O and T with the default parameters; slice S wrote them.
 const LETTERS: [u64; 3] = [
     0x905b_d595_ddcc_78f9,

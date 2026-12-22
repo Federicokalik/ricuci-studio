@@ -12,6 +12,10 @@
 //!   zones next to it while they are longer than its columns are tall (the
 //!   sides of an «O» start with rows much longer than the stroke).
 //!
+//! With `angle_deg` the whole region is turned back by that angle around its
+//! first point, sewn as at 0°, and the stitches are turned again before the
+//! quantisation. At 0° nothing is turned.
+//!
 //! The order of the zones and the hidden travel are those of the fill
 //! (`zones::plan_with`). A zone at 90° is a region of its own, with its own
 //! zones and plan, never turned again.
@@ -23,7 +27,7 @@ use crate::{
     satin, ties,
     zones::{self, ALLOCATION, Anchor, Budget, Ring, Row, STEP, Step},
 };
-use ricuci_geom::{divide_segment, flatten, signed_area};
+use ricuci_geom::{divide_segment, flatten, signed_area, sin_cos_deg};
 
 /// Rows shorter than this are not crossed, mm.
 const SHORTEST_ROW: f64 = 0.3;
@@ -793,12 +797,19 @@ fn generate_within(
     budget: &mut Budget,
 ) -> Result<Vec<StitchPoint>, StitchError> {
     let origin = region.outer.start;
+    let turn = (params.angle_deg != 0.0).then(|| {
+        let (sin, cos) = sin_cos_deg(params.angle_deg);
+        Frame { sin, cos }
+    });
     let mut rings = Vec::with_capacity(1 + region.holes.len());
     for path in std::iter::once(&region.outer).chain(&region.holes) {
         let vertices =
             flatten(&path.map(|v| v - origin), 0.01).ok_or(StitchError::EmptyGeometry)?;
         budget.spend_each(1 + vertices.len(), STEP)?;
-        let points: Vec<Vec2> = vertices.into_iter().map(|v| v.point).collect();
+        let points: Vec<Vec2> = vertices
+            .into_iter()
+            .map(|v| turn.map_or(v.point, |t| t.inward(v.point)))
+            .collect();
         rings.push(zones::closed(&points));
     }
     if rings[0].len() < 4 || signed_area(&rings[0]).abs() < 1e-12 {
@@ -839,6 +850,9 @@ fn generate_within(
         satin::push(&mut model, point, true);
     }
     for point in &mut model {
+        if let Some(turn) = turn {
+            point.point = turn.outward(point.point);
+        }
         point.point += origin;
     }
     Ok(quantize(&model))
@@ -848,7 +862,7 @@ fn generate_within(
 mod tests {
     use super::*;
     use crate::Path;
-    use ricuci_geom::{Seg, horizontal_intersections, sin_cos_deg};
+    use ricuci_geom::{Seg, horizontal_intersections};
 
     fn v(x: f64, y: f64) -> Vec2 {
         Vec2::new(x, y)

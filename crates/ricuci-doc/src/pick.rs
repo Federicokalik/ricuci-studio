@@ -8,8 +8,10 @@ use ricuci_geom::Vec2;
 
 use crate::document::Document;
 use crate::object::{
-    BlockKind, Bounds, ContourRole, NodeKind, ObjectBody, ObjectId, Shape, StitchSpec,
+    BlockKind, Bounds, ContourRole, NodeKind, Object, ObjectBody, ObjectId, Shape, StitchSpec,
+    TextStitch,
 };
+use crate::stitching::StitchCache;
 use ricuci_geom::flatten;
 
 /// Which part of a node is under the pointer.
@@ -44,8 +46,39 @@ impl Document {
     ///
     /// Only the curves whose box (handles included, grown by `tolerance`)
     /// holds `point` are flattened: a pointer move costs little.
+    ///
+    /// A text is never found: its letters need the fonts, as in
+    /// [`Self::pick_with`].
     #[must_use]
     pub fn pick(&self, point: Vec2, tolerance: f64) -> Option<ObjectId> {
+        self.pick_in(point, tolerance, |_| false)
+    }
+
+    /// As [`Self::pick`], texts included, with the fonts and the outlines of
+    /// `cache`:
+    ///
+    /// - a text in satin or fill: inside a letter, or within `tolerance` of
+    ///   its outline;
+    /// - a text in running stitch: within `tolerance` of an outline.
+    #[must_use]
+    pub fn pick_with(&self, cache: &StitchCache, point: Vec2, tolerance: f64) -> Option<ObjectId> {
+        self.pick_in(point, tolerance, |object| {
+            let ObjectBody::Text(text) = &object.body else {
+                return false;
+            };
+            let inside = !matches!(text.stitch, TextStitch::Running(_));
+            matches!(cache.peek_outline(object), Some(Ok(outline))
+                if outline.hit(point, tolerance, inside))
+        })
+    }
+
+    /// The topmost object under `point`; `text_hit` answers for the texts.
+    fn pick_in(
+        &self,
+        point: Vec2,
+        tolerance: f64,
+        text_hit: impl Fn(&Object) -> bool,
+    ) -> Option<ObjectId> {
         if !point.is_finite() || !tolerance.is_finite() || tolerance < 0.0 {
             return None;
         }
@@ -53,6 +86,9 @@ impl Document {
             .iter()
             .rev()
             .find(|object| {
+                if matches!(object.body, ObjectBody::Text(_)) {
+                    return text_hit(object);
+                }
                 let Some(bounds) = coarse_bounds(object) else {
                     return false;
                 };
@@ -116,7 +152,6 @@ impl Document {
                             && segment_distance_squared(point, w[0].pos, w[1].pos)
                                 <= tolerance * tolerance
                     }),
-                    // P7 slice D: the outlines of the letters.
                     ObjectBody::Text(_) => false,
                 }
             })
@@ -124,12 +159,26 @@ impl Document {
     }
 
     /// The objects whose bounding box is entirely inside `area`, in sewing
-    /// order (rubber-band selection).
+    /// order (rubber-band selection). No text, as in [`Self::pick`].
     #[must_use]
     pub fn pick_rect(&self, area: Bounds) -> Vec<ObjectId> {
+        self.pick_rect_in(area, Object::bounds)
+    }
+
+    /// As [`Self::pick_rect`], texts included, with the outlines of `cache`.
+    #[must_use]
+    pub fn pick_rect_with(&self, cache: &StitchCache, area: Bounds) -> Vec<ObjectId> {
+        self.pick_rect_in(area, |o| cache.peek_bounds(o))
+    }
+
+    fn pick_rect_in(
+        &self,
+        area: Bounds,
+        bounds: impl Fn(&Object) -> Option<Bounds>,
+    ) -> Vec<ObjectId> {
         self.objects
             .iter()
-            .filter(|o| o.bounds().is_some_and(|b| area.contains_bounds(&b)))
+            .filter(|o| bounds(o).is_some_and(|b| area.contains_bounds(&b)))
             .map(|o| o.id)
             .collect()
     }
@@ -227,7 +276,7 @@ fn shape_hit(shape: &Shape, point: Vec2, tolerance: f64, fill: bool) -> bool {
     inside
 }
 
-fn segment_distance_squared(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+pub(crate) fn segment_distance_squared(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let v = b - a;
     let length = v.length_squared();
     let t = if length == 0.0 {
@@ -282,7 +331,7 @@ fn coarse_bounds(object: &crate::object::Object) -> Option<Bounds> {
             }
             Some(bounds)
         }
-        // P7 slice D.
+        // The outlines need the font: `Document::pick_with`.
         ObjectBody::Text(_) => None,
     }
 }

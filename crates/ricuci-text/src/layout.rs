@@ -74,6 +74,10 @@ pub struct PlacedGlyph {
     /// Closed outlines, mm, in the layout frame. Fill rule: non-zero (the
     /// winding of the font). Quadratic curves are converted to cubics.
     pub rings: Vec<Path>,
+    /// Rotation of the letter in the layout frame, degrees counter-clockwise:
+    /// 0 on a straight line and in a monogram, the tangent at the middle of
+    /// its advance on an arc.
+    pub angle_deg: f64,
 }
 
 /// The result of [`layout`].
@@ -177,11 +181,13 @@ impl Setter<'_> {
     }
 
     /// Adds the outlines of a letter: scaled, then moved by `place` from the
-    /// letter's own frame (left end of the advance, baseline) to the layout.
+    /// letter's own frame (left end of the advance, baseline) to the layout;
+    /// `angle_deg` is the rotation of `place`.
     fn add(
         &mut self,
         letter: &Letter,
         scale: f64,
+        angle_deg: f64,
         place: impl Fn(Vec2) -> Vec2,
     ) -> Result<(), TextError> {
         let Some(glyph) = letter.glyph.filter(|_| !letter.ch.is_whitespace()) else {
@@ -204,6 +210,7 @@ impl Setter<'_> {
             ch: letter.ch,
             index: letter.index,
             rings,
+            angle_deg,
         });
         Ok(())
     }
@@ -239,7 +246,7 @@ impl Setter<'_> {
         if curvature.abs() < MIN_CURVATURE || length <= 0.0 {
             for letter in &letters {
                 let shift = Vec2::new(letter.x - half, 0.0);
-                self.add(letter, scale, |p| p + shift)?;
+                self.add(letter, scale, 0.0, |p| p + shift)?;
             }
             return Ok(());
         }
@@ -251,9 +258,10 @@ impl Setter<'_> {
             let middle = letter.advance / 2.0;
             let s = letter.x + middle - half;
             // θ = s / R, in degrees.
-            let (sin, cos) = sin_cos_deg(360.0 * turn * (s / length));
+            let theta = 360.0 * turn * (s / length);
+            let (sin, cos) = sin_cos_deg(theta);
             let at = Vec2::new(radius * sin, side * (radius * cos - radius));
-            self.add(letter, scale, |p| {
+            self.add(letter, scale, -side * theta, |p| {
                 (p - Vec2::new(middle, 0.0)).rotated(-side * sin, cos) + at
             })?;
         }
@@ -284,14 +292,14 @@ impl Setter<'_> {
         let side_scale = self.scale;
         if let Some(l) = left {
             let shift = Vec2::new(-half - gap - l.advance, 0.0);
-            self.add(&l, side_scale, |p| p + shift)?;
+            self.add(&l, side_scale, 0.0, |p| p + shift)?;
         }
         if let Some(l) = middle {
-            self.add(&l, centre_scale, |p| p + Vec2::new(-half, 0.0))?;
+            self.add(&l, centre_scale, 0.0, |p| p + Vec2::new(-half, 0.0))?;
         }
         if let Some(l) = right {
             let shift = Vec2::new(half + gap, 0.0);
-            self.add(&l, side_scale, |p| p + shift)?;
+            self.add(&l, side_scale, 0.0, |p| p + shift)?;
         }
         Ok(())
     }
@@ -330,6 +338,22 @@ mod tests {
     }
 
     /// Extent of a glyph along x, mm.
+    #[test]
+    fn letters_turn_with_the_arc_only() {
+        let font = Font::builtin(BuiltinFont::BebasNeue).unwrap();
+        for straight in [line("OOO", 0.0), spec("ABC", TextLayout::Monogram)] {
+            let l = layout(&font, &straight).unwrap();
+            assert!(l.glyphs.iter().all(|g| g.angle_deg == 0.0));
+        }
+        let up = layout(&font, &line("OOO", 0.5)).unwrap().glyphs;
+        // Clockwise to the right of the middle, on top of the circle.
+        assert!((up[0].angle_deg - 60.0).abs() < 1e-9);
+        assert!(up[1].angle_deg.abs() < 1e-9);
+        assert!((up[2].angle_deg + 60.0).abs() < 1e-9);
+        let down = layout(&font, &line("OOO", -0.5)).unwrap().glyphs;
+        assert!((down[0].angle_deg + 60.0).abs() < 1e-9);
+    }
+
     fn span(glyph: &PlacedGlyph) -> (f64, f64) {
         glyph
             .rings

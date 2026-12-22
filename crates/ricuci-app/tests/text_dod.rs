@@ -63,7 +63,6 @@ fn needle_points(design: &MachineDesign) -> Vec<(i64, i64)> {
 }
 
 #[test]
-#[ignore = "P7 D"]
 fn a_name_on_an_arc_exports_to_pes_and_dst_and_reads_back_the_same() {
     let doc = name_on_arc();
     let output = doc.to_machine(&mut StitchCache::new());

@@ -7,7 +7,11 @@
 //! - **Cover** of a shape object ([`Object::coverage`]):
 //!   - fill: (main shape ∪ `Add` contours) − `Cut` contours;
 //!   - satin: `stroke` of the flattened path with half the width;
-//!   - running stitch and stitch blocks: no cover (`None`).
+//!   - running stitch and stitch blocks: no cover (`None`);
+//!   - text: its letters, except for a running stitch. They need the font:
+//!     [`Object::coverage`] and [`Document::sewn_area`] do not see them, the
+//!     [`StitchCache`](crate::StitchCache) of the export and of the check
+//!     does ([`crate::text`]).
 //! - **Sewn area** of a fill ([`Document::sewn_area`]): its cover minus the
 //!   union of the covers of its knockouts, each shrunk by
 //!   [`DocSettings::overlap_mm`]. Knockouts that are missing, not after the
@@ -208,12 +212,13 @@ pub(crate) fn cut_within(
 /// `bounds`: a satin stroke reaches its mitre limit (twice the half width,
 /// the bounds hold one) and the grid rounds by half a cell.
 pub(crate) fn cover_box(object: &Object, bounds: Option<Bounds>) -> Option<Bounds> {
-    let ObjectBody::Shape { stitch, .. } = &object.body else {
-        return bounds;
-    };
-    let extra = match stitch {
-        StitchSpec::Satin(p) => p.width / 2.0,
-        _ => 0.0,
+    let extra = match &object.body {
+        ObjectBody::Shape {
+            stitch: StitchSpec::Satin(p),
+            ..
+        } => p.width / 2.0,
+        ObjectBody::Shape { .. } | ObjectBody::Text(_) => 0.0,
+        ObjectBody::StitchBlock { .. } => return bounds,
     } + 4.0 * GRID_MM;
     bounds.map(|b| Bounds {
         min: b.min - Vec2::new(extra, extra),
