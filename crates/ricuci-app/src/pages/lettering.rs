@@ -1917,13 +1917,18 @@ fn insert_into_drawing(app: &mut RicuciApp, state: &State) -> bool {
     );
 
     if frames.is_empty() {
-        let editor = app.editor_mut();
-        let ok = editor.add_object(text).is_ok();
-        if ok {
-            editor.set_selection(vec![text_id]);
-            let _ = editor.refresh();
-        }
-        return ok;
+        return match app.editor_mut().add_object(text) {
+            Ok(_) => {
+                let editor = app.editor_mut();
+                editor.set_selection(vec![text_id]);
+                let _ = editor.refresh();
+                true
+            }
+            Err(err) => {
+                app.show_command_error(&err);
+                false
+            }
+        };
     }
 
     let mut objects = vec![text];

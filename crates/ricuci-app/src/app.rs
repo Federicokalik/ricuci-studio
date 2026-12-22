@@ -15,7 +15,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 use ricuci_doc::auto::AutoEffect;
 use ricuci_doc::native::{self, NativeError, SaveMeta};
-use ricuci_doc::{Command, CommandKind, Object};
+use ricuci_doc::{Command, CommandError, CommandKind, Object};
 use ricuci_formats::{Format, ReadError, UnsupportedReason, WRITABLE, WarningCode, WriteError};
 
 use crate::actions::{self, Action};
@@ -596,15 +596,27 @@ impl RicuciApp {
                 true
             }
             Err(err) => {
-                log::error!("command failed: {err}");
-                self.message = Some(MessageState::new(
-                    tr("message.command_failed").to_owned(),
-                    true,
-                    Vec::new(),
-                ));
+                self.show_command_error(&err);
                 false
             }
         }
+    }
+
+    /// Tells the user that a change of the design failed, and why when the
+    /// reason is theirs to fix (too many texts, ADR 0019).
+    pub(crate) fn show_command_error(&mut self, err: &CommandError) {
+        log::error!("command failed: {err}");
+        let text = match err {
+            CommandError::InvalidParameter("too many texts") => tr_args(
+                "message.too_many_texts",
+                &[
+                    ("texts", &ricuci_doc::MAX_TEXTS.to_string()),
+                    ("characters", &ricuci_doc::MAX_TEXT_CHARACTERS.to_string()),
+                ],
+            ),
+            _ => tr("message.command_failed").to_owned(),
+        };
+        self.message = Some(MessageState::new(text, true, Vec::new()));
     }
 
     /// Saves the cut shape of an appliqué (the page «Appliqué guidato»).
