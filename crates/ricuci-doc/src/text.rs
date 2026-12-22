@@ -24,9 +24,7 @@ pub fn path_to_shape(path: &Path) -> Option<Shape> {
     // (position, handle in, handle out)
     let mut nodes: Vec<(Vec2, Vec2, Vec2)> = vec![(path.start, Vec2::ZERO, Vec2::ZERO)];
     for seg in &path.segs {
-        let Some(last) = nodes.last_mut() else {
-            return None;
-        };
+        let last = nodes.last_mut()?;
         match *seg {
             Seg::Line(end) => {
                 if end != last.0 {
