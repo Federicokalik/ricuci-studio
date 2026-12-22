@@ -607,6 +607,11 @@ impl RicuciApp {
         }
     }
 
+    /// Saves the cut shape of an appliqué (the page «Appliqué guidato»).
+    pub(crate) fn save_cut_svg(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.files.save_svg(ctx, file_name, bytes);
+    }
+
     fn show_save_native_failed(&mut self, reason: &str) {
         let text = tr_args("message.save_native_failed", &[("reason", reason)]);
         self.message = Some(MessageState::new(text, true, Vec::new()));
@@ -1104,6 +1109,9 @@ impl RicuciApp {
                         self.save_then = None;
                         let reason = file_error_text(error);
                         self.show_save_native_failed(reason);
+                    }
+                    FileFailure::SaveCut { error } => {
+                        self.show_save_native_failed(file_error_text(error));
                     }
                 },
             }

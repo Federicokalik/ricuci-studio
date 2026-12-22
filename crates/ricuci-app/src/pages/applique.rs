@@ -613,7 +613,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         && state.preview.valid
         && let Some((name, svg)) = prepare_cut_state(&state, app.document_name())
     {
-        files::save_svg(&ctx, name, svg.into_bytes());
+        app.save_cut_svg(&ctx, name, svg.into_bytes());
     }
     if insert && state.preview.valid && insert_into_drawing(app, &state) {
         ctx.data_mut(|data| data.remove::<State>(id));

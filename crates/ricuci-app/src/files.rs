@@ -68,6 +68,11 @@ pub enum FileFailure {
         /// What went wrong.
         error: FileError,
     },
+    /// Writing the cut shape of an appliqué (SVG) failed.
+    SaveCut {
+        /// What went wrong.
+        error: FileError,
+    },
 }
 
 /// What a dialog or a drop did, sent to the application.
@@ -195,6 +200,63 @@ impl Files {
         self.save_native_desktop(ctx, file_name, bytes);
         #[cfg(target_arch = "wasm32")]
         self.save_native_browser(ctx, file_name, bytes);
+    }
+
+    /// Saves the cut shape of an appliqué (an SVG document): asks for a path
+    /// on the desktop, downloads it in the browser. Nothing happens while
+    /// another dialog is open.
+    pub fn save_svg(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        if !self.begin() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tx = self.tx.clone();
+            let busy = Arc::clone(&self.busy);
+            let parent = self.parent.clone();
+            let ctx = ctx.clone();
+            let filter_name = tr("applique.export_filter").to_owned();
+            std::thread::spawn(move || {
+                let dialog = rfd::FileDialog::new()
+                    .add_filter(filter_name, &["svg"])
+                    .set_file_name(&file_name);
+                let dialog = match &parent {
+                    Some(attach) => attach(dialog),
+                    None => dialog,
+                };
+                let event = match dialog.save_file() {
+                    None => FileEvent::Cancelled,
+                    Some(path) => match write_atomic(&path, &bytes) {
+                        Ok(()) => FileEvent::Saved {
+                            name: file_name_of_path(&path),
+                            warnings: Vec::new(),
+                        },
+                        Err(error) => FileEvent::Failed(FileFailure::SaveCut { error }),
+                    },
+                };
+                busy.store(false, Ordering::Release);
+                send(&tx, &ctx, event);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let event = match download(&file_name, &bytes) {
+                Ok(url) => {
+                    if let Some(old) = self.last_url.replace(Some(url)) {
+                        let _ = web_sys::Url::revoke_object_url(&old);
+                    }
+                    FileEvent::Saved {
+                        name: file_name,
+                        warnings: Vec::new(),
+                    }
+                }
+                Err(()) => FileEvent::Failed(FileFailure::SaveCut {
+                    error: FileError::DiskWrite,
+                }),
+            };
+            self.busy.store(false, Ordering::Release);
+            send(&self.tx, ctx, event);
+        }
     }
 
     /// Writes the native `.ric` file to an existing `path` on the desktop,
@@ -515,34 +577,6 @@ impl Files {
         };
         self.busy.store(false, Ordering::Release);
         send(&self.tx, ctx, event);
-    }
-}
-
-/// Saves an SVG document: asks for a path on the desktop, downloads it in the
-/// browser. The dialog filter is `.svg`.
-pub fn save_svg(ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
-    let _ = ctx;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let filter_name = tr("applique.export_filter").to_owned();
-        std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new()
-                .add_filter(filter_name, &["svg"])
-                .set_file_name(&file_name);
-            if let Some(path) = dialog.save_file() {
-                let _ = write_atomic(&path, &bytes);
-            }
-        });
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        static LAST_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-        if let Ok(url) = download(&file_name, &bytes)
-            && let Ok(mut last) = LAST_URL.lock()
-            && let Some(old) = last.replace(url)
-        {
-            let _ = web_sys::Url::revoke_object_url(&old);
-        }
     }
 }
 
