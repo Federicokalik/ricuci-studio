@@ -11,11 +11,12 @@
 //!     fill with the same thread and the same stitch parameters, the new
 //!     shape becomes an `Add` contour of that fill (the first in sewing
 //!     order) and no object is added ([`AutoEffect::Merged`]);
-//!   - otherwise `auto_holes`: every fill under the new fill or satin that it
+//!   - otherwise `auto_holes`: every fill under the new fill, satin or text that it
 //!     overlaps (more than touching) gets the new id among its knockouts
 //!     ([`AutoEffect::Holes`]);
 //!   - otherwise a plain [`Command::AddObjects`] ([`AutoEffect::None`]).
-//!   - A running stitch never merges and never makes holes.
+//!   - A running stitch never merges and never makes holes; a text never
+//!     merges.
 //!   - The command is one step of Undo: a [`Command::Batch`] when it does more
 //!     than adding.
 //!   - **Bounded** (third round of the P6 review, R1): only the fills whose
@@ -209,15 +210,6 @@ fn automatic(
     cache: &mut StitchCache,
     budget: &mut Budget,
 ) -> Result<Found, Refused> {
-    let ObjectBody::Shape {
-        stitch,
-        contours,
-        knockouts,
-        ..
-    } = &object.body
-    else {
-        return Ok(Found::Nothing);
-    };
     if !doc.settings.auto_merge && !doc.settings.auto_holes {
         return Ok(Found::Nothing);
     }
@@ -253,7 +245,12 @@ fn automatic(
         Ok(found)
     };
     if doc.settings.auto_merge
-        && matches!(stitch, StitchSpec::Fill(_))
+        && let ObjectBody::Shape {
+            stitch: stitch @ StitchSpec::Fill(_),
+            contours,
+            knockouts,
+            ..
+        } = &object.body
         && contours.is_empty()
         && knockouts.is_empty()
         && object.thread.is_some()
