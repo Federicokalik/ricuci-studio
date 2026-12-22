@@ -310,6 +310,9 @@ pub struct RicuciApp {
     pub queue: crate::queue::QueueStore,
     /// Sends to a USB key or a folder, off the interface thread.
     pub sender: crate::send::Sender,
+    /// The division chosen on «Dividi su più telai» (ADR 0022): «Invia» and
+    /// the work sheet use its parts; `None` sends the design whole.
+    pub split: Option<ricuci_doc::split::SplitOptions>,
 }
 
 impl RicuciApp {
@@ -404,6 +407,7 @@ impl RicuciApp {
             machines: crate::machines::MachineStore::default(),
             queue: crate::queue::QueueStore::default(),
             sender: crate::send::Sender::new(),
+            split: None,
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
