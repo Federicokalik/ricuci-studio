@@ -504,6 +504,9 @@ prev_color = "Colore precedente"
 next_color = "Colore successivo"
 # Accessible name of the seek lane of the playhead.
 seek = "Sposta la riproduzione"
+# Accessible name of a strip of neighbouring blocks, each too narrow for a
+# button of its own; count is at least two.
+strip = "{count} oggetti vicini, troppo stretti da mostrare uno per uno"
 # Time tick below the lane; minutes is a whole number.
 tick = "{minutes}'"
 # Time tick with seconds: minutes and two-digit seconds.

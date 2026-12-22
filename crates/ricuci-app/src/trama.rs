@@ -9,14 +9,19 @@
 //!   stands before the end, the stitches after the playhead are drawn faded
 //!   ([`TramaState::playhead`] → `canvas::Scene::playhead`).
 //! - Estimated time at 700 stitches per minute.
+//! - A design can have more objects than the bar has points. Neighbouring
+//!   blocks narrower than [`NARROW_PT`] are one strip with their colours; a
+//!   click there selects the object under the pointer.
 
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, RichText, Role,
     Sense, Shape, Stroke, StrokeKind, Vec2, WidgetInfo,
 };
-use ricuci_doc::ObjectId;
+use ricuci_doc::{Object, ObjectId};
 
 use crate::editor::Editor;
 use crate::format;
@@ -35,6 +40,10 @@ const LANE_HEIGHT: f32 = 68.0;
 const BAR_TOP_PT: f32 = 16.0;
 /// Height of the lane bar, in points.
 const BAR_HEIGHT_PT: f32 = 34.0;
+/// Width under which neighbouring blocks share a strip, in points.
+const NARROW_PT: f32 = 1.0;
+/// Room of a group number above the bar, in points.
+const GROUP_LABEL_PT: f32 = 16.0;
 /// Time ticks below the bar: their fractions of the whole design.
 const TICK_FRACTIONS: [f32; 6] = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
 
@@ -53,9 +62,39 @@ pub struct TramaState {
     generation: Option<u64>,
     /// Number of instances of that generation.
     instances: usize,
+    /// The blocks of the document and the generation they were built for.
+    sewing: Option<(u64, Arc<Sewing>)>,
+}
+
+/// What the Trama shows of a document.
+#[derive(Debug)]
+struct Sewing {
+    blocks: Vec<TramaBlock>,
+    /// The first instance of each colour group.
+    starts: Vec<u32>,
+    /// The text of the header.
+    stats: String,
 }
 
 impl TramaState {
+    /// The blocks of the document of `editor`, built once per generation.
+    fn sewing(&mut self, editor: &Editor, mesh: &StitchMesh, total: u32) -> Arc<Sewing> {
+        let generation = editor.generation();
+        if let Some((built, sewing)) = &self.sewing
+            && *built == generation
+        {
+            return Arc::clone(sewing);
+        }
+        let blocks = build_blocks(editor, mesh, total);
+        let sewing = Arc::new(Sewing {
+            starts: group_starts(&blocks),
+            stats: stats_text(mesh, &blocks),
+            blocks,
+        });
+        self.sewing = Some((generation, Arc::clone(&sewing)));
+        sewing
+    }
+
     /// The instance index of the playhead for the renderer: instances from it
     /// on are drawn faded. `None` at the end (every stitch sewn).
     #[must_use]
@@ -188,11 +227,16 @@ struct TramaBlock {
 
 /// Builds the blocks of the Trama from the mesh spans and the document.
 fn build_blocks(editor: &Editor, mesh: &StitchMesh, total: u32) -> Vec<TramaBlock> {
-    let document = editor.document();
+    let objects: HashMap<ObjectId, &Object> = editor
+        .document()
+        .objects
+        .iter()
+        .map(|object| (object.id, object))
+        .collect();
     mesh.spans
         .iter()
         .map(|span| {
-            let object = document.object(span.id);
+            let object = objects.get(&span.id).copied();
             let name = object.map_or_else(String::new, |o| o.name.clone());
             let first = u32::try_from(span.first).unwrap_or(total).min(total);
             let count = u32::try_from(span.count).unwrap_or(0);
@@ -236,12 +280,7 @@ fn group_starts(blocks: &[TramaBlock]) -> Vec<u32> {
 }
 
 fn distinct_colors(blocks: &[TramaBlock]) -> usize {
-    let mut seen: Vec<[u8; 3]> = Vec::new();
-    for block in blocks {
-        if !seen.contains(&block.rgb) {
-            seen.push(block.rgb);
-        }
-    }
+    let seen: HashSet<[u8; 3]> = blocks.iter().map(|block| block.rgb).collect();
     seen.len()
 }
 
@@ -459,6 +498,128 @@ fn block_rect(bar: Rect, block: &TramaBlock, total: u32) -> Rect {
     Rect::from_min_size(Pos2::new(left, bar.top()), Vec2::new(width, bar.height()))
 }
 
+/// The blocks as the bar shows them: a range of one block has its own button,
+/// a longer one is a strip of neighbours narrower than [`NARROW_PT`].
+fn bar_items(blocks: &[TramaBlock], bar_width: f32, total: u32) -> Vec<Range<usize>> {
+    let narrow =
+        |block: &TramaBlock| block.count as f32 / total.max(1) as f32 * bar_width < NARROW_PT;
+    let mut items: Vec<Range<usize>> = Vec::new();
+    let mut open = false;
+    for (index, block) in blocks.iter().enumerate() {
+        let joins = narrow(block);
+        match items.last_mut() {
+            Some(last) if joins && open => last.end = index + 1,
+            _ => items.push(index..index + 1),
+        }
+        open = joins;
+    }
+    items
+}
+
+/// The block of `blocks` (in sewing order) with the instance at `x`.
+fn block_at(blocks: &[TramaBlock], bar: Rect, x: f32, total: u32) -> Option<usize> {
+    let fraction = f64::from((x - bar.left()) / bar.width().max(1.0));
+    let instance = instance_at_fraction(fraction, total);
+    let after = blocks.partition_point(|block| block.first <= instance);
+    // A block without stitches shares its place with the next one.
+    let found = blocks.get(..after)?.iter().rposition(|b| b.count > 0);
+    found.or_else(|| (!blocks.is_empty()).then_some(0))
+}
+
+/// The box of a strip.
+fn strip_rect(bar: Rect, strip: &[TramaBlock], total: u32) -> Rect {
+    match (strip.first(), strip.last()) {
+        (Some(first), Some(last)) => {
+            block_rect(bar, first, total).union(block_rect(bar, last, total))
+        }
+        _ => Rect::from_min_size(bar.min, Vec2::ZERO),
+    }
+}
+
+/// Draws a strip: one band for each run of pixels of the same colour, and the
+/// frame of each run of selected blocks.
+fn paint_strip(
+    painter: &egui::Painter,
+    bar: Rect,
+    rect: Rect,
+    strip: &[TramaBlock],
+    total: u32,
+    selected: &HashSet<ObjectId>,
+    palette: &Palette,
+) {
+    let pixel = 1.0 / painter.pixels_per_point().max(0.1);
+    let color = |rgb: [u8; 3]| Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let pixels = (rect.width() / pixel).ceil().max(1.0) as usize;
+    let mut band: Option<(f32, [u8; 3])> = None;
+    let fill = |from: f32, to: f32, rgb: [u8; 3]| {
+        let area = Rect::from_x_y_ranges(from..=to.min(rect.right()), rect.y_range());
+        painter.rect_filled(area, 0, color(rgb));
+    };
+    for step in 0..pixels {
+        let x = rect.left() + step as f32 * pixel;
+        let Some(block) =
+            block_at(strip, bar, x + pixel * 0.5, total).and_then(|index| strip.get(index))
+        else {
+            continue;
+        };
+        match band {
+            Some((_, rgb)) if rgb == block.rgb => {}
+            Some((from, rgb)) => {
+                fill(from, x, rgb);
+                band = Some((x, block.rgb));
+            }
+            None => band = Some((x, block.rgb)),
+        }
+    }
+    if let Some((from, rgb)) = band {
+        fill(from, rect.right(), rgb);
+    }
+
+    let mut frame: Option<Rect> = None;
+    let stroke = |frame: Rect| {
+        painter.rect_stroke(
+            frame,
+            CornerRadius::same(3),
+            Stroke::new(2.0, palette.acc),
+            StrokeKind::Inside,
+        );
+    };
+    for block in strip.iter().filter(|block| selected.contains(&block.id)) {
+        let area = block_rect(bar, block, total);
+        frame = match frame {
+            Some(open) if area.left() <= open.right() + pixel => Some(open.union(area)),
+            Some(open) => {
+                stroke(open);
+                Some(area)
+            }
+            None => Some(area),
+        };
+    }
+    if let Some(frame) = frame {
+        stroke(frame);
+    }
+}
+
+/// The block a click on a strip chooses: the one under the pointer, or from
+/// the keyboard the one after the only selected block, round the strip.
+fn strip_choice(
+    strip: &[TramaBlock],
+    bar: Rect,
+    pointer: Option<Pos2>,
+    total: u32,
+    selected: &HashSet<ObjectId>,
+) -> Option<ObjectId> {
+    let index = match pointer {
+        Some(pos) => block_at(strip, bar, pos.x, total)?,
+        None if selected.len() == 1 => strip
+            .iter()
+            .position(|block| selected.contains(&block.id))
+            .map_or(0, |index| (index + 1) % strip.len()),
+        None => 0,
+    };
+    strip.get(index).map(|block| block.id)
+}
+
 /// Draws the Trama into `ui` (the slot the panels give it) and handles its
 /// input: selection of an object, playhead, player.
 pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
@@ -470,11 +631,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
     let now = ui.input(|i| i.time);
     state.advance(now, total);
 
-    let blocks = build_blocks(editor, &mesh, total);
-    let starts = group_starts(&blocks);
-    let stats = stats_text(&mesh, &blocks);
+    let sewing = state.sewing(editor, &mesh, total);
+    let (blocks, starts) = (&sewing.blocks, &sewing.starts);
     let seconds = estimated_seconds(mesh.stats.stitches);
-    let selected: Vec<ObjectId> = editor.selection().to_vec();
+    let selected: HashSet<ObjectId> = editor.selection().iter().copied().collect();
 
     let mut play_clicked = false;
     let mut prev_clicked = false;
@@ -497,7 +657,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(stats.as_str())
+                            RichText::new(sewing.stats.as_str())
                                 .font(FontId::new(11.0, FontFamily::Monospace))
                                 .color(palette.ink2),
                         )
@@ -562,7 +722,43 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
                 ui.painter()
                     .rect_filled(bar, CornerRadius::same(6), palette.line);
 
-                for block in &blocks {
+                for item in bar_items(blocks, bar.width(), total) {
+                    let Some(strip) = blocks.get(item) else {
+                        continue;
+                    };
+                    let [block] = strip else {
+                        let rect = strip_rect(bar, strip, total);
+                        let Some(first) = strip.first() else {
+                            continue;
+                        };
+                        let response = ui.interact(
+                            rect,
+                            ui.make_persistent_id(("trama_strip", first.id.0)),
+                            Sense::click(),
+                        );
+                        let name =
+                            tr_args("trama.strip", &[("count", &format::count(strip.len()))]);
+                        response
+                            .widget_info(|| WidgetInfo::labeled(Role::Button, true, name.as_str()));
+                        let painter = ui.painter();
+                        paint_strip(painter, bar, rect, strip, total, &selected, &palette);
+                        if let Some(pos) = response.hover_pos()
+                            && let Some(under) = block_at(strip, bar, pos.x, total)
+                                .and_then(|index| strip.get(index))
+                        {
+                            painter.rect_filled(block_rect(bar, under, total), 0, palette.ink);
+                        }
+                        if response.clicked() {
+                            clicked_block = strip_choice(
+                                strip,
+                                bar,
+                                response.interact_pointer_pos(),
+                                total,
+                                &selected,
+                            );
+                        }
+                        continue;
+                    };
                     let rect = block_rect(bar, block, total);
                     if rect.width() <= 0.0 || rect.height() <= 0.0 {
                         continue;
@@ -598,15 +794,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
                         );
                     }
                     let fg = contrast_color(block.rgb);
-                    let galley = painter.layout_no_wrap(
-                        block.name.clone(),
-                        FontId::new(11.0, FontFamily::Proportional),
-                        fg,
-                    );
-                    if galley.size().x + 8.0 <= rect.width() {
-                        let pos =
-                            Pos2::new(rect.left() + 5.0, rect.center().y - galley.size().y * 0.5);
-                        painter.with_clip_rect(rect).galley(pos, galley, fg);
+                    // No name fits in less than the margins.
+                    if rect.width() > 8.0 {
+                        let galley = painter.layout_no_wrap(
+                            block.name.clone(),
+                            FontId::new(11.0, FontFamily::Proportional),
+                            fg,
+                        );
+                        if galley.size().x + 8.0 <= rect.width() {
+                            let pos = Pos2::new(
+                                rect.left() + 5.0,
+                                rect.center().y - galley.size().y * 0.5,
+                            );
+                            painter.with_clip_rect(rect).galley(pos, galley, fg);
+                        }
                     }
                     if response.clicked() {
                         clicked_block = Some(block.id);
@@ -614,9 +815,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
                 }
 
                 let painter = ui.painter();
-                // Group numbers above the bar.
+                // Group numbers above the bar. With more than fit one after
+                // the other, those that would cover the one before stay out.
+                let crowded = starts.len() as f32 * GROUP_LABEL_PT > bar.width();
+                let mut free_from = f32::NEG_INFINITY;
                 for (index, &start) in starts.iter().enumerate() {
                     let x = bar.left() + bar.width() * (start as f32 / total.max(1) as f32);
+                    if crowded && x < free_from {
+                        continue;
+                    }
+                    // A number of four digits is wider than one of two.
+                    let digits = (index + 1).to_string().len().max(2);
+                    free_from = x + GROUP_LABEL_PT + (digits - 2) as f32 * 6.0;
                     painter.text(
                         Pos2::new(x, bar.top() - 13.0),
                         Align2::LEFT_TOP,
@@ -691,12 +901,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut TramaState, editor: &mut Editor) {
     if prev_clicked {
         state.playing = false;
         state.playhead =
-            normalize_playhead(previous_color_target(&starts, state.playhead, total), total);
+            normalize_playhead(previous_color_target(starts, state.playhead, total), total);
     }
     if next_clicked {
         state.playing = false;
         state.playhead =
-            normalize_playhead(next_color_target(&starts, state.playhead, total), total);
+            normalize_playhead(next_color_target(starts, state.playhead, total), total);
     }
     if let Some(id) = clicked_block {
         editor.set_selection(vec![id]);
@@ -780,6 +990,45 @@ mod tests {
         assert_eq!(next_color_target(&starts, Some(15), total), Some(25));
         assert_eq!(next_color_target(&starts, Some(25), total), None);
         assert_eq!(next_color_target(&starts, None, total), None);
+    }
+
+    #[test]
+    fn neighbours_narrower_than_a_point_share_a_strip() {
+        let red = [200, 0, 0];
+        // 1000 instances on 100 points: ten for each point.
+        let blocks = [
+            block(0, 0, 400, red),
+            block(1, 400, 5, red),
+            block(2, 405, 5, red),
+            block(3, 410, 5, red),
+            block(4, 415, 200, red),
+            block(5, 615, 5, red),
+            block(6, 620, 380, red),
+        ];
+        let items = bar_items(&blocks, 100.0, 1000);
+        // A narrow block alone keeps its button.
+        assert_eq!(items, [0..1, 1..4, 4..5, 5..6, 6..7]);
+        // On a wider bar every block has its own.
+        assert_eq!(bar_items(&blocks, 1000.0, 1000).len(), blocks.len());
+    }
+
+    #[test]
+    fn a_click_on_a_strip_finds_the_block_under_the_pointer() {
+        let blocks: Vec<TramaBlock> = (0..500)
+            .map(|i| block(i, u32::try_from(i).unwrap() * 4, 4, [0, 0, 0]))
+            .collect();
+        let bar = Rect::from_min_size(Pos2::new(10.0, 0.0), Vec2::new(100.0, 30.0));
+        let none = HashSet::new();
+        let at = |x: f32| strip_choice(&blocks, bar, Some(Pos2::new(x, 5.0)), 2000, &none);
+        assert_eq!(at(10.0), Some(ObjectId(0)));
+        assert_eq!(at(60.1), Some(ObjectId(250)));
+        assert_eq!(at(110.0), Some(ObjectId(499)));
+
+        // From the keyboard: the first, then one after the other.
+        let next = |selected: &HashSet<ObjectId>| strip_choice(&blocks, bar, None, 2000, selected);
+        assert_eq!(next(&none), Some(ObjectId(0)));
+        assert_eq!(next(&HashSet::from([ObjectId(7)])), Some(ObjectId(8)));
+        assert_eq!(next(&HashSet::from([ObjectId(499)])), Some(ObjectId(0)));
     }
 
     #[test]
