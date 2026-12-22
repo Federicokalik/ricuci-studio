@@ -430,12 +430,15 @@ impl RicuciApp {
                 let mut editor =
                     Editor::from_document(opened.document, opened.file_name, opened.format);
                 editor.new_thread = threads::thread(0);
+                // The downloaded and local fonts of its texts first: the
+                // message counts their stitches too.
+                self.fonts_online.load_cached(&mut editor);
+                editor.refresh();
                 let stats = editor.mesh().stats;
                 let stitches = format::counted(stats.stitches, format::Counted::Stitches);
                 let colors = format::counted(stats.colors, format::Counted::Colors);
                 self.file_path = if native { path } else { None };
                 self.set_design(editor);
-                self.fonts_online.load_cached(&mut self.editor);
                 let text = tr_args(
                     "message.opened",
                     &[
