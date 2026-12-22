@@ -45,9 +45,17 @@ funzione di rete dell'app.
 4. **Licenze ammesse**: OFL-1.1, Apache-2.0, UFL-1.0, MIT, CC0-1.0,
    Unlicense. Gli altri font non si mostrano; ogni font mostra la sua licenza.
 5. **Sicurezza**:
-   - solo HTTPS, solo gli host della libreria, anche dopo i redirect (l'URL
-     finale si controlla); solo GET, niente cookie, User-Agent generico;
-   - timeout 30 s; tetto di 10 MiB, controllato mentre i dati arrivano
+   - solo HTTPS, solo gli host della libreria; **nessun reindirizzamento**:
+     ogni risposta 3xx è un errore (cambiato il 2026-12-22 dopo la review di
+     sicurezza della P7: prima si controllava solo l'URL finale, ma l'host
+     estraneo veniva comunque contattato); solo GET, niente cookie,
+     User-Agent generico, nessun `Referer` nel browser;
+   - l'indirizzo di un file viene sempre dall'elenco della libreria, mai da
+     un file: Google Fonts si ricostruisce dalla chiave al commit fissato,
+     Fontsource deve avere la forma esatta
+     `/fontsource/fonts/{chiave}@{versione}/{sottoinsieme}-{peso}-{stile}.ttf`
+     (`catalog::library_file`);
+   - una scadenza di 30 s dall'inizio all'ultimo byte; tetto di 10 MiB, controllato mentre i dati arrivano
      (download interrotto oltre il tetto), 16 MiB per l'elenco;
    - impronta controllata prima di leggere il font, quando la libreria la
      dà; poi i limiti dell'ADR 0019.
@@ -59,9 +67,16 @@ funzione di rete dell'app.
 7. **Font dal computer**: dialogo dei file (desktop e web), stessa cache e
    stessi controlli; la licenza è responsabilità dell'utente, la pagina lo
    dice.
-8. **Libreria HTTP**: `ehttp` 0.8 (MIT/Apache-2.0): sul desktop `ureq` con
-   `rustls` e `ring` (niente C oltre a quello che Rust già richiede), sul web
-   `fetch`; la funzione `streaming` per fermare un download oltre il tetto.
+8. **Client HTTP nostro** (cambiato il 2026-12-22: `ehttp` 0.8 segue i
+   reindirizzamenti e non si possono spegnere): sul desktop `ureq` 3.6
+   (MIT/Apache-2.0) con `max_redirects(0)`, solo HTTPS e una scadenza
+   globale, TLS con `rustls` e il provider `ring` (niente C oltre a quello
+   che Rust già richiede; `rustls` 0.23.49 lo segna come deprecato solo per
+   l'assenza dello scambio di chiavi post-quantistico, accettabile per file
+   di font pubblici: si rivede quando `aws-lc-rs` non chiederà CMake e un
+   assembler su Windows); sul web `fetch` di `web-sys` con
+   `redirect: "error"`, `referrerPolicy: "no-referrer"`, un
+   `AbortController` per la scadenza e il corpo letto a blocchi.
    Hash con `sha1` e `sha2` (MIT/Apache-2.0). Licenza nuova ammessa solo per
    `webpki-roots` (CDLA-Permissive-2.0, l'elenco dei certificati radice di
    Mozilla), come eccezione in `deny.toml`.
