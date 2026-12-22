@@ -32,12 +32,14 @@ use eframe::egui_wgpu::wgpu::{
 };
 use eframe::egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};
 
-use super::{GlassBackdrop, StitchResources};
+use super::{GlassBackdrop, StitchResources, fabric};
 
-/// Bytes of the glass uniform block: eight aligned `vec4` values.
-const GLASS_UNIFORM_BYTES: usize = 128;
+/// Bytes of the glass uniform block: nine aligned `vec4` values.
+const GLASS_UNIFORM_BYTES: usize = 144;
 /// Number of `f32` words in the glass uniform block.
-const GLASS_UNIFORM_WORDS: usize = 32;
+const GLASS_UNIFORM_WORDS: usize = 36;
+/// Number of `vec4` values in the glass uniform block.
+const GLASS_UNIFORM_VECS: usize = 9;
 /// Kernel radius of the Gaussian at half resolution: 6 half-resolution pixels,
 /// about 12 physical pixels at full resolution.
 const BLUR_RADIUS_HALF_PX: usize = 6;
@@ -49,15 +51,15 @@ const VERTICES_PER_INSTANCE: u32 = 12;
 /// covering triangle drawn with three vertices.
 const FULLSCREEN_VERTICES: u32 = 3;
 
-/// The eight `vec4` values of the glass uniform, matching `glass.wgsl`.
+/// The nine `vec4` values of the glass uniform, matching `glass.wgsl`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GlassUniforms {
     words: [f32; GLASS_UNIFORM_WORDS],
 }
 
 impl GlassUniforms {
-    /// Builds the block from eight `vec4` values; unused vectors are zero.
-    fn from_vecs(vectors: [[f32; 4]; 8]) -> Self {
+    /// Builds the block from nine `vec4` values; unused vectors are zero.
+    fn from_vecs(vectors: [[f32; 4]; GLASS_UNIFORM_VECS]) -> Self {
         let mut words = [0.0; GLASS_UNIFORM_WORDS];
         for (chunk, vector) in words.as_chunks_mut::<4>().0.iter_mut().zip(vectors) {
             *chunk = vector;
@@ -345,9 +347,13 @@ impl GlassRenderer {
             create_uniform_buffer(device, "ricuci_glass_backdrop", uniform_size)?;
         let blur_uniform = create_uniform_buffer(device, "ricuci_glass_blur", uniform_size)?;
 
+        let mut source = String::new();
+        source.push_str(include_str!("fabric.wgsl"));
+        source.push('\n');
+        source.push_str(include_str!("glass.wgsl"));
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("ricuci_glass"),
-            source: ShaderSource::Wgsl(Cow::Borrowed(include_str!("glass.wgsl"))),
+            source: ShaderSource::Wgsl(Cow::Owned(source)),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -591,6 +597,13 @@ impl GlassRenderer {
         }
 
         let screen_pt = [screen_px[0] as f32 / ppp, screen_px[1] as f32 / ppp];
+        let (fabric_id, fabric_mean) = backdrop.fabric.map_or((0.0, [0.0; 4]), |fabric| {
+            let mean = fabric::fabric_color(fabric);
+            (
+                fabric::fabric_id(fabric) as f32,
+                [mean[0], mean[1], mean[2], 1.0],
+            )
+        });
         let backdrop_uniforms = GlassUniforms::from_vecs([
             [
                 screen_pt[0],
@@ -614,7 +627,8 @@ impl GlassRenderer {
             srgb_normalized(backdrop.field),
             srgb_normalized(backdrop.line),
             srgb_normalized(backdrop.line2),
-            [0.0; 4],
+            [fabric_id, 0.0, 0.0, 0.0],
+            fabric_mean,
         ]);
         queue.write_buffer(&self.backdrop_uniform, 0, &backdrop_uniforms.to_bytes());
 
@@ -623,6 +637,7 @@ impl GlassRenderer {
             [1.0 / width as f32, 0.0, 0.0, 1.0 / height as f32],
             [w0, w1, w2, w3],
             [w4, w5, w6, 0.0],
+            [0.0; 4],
             [0.0; 4],
             [0.0; 4],
             [0.0; 4],
@@ -845,6 +860,7 @@ impl CallbackTrait for GlassCallback {
             [0.0; 4],
             [0.0; 4],
             [0.0; 4],
+            [0.0; 4],
         ]);
         glass.prepare_panel(device, queue, &self.key, uniforms, generation);
         Vec::new()
@@ -907,11 +923,12 @@ mod tests {
             [21.0, 22.0, 23.0, 24.0],
             [25.0, 26.0, 27.0, 28.0],
             [29.0, 30.0, 31.0, 32.0],
+            [33.0, 34.0, 35.0, 36.0],
         ]);
         let bytes = uniforms.to_bytes();
         assert_eq!(bytes.len(), GLASS_UNIFORM_BYTES);
         assert_eq!(&bytes[0..4], &1.0f32.to_le_bytes());
-        assert_eq!(&bytes[124..128], &32.0f32.to_le_bytes());
+        assert_eq!(&bytes[140..144], &36.0f32.to_le_bytes());
     }
 
     #[test]

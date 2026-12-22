@@ -358,9 +358,22 @@ pub fn show(
 
     {
         let painter = ui.painter_at(viewport);
-        paint(&painter, &state.camera, viewport, hoop_mm, &palette);
+        // The fabric shows in the Realistica view only: Punti and Contorni
+        // keep the plain field.
+        let fabric = if state.view == ViewMode::Realistic {
+            scene.fabric
+        } else {
+            None
+        };
+        if fabric.is_some() {
+            // The callback paints the fabric and, above it, the softer grid;
+            // the border, the frame and the centre marks stay above both.
+            paint_base(&painter, &state.camera, viewport, hoop_mm, &palette);
+        } else {
+            paint(&painter, &state.camera, viewport, hoop_mm, &palette);
+        }
 
-        if !mesh.instances.is_empty() || scene.glass {
+        if !mesh.instances.is_empty() || scene.glass || fabric.is_some() {
             let callback = StitchCallback::new(
                 editor.generation(),
                 Arc::clone(&mesh),
@@ -376,13 +389,23 @@ pub fn show(
                         field: palette.panel_solid,
                         line: palette.line,
                         line2: palette.line2,
+                        fabric,
                     }),
                     playhead: scene.playhead,
+                    fabric: fabric.map(|fabric| render::FabricLayer {
+                        fabric,
+                        hoop_mm: [hoop_mm[0] as f32, hoop_mm[1] as f32],
+                        line: palette.line,
+                        line2: palette.line2,
+                    }),
                 },
             );
             painter.add(egui::Shape::Callback(
                 eframe::egui_wgpu::Callback::new_paint_callback(viewport, callback),
             ));
+        }
+        if fabric.is_some() {
+            paint_frame_and_marks(&painter, &state.camera, viewport, hoop_mm, &palette);
         }
 
         if scene.density {
@@ -587,19 +610,50 @@ fn frame_counter(ctx: &egui::Context, stats: &FrameStats, viewport: Rect, p: &Pa
         });
 }
 
-/// Paints the stage, the field, the frame, the grid and the centre marks.
-fn paint(painter: &egui::Painter, camera: &Camera, viewport: Rect, hoop_mm: [f64; 2], p: &Palette) {
-    painter.rect_filled(viewport, 0, p.stage);
-
+/// Screen rectangle of the hoop field, in points.
+fn field_rect(camera: &Camera, viewport: Rect, hoop_mm: [f64; 2]) -> Rect {
     let hoop = hoop_rect(hoop_mm);
-    let field = Rect::from_two_pos(
+    Rect::from_two_pos(
         camera.to_screen(hoop.min.to_vec2(), viewport),
         camera.to_screen(hoop.max.to_vec2(), viewport),
-    );
-    painter.rect_filled(field, 0, p.panel_solid);
+    )
+}
 
+/// Paints the stage, the field, the frame, the grid and the centre marks.
+fn paint(painter: &egui::Painter, camera: &Camera, viewport: Rect, hoop_mm: [f64; 2], p: &Palette) {
+    paint_base(painter, camera, viewport, hoop_mm, p);
+
+    let hoop = hoop_rect(hoop_mm);
+    let field = field_rect(camera, viewport, hoop_mm);
     paint_grid(painter, camera, viewport, hoop, field, p);
 
+    paint_frame_and_marks(painter, camera, viewport, hoop_mm, p);
+}
+
+/// Paints the stage and the field, under the fabric and the stitches.
+fn paint_base(
+    painter: &egui::Painter,
+    camera: &Camera,
+    viewport: Rect,
+    hoop_mm: [f64; 2],
+    p: &Palette,
+) {
+    painter.rect_filled(viewport, 0, p.stage);
+
+    let field = field_rect(camera, viewport, hoop_mm);
+    painter.rect_filled(field, 0, p.panel_solid);
+}
+
+/// Paints the field border, the rounded frame and the centre marks, above the
+/// fabric and the stitches.
+fn paint_frame_and_marks(
+    painter: &egui::Painter,
+    camera: &Camera,
+    viewport: Rect,
+    hoop_mm: [f64; 2],
+    p: &Palette,
+) {
+    let field = field_rect(camera, viewport, hoop_mm);
     painter.rect_stroke(field, 0, Stroke::new(1.0, p.ink3), StrokeKind::Inside);
 
     let margin = FRAME_MM * camera.points_per_mm();
