@@ -828,23 +828,7 @@ pub fn work_sheet_pdf(input: &WorkSheetInput) -> Result<Vec<u8>, PrintError> {
 }
 
 fn today_local() -> String {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let date = js_sys::Date::new_0();
-        let day = date.get_date();
-        let month = date.get_month() + 1;
-        let year = date.get_full_year();
-        format!("{day:02}/{month:02}/{year:04}")
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let stamp = files::now_stamp();
-        if stamp.len() >= 8 && stamp.is_char_boundary(8) {
-            format!("{}/{}/{}", &stamp[6..8], &stamp[4..6], &stamp[0..4])
-        } else {
-            String::new()
-        }
-    }
+    crate::format::local_now().day_text()
 }
 
 fn work_sheet_file_name(document_name: &str) -> String {

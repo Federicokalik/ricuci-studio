@@ -107,6 +107,11 @@ miniz_oxide = "=0.9.1"
 # removable disks; `windows` and `objc2-core-foundation` are already in the
 # lockfile.
 sysinfo = { version = "=0.40.5", default-features = false, features = ["disk"] }
+# P8: the local day and time on the desktop (dates of the work sheet and of
+# the production queue), with daylight saving time and without spawning a
+# process. Native only; bundles the time zone database only on Windows.
+# (`chrono` is flagged unmaintained, RUSTSEC-2026-0543.)
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
 # Developer tooling (xtask only).
 cargo_metadata = "=0.23.1"

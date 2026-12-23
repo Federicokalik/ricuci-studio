@@ -9,10 +9,6 @@
 //! under a frame in release. Writes go through [`QueueStore`]: a failed save
 //! rolls the store back and shows the message.
 
-use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
-
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Modal,
     Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
@@ -20,10 +16,12 @@ use eframe::egui::{
 };
 use ricuci_doc::{Hoop, StitchCache};
 use ricuci_print::{Garment, PlacementOptions, placement_sheet, to_pdf};
+use std::collections::HashMap;
 
 use crate::app::RicuciApp;
 use crate::files;
 use crate::fonts;
+use crate::format::LocalNow;
 use crate::format::{self, Counted};
 use crate::i18n::{tr, tr_args};
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,16 +63,6 @@ fn color_name(index: usize) -> &'static str {
     }
 }
 
-/// Local date and time, for the header, the due dates and the now line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LocalNow {
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-}
-
 impl LocalNow {
     fn due_key(self) -> String {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
@@ -91,114 +79,6 @@ impl LocalNow {
     fn minutes_since_midnight(self) -> f64 {
         f64::from(self.hour) * 60.0 + f64::from(self.minute)
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn local_now() -> LocalNow {
-    let date = js_sys::Date::new_0();
-    LocalNow {
-        year: i32::try_from(date.get_full_year()).unwrap_or(0),
-        month: date.get_month().saturating_add(1),
-        day: date.get_date(),
-        hour: date.get_hours(),
-        minute: date.get_minutes(),
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn local_now() -> LocalNow {
-    let offset = local_offset_seconds();
-    let seconds = unix_seconds().saturating_add(i64::from(offset));
-    let days = seconds.div_euclid(86_400);
-    let time = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    LocalNow {
-        year,
-        month,
-        day,
-        hour: u32::try_from(time / 3_600).unwrap_or(0),
-        minute: u32::try_from((time % 3_600) / 60).unwrap_or(0),
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-        })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let z = days.saturating_add(719_468);
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (
-        i32::try_from(year).unwrap_or(0),
-        u32::try_from(month).unwrap_or(1),
-        u32::try_from(day).unwrap_or(1),
-    )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn local_offset_seconds() -> i32 {
-    static OFFSET: OnceLock<i32> = OnceLock::new();
-    *OFFSET.get_or_init(|| detect_offset_seconds().unwrap_or(0))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn detect_offset_seconds() -> Option<i32> {
-    use std::process::Command;
-    let output = if cfg!(target_os = "windows") {
-        Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "[DateTimeOffset]::Now.Offset.TotalSeconds",
-            ])
-            .output()
-            .ok()?
-    } else {
-        Command::new("date").arg("+%z").output().ok()?
-    };
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_offset(text.trim())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn parse_offset(text: &str) -> Option<i32> {
-    let text = text.trim();
-    if let Ok(seconds) = text.parse::<i32>()
-        && (-86_400..=86_400).contains(&seconds)
-    {
-        return Some(seconds);
-    }
-    let sign = match text.chars().next()? {
-        '+' => 1,
-        '-' => -1,
-        _ => return None,
-    };
-    let digits: String = text.chars().skip(1).filter(char::is_ascii_digit).collect();
-    let (hours, minutes) = match digits.len() {
-        2 => (digits.get(0..2)?.parse::<i32>().ok()?, 0),
-        4 => (
-            digits.get(0..2)?.parse::<i32>().ok()?,
-            digits.get(2..4)?.parse::<i32>().ok()?,
-        ),
-        _ => return None,
-    };
-    Some(sign * (hours * 3600 + minutes * 60))
 }
 
 /// A calendar day `YYYY-MM-DD` as `(year, month, day)`.
@@ -640,7 +520,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         }
     }
 
-    let now = local_now();
+    let now = crate::format::local_now();
     let loaded = app.queue.is_loaded();
     let mut new_order_clicked = false;
     let mut toggle_group = false;
