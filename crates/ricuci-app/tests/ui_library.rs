@@ -213,8 +213,10 @@ fn designs_tab_scans_a_temporary_folder_and_opens_a_design() {
     let mut harness = harness();
     harness.state_mut().machines = MachineStore::session(vec![machine()]);
     harness.state_mut().library = Library::in_folder(&data, &[folder]);
+    harness.state_mut().library.set_machines(&[machine()]);
     wait_scan(&mut harness);
     assert_eq!(harness.state().library.designs().len(), 1);
+    assert!(harness.state().library.designs()[0].fits_machines);
 
     open_library(&mut harness);
     click(&mut harness, tr("library.tab_designs"));
@@ -224,6 +226,9 @@ fn designs_tab_scans_a_temporary_folder_and_opens_a_design() {
         &[("name", "lobster"), ("format", "PES")],
     );
     click(&mut harness, &item_label);
+    click(&mut harness, tr("library.fits_machine"));
+    harness.get_by_label(&item_label);
+    click(&mut harness, tr("library.fits_machine"));
     harness.get_by_label(tr("library.detail_size"));
     harness.get_by_label(tr("library.detail_stitches"));
     harness.get_by_label("9302");

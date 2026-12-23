@@ -7,6 +7,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,9 @@ use ricuci_doc::{BlockKind, BlockPoint, Document, Object, ObjectBody, Thread, Ve
 use ricuci_formats::Format;
 use ricuci_threads::ImportError;
 
-use super::design::THUMB_SIDE;
+use super::design::{self, THUMB_SIDE};
 use super::*;
+use crate::machines::{MachineProfile, OwnedHoop, PreferredDestination};
 
 struct Temp {
     path: PathBuf,
@@ -285,6 +287,12 @@ fn scanning_reads_valid_files_skips_broken_and_leaves_the_users_files_intact() {
 
     let file_link_ok = make_file_link(&outside.join("nascosto.pes"), &root.join("collegato.pes"));
     let dir_link_ok = make_dir_link(&outside, &root.join("cartella-collegata"));
+    if !file_link_ok {
+        println!("symlinks not permitted on this system: file link test skipped");
+    }
+    if !dir_link_ok {
+        println!("directory symlinks not permitted on this system: folder link test skipped");
+    }
 
     let files = ["lobster.pes", "rotto.pes", "piccolo.ric"];
     let before: Vec<(Vec<u8>, std::time::SystemTime)> = files
@@ -441,5 +449,406 @@ fn unread_entries_of_the_index_are_kept_when_it_is_written_again() {
             .iter()
             .any(|entry| entry.get("futuro").and_then(serde_json::Value::as_bool) == Some(true)),
         "the unread entry was not written back"
+    );
+}
+
+fn machine_with_hoop(id: u64, name: &str, width: f64, height: f64) -> MachineProfile {
+    MachineProfile {
+        id,
+        name: name.into(),
+        preset: "brother".into(),
+        format: Format::Pes,
+        hoops: vec![OwnedHoop {
+            name: format!("{width}x{height}"),
+            width_mm: width,
+            height_mm: height,
+        }],
+        stitches_per_minute: 700.0,
+        destination: PreferredDestination::Usb,
+    }
+}
+
+fn index_entry_json(id: &str, path: Option<&str>) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "id": id,
+        "name": "disegno",
+        "file_name": "disegno.pes",
+        "folder": "",
+        "format": "pes",
+        "size_mm": [10.0, 20.0],
+        "stitches": 12,
+        "colors": [255],
+        "file_bytes": 100,
+        "modified": 1,
+        "fits_machines": false,
+    });
+    if let Some(path) = path {
+        value["path"] = serde_json::Value::String(path.to_owned());
+    }
+    value
+}
+
+#[test]
+fn browser_ids_do_not_restart_and_legacy_ids_are_counted() {
+    let a = design::unique_browser_id(b"stessi byte", 1.0, 1);
+    let b = design::unique_browser_id(b"stessi byte", 1.0, 2);
+    let c = design::unique_browser_id(b"stessi byte", 2.0, 1);
+    assert_ne!(a, b);
+    assert_ne!(a, c);
+    assert!(a.starts_with("b-"));
+    assert_eq!(a.len(), 66);
+    assert!(a[2..].bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_ne!(design::unique_browser_id(b"altri byte", 1.0, 1), a);
+
+    let entry = DesignEntry {
+        id: "b-12".into(),
+        name: "x".into(),
+        file_name: "x.pes".into(),
+        folder: String::new(),
+        path: None,
+        format: DesignFormat::Machine(Format::Pes),
+        size_mm: [1.0, 1.0],
+        stitches: 1,
+        colors: Vec::new(),
+        file_bytes: 1,
+        modified: 0,
+        fits_machines: false,
+        thumbnail: None,
+    };
+    let kept = vec![
+        serde_json::json!({"id": "b-40"}),
+        serde_json::json!({"nested": {"id": "b-7"}}),
+    ];
+    assert_eq!(design::max_legacy_id(&[entry], &kept), 40);
+
+    // No index save before the initial load answered; choices wait and merge.
+    assert!(!web_can_save(false, false, false, true));
+    assert!(web_can_save(true, false, false, true));
+    assert!(!web_can_save(true, false, true, true));
+    assert!(!web_can_save(true, true, false, true));
+    assert!(!web_can_save(true, false, false, false));
+    let loaded = DesignEntry {
+        id: "b-load".into(),
+        name: "caricato".into(),
+        file_name: "caricato.pes".into(),
+        folder: String::new(),
+        path: None,
+        format: DesignFormat::Machine(Format::Pes),
+        size_mm: [1.0, 1.0],
+        stitches: 1,
+        colors: Vec::new(),
+        file_bytes: 1,
+        modified: 0,
+        fits_machines: false,
+        thumbnail: None,
+    };
+    let pending = DesignEntry {
+        id: "b-pick".into(),
+        name: "scelto".into(),
+        ..loaded.clone()
+    };
+    let duplicate = DesignEntry {
+        id: "b-load".into(),
+        name: "doppione".into(),
+        ..loaded.clone()
+    };
+    let mut pending_added: PendingAdded = vec![
+        ("b-pick".into(), Arc::from(&[1u8][..]), None),
+        ("b-load".into(), Arc::from(&[2u8][..]), None),
+    ];
+    let ids: std::collections::HashSet<String> = ["b-pick", "b-load"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let merged = merge_pending_designs(
+        vec![loaded],
+        vec![pending.clone(), duplicate],
+        &ids,
+        &mut pending_added,
+    );
+    assert_eq!(
+        merged
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b-load", "b-pick"]
+    );
+    assert_eq!(pending_added.len(), 1);
+    assert_eq!(pending_added[0].0, "b-pick");
+}
+
+#[test]
+fn browser_pick_budget_and_byte_cache_are_bounded() {
+    assert!(pick_budget_allows(0, 0, 1));
+    assert!(pick_budget_allows(MAX_BROWSER_PICK_FILES - 1, 0, 1));
+    assert!(!pick_budget_allows(MAX_BROWSER_PICK_FILES, 0, 1));
+    assert!(pick_budget_allows(0, MAX_BROWSER_PICK_BYTES - 10, 10));
+    assert!(!pick_budget_allows(0, MAX_BROWSER_PICK_BYTES - 10, 11));
+    assert!(!pick_budget_allows(0, u64::MAX, 1));
+    assert!(!pick_budget_allows(0, 0, MAX_DESIGN_BYTES + 1));
+
+    let mut cache = ByteCache::new(8, 10);
+    cache.insert("a".into(), Arc::from(&[1u8; 4][..]));
+    cache.insert("b".into(), Arc::from(&[2u8; 4][..]));
+    assert!(cache.contains("a") && cache.contains("b"));
+    assert_eq!(cache.get("a").unwrap()[0], 1);
+    // «a» was used last: inserting «c» evicts «b».
+    cache.insert("c".into(), Arc::from(&[3u8; 4][..]));
+    assert!(cache.contains("a"));
+    assert!(!cache.contains("b"));
+    assert!(cache.contains("c"));
+    assert_eq!(cache.entries.len(), 2);
+    assert!(cache.get("b").is_none());
+    cache.remove("a");
+    assert!(!cache.contains("a"));
+
+    let mut by_entries = ByteCache::new(1024, 2);
+    by_entries.insert("a".into(), Arc::from(&[0u8; 1][..]));
+    by_entries.insert("b".into(), Arc::from(&[0u8; 1][..]));
+    by_entries.insert("c".into(), Arc::from(&[0u8; 1][..]));
+    assert!(!by_entries.contains("a"));
+    assert!(by_entries.contains("b") && by_entries.contains("c"));
+
+    let mut skipping = ByteCache::new(3, 5);
+    skipping.insert("grande".into(), Arc::from(&[0u8; 4][..]));
+    assert!(!skipping.contains("grande"));
+}
+
+#[test]
+fn links_and_cloud_attributes_are_not_read() {
+    let temp = Temp::new("nofollow");
+    let file = temp.path.join("buono.pes");
+    std::fs::write(&file, b"contenuto").unwrap();
+    assert_eq!(
+        super::fs::read_regular_bounded(&file, 1024).unwrap(),
+        b"contenuto"
+    );
+    let link = temp.path.join("collegato.pes");
+    if make_file_link(&file, &link) {
+        assert!(super::fs::open_regular_nofollow(&link).is_none());
+        assert!(super::fs::read_regular_bounded(&link, 1024).is_none());
+    } else {
+        println!("symlinks not permitted on this system: no-follow open test skipped");
+    }
+    // The cloud placeholder attributes skip the file without reading it.
+    assert!(super::fs::skips_cloud_attributes(0x0040_0000));
+    assert!(super::fs::skips_cloud_attributes(0x0004_0000));
+    assert!(super::fs::skips_cloud_attributes(0x0000_1000));
+    assert!(!super::fs::skips_cloud_attributes(0x0000_0080));
+    assert!(super::fs::is_reparse_point(0x0000_0400));
+    assert!(!super::fs::is_reparse_point(0));
+    #[cfg(windows)]
+    println!("cloud placeholder attributes cannot be set in the test: predicate tested directly");
+}
+
+#[test]
+fn scan_limits_mark_the_scan_incomplete() {
+    let temp = Temp::new("limits");
+    let root = temp.path.join("ricami");
+    std::fs::create_dir_all(&root).unwrap();
+    let lobster = corpus("lobster.pes");
+    for index in 0..5 {
+        std::fs::write(root.join(format!("file{index}.pes")), &lobster).unwrap();
+    }
+    let folders = vec![root.to_string_lossy().into_owned()];
+    let counters = super::scan::Counters::new(super::scan::Waker::default());
+    let entries = super::scan::scan_with_limits(
+        &folders,
+        None,
+        &counters,
+        &super::scan::Limits {
+            depth: 8,
+            files: 100,
+            folders: 100,
+            entries_per_folder: 3,
+        },
+    );
+    assert!(counters.truncated.load(Ordering::Relaxed));
+    assert_eq!(entries.len(), 3);
+
+    // Too many folders: only the root and one subfolder are visited.
+    let dirs = temp.path.join("cartelle");
+    for name in ["a", "b", "c"] {
+        let sub = dirs.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("file.pes"), &lobster).unwrap();
+    }
+    let counters = super::scan::Counters::new(super::scan::Waker::default());
+    let entries = super::scan::scan_with_limits(
+        &[dirs.to_string_lossy().into_owned()],
+        None,
+        &counters,
+        &super::scan::Limits {
+            depth: 8,
+            files: 100,
+            folders: 2,
+            entries_per_folder: 100,
+        },
+    );
+    assert!(counters.truncated.load(Ordering::Relaxed));
+    assert_eq!(entries.len(), 1);
+
+    // Depth limit.
+    let deep = temp.path.join("profondo");
+    std::fs::create_dir_all(deep.join("a").join("b")).unwrap();
+    std::fs::write(deep.join("a").join("b").join("file.pes"), &lobster).unwrap();
+    let counters = super::scan::Counters::new(super::scan::Waker::default());
+    let entries = super::scan::scan_with_limits(
+        &[deep.to_string_lossy().into_owned()],
+        None,
+        &counters,
+        &super::scan::Limits {
+            depth: 1,
+            files: 100,
+            folders: 100,
+            entries_per_folder: 100,
+        },
+    );
+    assert!(entries.is_empty());
+    let counters = super::scan::Counters::new(super::scan::Waker::default());
+    let entries = super::scan::scan_with_limits(
+        &[deep.to_string_lossy().into_owned()],
+        None,
+        &counters,
+        &super::scan::Limits {
+            depth: 2,
+            files: 100,
+            folders: 100,
+            entries_per_folder: 100,
+        },
+    );
+    assert_eq!(entries.len(), 1);
+}
+
+#[test]
+fn index_paths_must_stay_under_the_configured_folders() {
+    let temp = Temp::new("paths");
+    let root = temp.path.join("ricami");
+    let sibling = temp.path.join("ricami2");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    let allowed = root.join("buono.pes").to_string_lossy().into_owned();
+    let outside = sibling.join("fuori.pes").to_string_lossy().into_owned();
+    let mismatch = temp.path.join("altro.pes").to_string_lossy().into_owned();
+    let escaping = format!("{}/../fuori.pes", root.to_string_lossy().replace('\\', "/"));
+    let index = serde_json::json!({
+        "version": 1,
+        "entries": [
+            index_entry_json(&allowed, Some(&allowed)),
+            index_entry_json(&outside, Some(&outside)),
+            index_entry_json(&mismatch, Some(&allowed)),
+            index_entry_json(&escaping, Some(&escaping)),
+            index_entry_json("relativo.pes", None),
+        ]
+    });
+    let folders = vec![root.to_string_lossy().into_owned()];
+    let decoded = design::decode_index(&index.to_string(), Some(&folders)).unwrap();
+    assert_eq!(decoded.entries.len(), 1);
+    assert_eq!(decoded.entries[0].id, allowed);
+    assert_eq!(decoded.kept.len(), 4);
+    assert!(decoded.entries[0].thumbnail.is_none());
+
+    // Recheck before opening: a tampered path is not read.
+    let data = temp.path.join("data");
+    let mut library = Library::in_folder(&data, &folders);
+    wait_scan(&mut library);
+    library.designs = vec![DesignEntry {
+        id: outside.clone(),
+        name: "fuori".into(),
+        file_name: "fuori.pes".into(),
+        folder: root.to_string_lossy().into_owned(),
+        path: Some(outside.clone()),
+        format: DesignFormat::Machine(Format::Pes),
+        size_mm: [10.0, 10.0],
+        stitches: 1,
+        colors: Vec::new(),
+        file_bytes: 1,
+        modified: 0,
+        fits_machines: false,
+        thumbnail: None,
+    }];
+    assert!(library.design_path(&outside).is_none());
+    assert!(library.design_bytes(&outside).is_none());
+}
+
+#[test]
+fn duplicate_index_entries_are_kept_once_and_thumbnails_load_on_first_view() {
+    let temp = Temp::new("lazy");
+    let data = temp.path.join("data");
+    let root = temp.path.join("ricami");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("lobster.pes"), corpus("lobster.pes")).unwrap();
+    let folders = vec![root.to_string_lossy().into_owned()];
+    let mut library = Library::in_folder(&data, &folders);
+    wait_scan(&mut library);
+    assert_eq!(library.designs().len(), 1);
+    let id = library.designs()[0].id.clone();
+    assert!(library.designs()[0].thumbnail.is_some());
+    drop(library);
+
+    // At startup the index is read without reading any thumbnail file.
+    let mut restarted = Library::in_folder(&data, &folders);
+    assert_eq!(restarted.designs().len(), 1);
+    assert!(
+        restarted.designs()[0].thumbnail.is_none(),
+        "the thumbnail must not be read at startup"
+    );
+    let thumb = restarted.design_thumbnail(&id).unwrap();
+    assert_eq!(
+        (usize::from(thumb.width), usize::from(thumb.height)),
+        (THUMB_SIDE, THUMB_SIDE)
+    );
+    assert_eq!(thumb.rgba.len(), THUMB_SIDE * THUMB_SIDE * 4);
+    wait_scan(&mut restarted);
+
+    // Duplicate ids: only the first entry is valid, the second stays kept.
+    let allowed = root.join("a.pes").to_string_lossy().into_owned();
+    let index = serde_json::json!({
+        "version": 1,
+        "entries": [
+            index_entry_json(&allowed, Some(&allowed)),
+            index_entry_json(&allowed, Some(&allowed)),
+            index_entry_json(&allowed, Some(&allowed)),
+        ]
+    });
+    let decoded = design::decode_index(&index.to_string(), Some(&folders)).unwrap();
+    assert_eq!(decoded.entries.len(), 1);
+    assert_eq!(decoded.kept.len(), 2);
+}
+
+#[test]
+fn fits_machines_is_computed_in_the_scan_and_saved_in_the_index() {
+    let temp = Temp::new("fits");
+    let data = temp.path.join("data");
+    let root = temp.path.join("ricami");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("lobster.pes"), corpus("lobster.pes")).unwrap();
+    let folders = vec![root.to_string_lossy().into_owned()];
+    let mut library = Library::in_folder(&data, &folders);
+    library.set_machines(&[machine_with_hoop(1, "Grande", 500.0, 500.0)]);
+    wait_scan(&mut library);
+    let entry = library.designs().first().unwrap();
+    assert!(entry.fits_machines);
+    assert!(fits_hoop_mm([93.0, 111.0], 130.0, 180.0));
+    assert!(fits_hoop_mm([111.0, 93.0], 130.0, 180.0));
+    assert!(fits_hoop_mm([111.0, 95.0], 100.0, 130.0));
+    assert!(!fits_hoop_mm([111.0, 120.0], 100.0, 130.0));
+    assert!(!fits_hoop_mm([120.0, 120.0], 100.0, 130.0));
+    let index_path = data.join("libreria").join("index.json");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+    assert_eq!(
+        saved["entries"][0]["fits_machines"],
+        serde_json::json!(true)
+    );
+
+    library.set_machines(&[machine_with_hoop(1, "Piccola", 10.0, 10.0)]);
+    wait_scan(&mut library);
+    assert!(!library.designs()[0].fits_machines);
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+    assert_eq!(
+        saved["entries"][0]["fits_machines"],
+        serde_json::json!(false)
     );
 }

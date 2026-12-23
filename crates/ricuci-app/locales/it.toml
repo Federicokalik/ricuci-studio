@@ -1503,7 +1503,7 @@ add_folder = "Aggiungi una cartella"
 add_files = "Aggiungi file"
 refresh = "Aggiorna"
 scan_progress = "Scansione in corso: {scanned} file controllati, {found} disegni."
-scan_truncated = "Scansione fermata a {limit} file."
+scan_truncated = "Scansione incompleta: troppi file, cartelle o voci in una cartella."
 browser_note = "I file aggiunti restano copiati in questo browser."
 added_files = "Aggiunti"
 filter_format = "Formato"
@@ -1523,6 +1523,7 @@ machine_reduce = "da ridurre o dividere"
 remove_design = "Togli dalla libreria"
 convert = "Converti in altri formati"
 open = "Apri"
+open_failed = "Non riesco ad aprire questo disegno: non è nella cartella scelta."
 
 [history]
 # Saved versions and the version history page (P9, ADR 0028).
