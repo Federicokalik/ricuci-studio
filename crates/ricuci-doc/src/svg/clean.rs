@@ -559,8 +559,8 @@ fn without_properties(css: &str) -> Option<String> {
 fn skip_blank(css: &str, mut i: usize) -> Option<usize> {
     loop {
         let rest = &css[i..];
-        if rest.starts_with("/*") {
-            i += rest[2..].find("*/")? + 4;
+        if let Some(comment) = rest.strip_prefix("/*") {
+            i += comment.find("*/")? + 4;
         } else if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
             i += 1;
         } else {
