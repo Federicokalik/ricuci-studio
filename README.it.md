@@ -32,7 +32,7 @@
   <a href="ROADMAP.it.md">Roadmap</a>
 </p>
 
-> **Stato: 0.0.9-alpha.** Il programma funziona dall'inizio alla fine, ma è
+> **Stato: 0.0.10-alpha.** Il programma funziona dall'inizio alla fine, ma è
 > giovane: aspettati qualche spigolo e tieni una copia dei tuoi file.
 > L'interfaccia per ora è in italiano; inglese e altre lingue arrivano con la
 > fase P11.

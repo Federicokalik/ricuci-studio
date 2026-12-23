@@ -20,7 +20,7 @@ way changes come in is a little different from other projects.
 Open an issue with:
 
 - what you did, what you expected and what happened;
-- the version (`0.0.9-alpha`), the system (Windows, macOS, Linux or the
+- the version (`0.0.10-alpha`), the system (Windows, macOS, Linux or the
   browser) and, for the browser, its name and version;
 - a design file that shows the problem, if you can share it. Do not attach
   files you are not allowed to share.

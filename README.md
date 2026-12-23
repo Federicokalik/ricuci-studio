@@ -32,7 +32,7 @@
   <a href="ROADMAP.md">Roadmap</a>
 </p>
 
-> **Status: 0.0.9-alpha.** The program works end to end, but it is young:
+> **Status: 0.0.10-alpha.** The program works end to end, but it is young:
 > expect rough edges, and keep a copy of your files. The interface is in
 > Italian for now; English and other languages come in phase P11.
 

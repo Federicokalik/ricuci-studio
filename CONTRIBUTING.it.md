@@ -20,7 +20,7 @@ quindi le modifiche entrano in un modo un po' diverso dagli altri progetti.
 Apri una issue con:
 
 - che cosa hai fatto, che cosa ti aspettavi e che cosa è successo;
-- la versione (`0.0.9-alpha`), il sistema (Windows, macOS, Linux o il
+- la versione (`0.0.10-alpha`), il sistema (Windows, macOS, Linux o il
   browser) e, per il browser, nome e versione;
 - un file di ricamo che mostra il problema, se puoi condividerlo. Non allegare
   file che non hai il diritto di condividere.
