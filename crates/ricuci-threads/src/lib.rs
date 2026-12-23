@@ -11,7 +11,8 @@
 //! - colour science: sRGB → CIELAB (D65) with [`lab`], CIEDE2000 with
 //!   [`delta_e`], the quality of a match with [`Match::of`];
 //! - [`equivalents`]: the nearest threads of other catalogues;
-//!   [`nearest`]: the nearest colour in a set (for example the owned threads).
+//!   [`nearest`] and [`nearest_lab`]: the nearest colour in a set (for example
+//!   the owned threads).
 //!
 //! Rules (ADR 0004, ADR 0010, ADR 0026):
 //! - only `std`; no UI, no I/O; compiles for `wasm32-unknown-unknown`;
@@ -366,11 +367,18 @@ pub fn equivalents(rgb: u32, catalogs: &[&dyn CatalogView], per_catalog: usize) 
 /// first one on a tie. `None` when `candidates` is empty.
 #[must_use]
 pub fn nearest(rgb: u32, candidates: &[u32]) -> Option<(usize, f64)> {
-    let source = lab(rgb);
+    let candidates: Vec<Lab> = candidates.iter().map(|color| lab(*color)).collect();
+    nearest_lab(lab(rgb), &candidates)
+}
+
+/// As [`nearest`], for colours already in CIELAB: to look for many colours in
+/// the same set without converting it each time.
+#[must_use]
+pub fn nearest_lab(target: Lab, candidates: &[Lab]) -> Option<(usize, f64)> {
     candidates
         .iter()
         .enumerate()
-        .map(|(i, color)| (i, delta_e(source, lab(*color))))
+        .map(|(i, color)| (i, delta_e(target, *color)))
         .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
 }
 

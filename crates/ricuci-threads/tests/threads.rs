@@ -210,3 +210,18 @@ fn large_catalogue_lookup_measurement() {
     eprintln!("50 x 500 catalogue lookup: {:?}", start.elapsed());
     assert_eq!(found.len(), 50);
 }
+
+#[test]
+fn nearest_lab_agrees_with_nearest() {
+    let owned = [0x0000_00FF, 0x00F0_1010, 0x00F0_1010, 0x0011_2233];
+    let labs = owned.map(ricuci_threads::lab);
+    for rgb in [0, 0x00FF_0000, 0x0012_3456, 0x00FF_FFFF] {
+        assert_eq!(
+            ricuci_threads::nearest_lab(ricuci_threads::lab(rgb), &labs),
+            nearest(rgb, &owned)
+        );
+    }
+    let (first, _) = ricuci_threads::nearest_lab(labs[2], &labs).unwrap();
+    assert_eq!(first, 1, "the first one on a tie");
+    assert_eq!(ricuci_threads::nearest_lab(labs[0], &[]), None);
+}
