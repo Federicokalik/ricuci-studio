@@ -65,8 +65,10 @@ pub(super) fn open_regular_nofollow(path: &Path) -> Option<File> {
         target_os = "dragonfly"
     ))]
     const O_NOFOLLOW: i32 = 0x0100;
-    // Linux: the generic value; 32-bit ARM has its own (there 0o400000 is
-    // O_LARGEFILE). Elsewhere no flag: the checks after the open stay.
+    // Linux: the value depends on the architecture (as in the `libc`
+    // crate): 0x8000 on ARM, AArch64 and PowerPC, 0x20000 on x86, RISC-V,
+    // LoongArch, s390x, MIPS and SPARC. Elsewhere no flag: the checks after
+    // the open stay.
     #[cfg(all(
         not(any(
             target_os = "macos",
@@ -76,9 +78,14 @@ pub(super) fn open_regular_nofollow(path: &Path) -> Option<File> {
             target_os = "netbsd",
             target_os = "dragonfly"
         )),
-        target_arch = "arm"
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
     ))]
-    const O_NOFOLLOW: i32 = 0o100000;
+    const O_NOFOLLOW: i32 = 0x8000;
     #[cfg(all(
         not(any(
             target_os = "macos",
@@ -91,13 +98,17 @@ pub(super) fn open_regular_nofollow(path: &Path) -> Option<File> {
         any(
             target_arch = "x86",
             target_arch = "x86_64",
-            target_arch = "aarch64",
+            target_arch = "riscv32",
             target_arch = "riscv64",
             target_arch = "loongarch64",
-            target_arch = "s390x"
+            target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
         )
     ))]
-    const O_NOFOLLOW: i32 = 0o400000;
+    const O_NOFOLLOW: i32 = 0x2_0000;
     #[cfg(all(
         not(any(
             target_os = "macos",
@@ -109,12 +120,21 @@ pub(super) fn open_regular_nofollow(path: &Path) -> Option<File> {
         )),
         not(any(
             target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )),
+        not(any(
             target_arch = "x86",
             target_arch = "x86_64",
-            target_arch = "aarch64",
+            target_arch = "riscv32",
             target_arch = "riscv64",
             target_arch = "loongarch64",
-            target_arch = "s390x"
+            target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
         ))
     ))]
     const O_NOFOLLOW: i32 = 0;
