@@ -2,10 +2,9 @@
 
 # 02 — Interface
 
-Source: artifact «Ricuci Studio — v2» of 2026-12-13
-((mockup interno, non pubblicato)). A copy of the files is in the
-internal design mockup folder, read-only (internal design mockup, not published).
-The project brief is `Brief.dc.html` in the same folder (internal design mockup, not published).
+Source: the mockup «Ricuci Studio — v2» of 2026-12-13, internal and not
+published. In the maintainer's working copy its files are in `docs/ui/mockup/`,
+read-only, with the project brief (`docs/ui/mockup/Brief.dc.html`).
 
 The mockup is HTML. The app uses egui (ADR 0003): we take its structure, flows,
 texts and tokens, not its code.

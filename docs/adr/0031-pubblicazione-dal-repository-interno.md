@@ -42,11 +42,18 @@ I piani citano gli hash dei commit, quindi questa storia non si riscrive.
    - `docs/ui/` (mockup di design, comprese le pagine di Plus);
    - `.claude/`, `CLAUDE.md`, `.serena/`, `.task-spec.md` (configurazione e
      file di lavoro degli agenti);
-   - `samples/` (file salvati con PE-DESIGN);
+   - `samples/` (file salvati con PE-DESIGN) e i golden decodificati da quei
+     file (`crates/ricuci-formats/tests/golden/…/pe11*`): contengono i punti
+     di font, motivi e riempimenti programmabili di PE-DESIGN (ADR 0002);
    - `spec/` (spec comportamentali della stanza pulita).
 3. **Testo sostituito in ogni file di ogni commit**: i percorsi locali della
    stanza sporca diventano una descrizione («la cartella della stanza
-   sporca»). Il nome utente del computer diventa `<utente>`.
+   sporca»), il nome utente del computer diventa `<utente>`, il link al
+   mockup privato sparisce. Le regole, le parole vietate e gli indirizzi da
+   sostituire stanno in un file privato, `.claude/export.txt`: nessun file
+   pubblico li contiene, nemmeno scritti a pezzi. Senza quel file il comando
+   non parte. Il controllo della stanza pulita usa le stesse parole vietate
+   sul codice.
 4. **Messaggi e autori**:
    - dai messaggi si tolgono le righe che iniziano con `Co-Authored-By:` e
      `🤖 Generated with`;

@@ -64,6 +64,6 @@ fn golden_manifest_names_the_pinned_oracle() {
     );
     // Parsing one golden of each kind keeps the format readable.
     let dir = common::golden::golden_dir();
-    let _ = Golden::load(&dir.join("read").join("pe11").join("10-rect-fill.pes.txt"));
+    let _ = Golden::load(&dir.join("read").join("ts").join("lobster.pes.txt"));
     let _ = Golden::load(&dir.join("sources").join("ir-trims.txt"));
 }

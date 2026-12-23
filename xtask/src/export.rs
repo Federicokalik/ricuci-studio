@@ -23,8 +23,9 @@ use crate::run::{require, status};
 /// The `git filter-repo` the hashes are made with (ADR 0031, point 6).
 const FILTER_REPO_VERSION: &str = "a40bce548d2c";
 
-/// Paths removed from every commit (ADR 0031, point 2).
-const PRIVATE_PATHS: [&str; 11] = [
+/// Paths removed from every commit (ADR 0031, point 2). A path that ends
+/// with `*` is a prefix: every path that starts with it goes.
+const PRIVATE_PATHS: [&str; 15] = [
     "docs/plans/",
     "docs/ricerca/",
     "docs/ORCHESTRAZIONE.md",
@@ -36,51 +37,115 @@ const PRIVATE_PATHS: [&str; 11] = [
     "spec/",
     ".task-spec.md",
     ".serena/",
+    // Goldens decoded from the private samples (stitches of PE-DESIGN files).
+    "crates/ricuci-formats/tests/golden/read/pe11/",
+    "crates/ricuci-formats/tests/golden/read/write/pe11-*",
+    "crates/ricuci-formats/tests/golden/write/pe11-*",
+    "crates/ricuci-formats/tests/golden/normalize/pe11-*",
 ];
 
-// The private strings are written in pieces, so that this file passes its own
-// checks and the replacements leave it unchanged.
+/// The private configuration, in the internal repository only (ADR 0031,
+/// points 3 to 5). The words to hide cannot be written in public code.
+const CONFIG: &str = ".claude/export.txt";
 
-/// The user name of the coordinator's computer.
-const USER: &str = "<utente>";
-/// The local folder of the dirty room, below the home folder.
-const DIRTY_ROOM: &str = "<stanza sporca>";
+/// What [`CONFIG`] says.
+#[derive(Debug, Default, PartialEq)]
+struct Config {
+    /// Lowercase words that no object of the export may contain.
+    forbid: Vec<String>,
+    /// `(old, new)` addresses of authors, committers and taggers.
+    emails: Vec<(String, String)>,
+    /// Rules of `git filter-repo --replace-text`, in order.
+    replace: Vec<String>,
+}
 
-/// The personal address and its public replacement (ADR 0031, point 4).
-const PRIVATE_EMAIL: &str = "<indirizzo personale>";
-const PUBLIC_EMAIL: &str = "52151944+Federicokalik@users.noreply.github.com";
+impl Config {
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut config = Self::default();
+        for (number, line) in text.lines().enumerate() {
+            let line = line.trim_end();
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (kind, rest) = line
+                .split_once(' ')
+                .ok_or_else(|| format!("{CONFIG}:{}: no value", number + 1))?;
+            match kind {
+                "forbid" => config.forbid.push(rest.trim().to_ascii_lowercase()),
+                "email" => {
+                    let (old, new) = rest
+                        .split_once("==>")
+                        .ok_or_else(|| format!("{CONFIG}:{}: email without ==>", number + 1))?;
+                    config
+                        .emails
+                        .push((old.trim().to_owned(), new.trim().to_owned()));
+                }
+                "replace" => config.replace.push(rest.to_owned()),
+                other => return Err(format!("{CONFIG}:{}: unknown rule `{other}`", number + 1)),
+            }
+        }
+        if config.forbid.is_empty() || config.emails.is_empty() {
+            return Err(format!("{CONFIG}: no forbidden word or no address"));
+        }
+        Ok(config)
+    }
 
-/// Text replaced in every file of every commit, in this order (ADR 0031,
-/// point 3). Format of `git filter-repo --replace-text`.
-fn replacements() -> String {
-    let home = format!("C:\\Users\\{USER}\\{DIRTY_ROOM}");
-    let paths = [
-        (
-            format!("{home}\\re\\"),
-            "la cartella `re/` della stanza sporca",
-        ),
-        (
-            format!("{home}\\README.md"),
-            "il README della stanza sporca",
-        ),
-        (home.clone(), "la cartella della stanza sporca"),
-        (
-            format!("{DIRTY_ROOM}\\re\\"),
-            "la cartella `re/` della stanza sporca",
-        ),
-        (
-            format!("{DIRTY_ROOM}\\README.md"),
-            "il README della stanza sporca",
-        ),
-        (DIRTY_ROOM.to_owned(), "la cartella della stanza sporca"),
-    ];
-    // A path in backticks loses them, so that the text reads as prose.
-    let quoted = paths.iter().map(|(old, new)| (format!("`{old}`"), *new));
-    quoted
-        .chain(paths.iter().map(|(old, new)| (old.clone(), *new)))
-        .chain(std::iter::once((USER.to_owned(), "<utente>")))
-        .map(|(old, new)| format!("literal:{old}==>{new}\n"))
-        .collect()
+    fn load(root: &Path) -> Result<Self, String> {
+        let path = root.join(CONFIG);
+        let text = std::fs::read_to_string(&path).map_err(|err| {
+            format!(
+                "cannot read {}: {err}. The export runs only in the maintainer's \
+                 working copy (ADR 0031)",
+                path.display()
+            )
+        })?;
+        Self::parse(&text)
+    }
+
+    /// The `--email-callback` of filter-repo.
+    fn email_callback(&self) -> String {
+        let mut body = String::new();
+        for (old, new) in &self.emails {
+            body.push_str(&format!(
+                "if email.lower() == {}:\n    return {}\n",
+                py_bytes(&old.to_ascii_lowercase()),
+                py_bytes(new)
+            ));
+        }
+        body.push_str("return email\n");
+        body
+    }
+
+    /// Lowercase addresses that must not survive.
+    fn private_emails(&self) -> Vec<String> {
+        self.emails
+            .iter()
+            .map(|(old, _)| old.to_ascii_lowercase())
+            .collect()
+    }
+}
+
+/// The forbidden words of the private configuration, lowercase; none in the
+/// public repository, which has no configuration.
+pub fn private_words(root: &Path) -> Vec<String> {
+    Config::load(root).map(|c| c.forbid).unwrap_or_default()
+}
+
+/// A Python bytes literal of `text`, for the callbacks.
+fn py_bytes(text: &str) -> String {
+    let mut out = String::from("b'");
+    for byte in text.bytes() {
+        match byte {
+            b'\\' | b'\'' => {
+                out.push('\\');
+                out.push(char::from(byte));
+            }
+            0x20..=0x7e => out.push(char::from(byte)),
+            _ => out.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Body of the `--message-callback`: drops the co-author and tool trailers,
@@ -93,22 +158,6 @@ kept = [l for l in message.split(b'\\n')
 out = re.sub(rb'\\n{3,}', b'\\n\\n', b'\\n'.join(kept)).rstrip()
 return out + b'\\n'
 ";
-
-/// Strings that no object of the export may contain, compared without case
-/// (ADR 0031, point 5).
-fn forbidden() -> Vec<String> {
-    [
-        USER.to_owned(),
-        "<nome breve>".to_owned(),
-        PRIVATE_EMAIL.to_owned(),
-        DIRTY_ROOM.to_owned(),
-        DIRTY_ROOM.replace('\\', "/"),
-        DIRTY_ROOM.replace('\\', "\\\\"),
-    ]
-    .into_iter()
-    .map(|word| word.to_ascii_lowercase())
-    .collect()
-}
 
 /// `cargo xtask export <dir>`.
 ///
@@ -123,6 +172,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         _ => return Err("usage: cargo xtask export <dir> [--branch <name>]".into()),
     };
     let dest = PathBuf::from(dest);
+    let config = Config::load(root)?;
     check_filter_repo()?;
 
     let next = sibling(&dest, "next")?;
@@ -138,8 +188,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     }
 
     clone(root, &next, branch)?;
-    rewrite(&next)?;
-    verify(&next)?;
+    rewrite(&next, &config)?;
+    verify(&next, &config)?;
     let head = git_out(&next, &["rev-parse", "HEAD"])?;
     println!("export: {} at {}", next.display(), head.trim());
 
@@ -222,32 +272,55 @@ fn clone(root: &Path, next: &Path, branch: &str) -> Result<(), String> {
         .map_err(|err| format!("cannot mark {}: {err}", next.display()))
 }
 
-fn rewrite(next: &Path) -> Result<(), String> {
+fn rewrite(next: &Path, config: &Config) -> Result<(), String> {
     let rules = next.join(".git").join("ricuci-export-replace.txt");
-    std::fs::write(&rules, replacements())
+    let text: String = config.replace.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(&rules, text)
         .map_err(|err| format!("cannot write {}: {err}", rules.display()))?;
     let mut command = Command::new("git");
     command.args(["filter-repo", "--quiet", "--invert-paths"]);
     for path in PRIVATE_PATHS {
-        command.args(["--path", path]);
+        if path.ends_with('*') {
+            command.args(["--path-glob", path]);
+        } else {
+            command.args(["--path", path]);
+        }
     }
     command
         .arg("--replace-text")
         .arg(&rules)
         .args(["--message-callback", MESSAGE_CALLBACK])
         .arg("--email-callback")
-        .arg(format!(
-            "return b'{PUBLIC_EMAIL}' if email.lower() == b'{PRIVATE_EMAIL}' else email"
-        ));
-    status(command, next)?;
+        .arg(config.email_callback());
+    let result = status(command, next);
+    // The rules and the commit map hold private text: they leave the clone.
+    let _ = std::fs::remove_file(&rules);
+    let _ = std::fs::remove_dir_all(next.join(".git").join("filter-repo"));
+    result?;
     // filter-repo prunes the old objects; this makes sure no copy is left.
     let mut command = Command::new("git");
     command.args(["gc", "--quiet", "--prune=now"]);
     status(command, next)
 }
 
+/// Whether `name` is under one of [`PRIVATE_PATHS`].
+fn is_private(name: &str) -> Option<&'static str> {
+    PRIVATE_PATHS.iter().copied().find(|p| {
+        if let Some(prefix) = p.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else if p.ends_with('/') {
+            name.starts_with(p)
+        } else {
+            name == *p
+                || name
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    })
+}
+
 /// The checks of ADR 0031, point 5, on every object of the export.
-fn verify(next: &Path) -> Result<(), String> {
+fn verify(next: &Path, config: &Config) -> Result<(), String> {
     let messages = git_out(next, &["log", "--all", "--format=%B"])?;
     if messages.to_ascii_lowercase().contains("co-authored-by:") {
         return Err("a commit message still has a Co-Authored-By line".into());
@@ -262,10 +335,7 @@ fn verify(next: &Path) -> Result<(), String> {
 
     let names = git_out(next, &["log", "--all", "--name-only", "--format="])?;
     for name in names.lines().filter(|l| !l.is_empty()) {
-        if let Some(private) = PRIVATE_PATHS
-            .iter()
-            .find(|p| name == p.trim_end_matches('/') || name.starts_with(*p))
-        {
+        if let Some(private) = is_private(name) {
             return Err(format!(
                 "private path {private} still in the history: {name}"
             ));
@@ -273,22 +343,27 @@ fn verify(next: &Path) -> Result<(), String> {
     }
 
     let people = git_out(next, &["log", "--all", "--format=%an <%ae>%n%cn <%ce>"])?;
+    let private = config.private_emails();
     for person in people.lines().filter(|l| !l.is_empty()) {
-        if person.to_ascii_lowercase().contains(PRIVATE_EMAIL) {
-            return Err(format!("private address in the history: {person}"));
+        let lower = person.to_ascii_lowercase();
+        if private.iter().any(|email| lower.contains(email.as_str())) {
+            return Err("a private address is still in the history".into());
         }
     }
 
-    let found = scan_objects(next)?;
+    let found = scan_objects(next, &config.forbid)?;
     if let Some((id, word)) = found {
-        return Err(format!("object {id} contains `{word}`"));
+        // The word itself is private: only its position in the list is shown.
+        let index = config.forbid.iter().position(|w| *w == word).unwrap_or(0) + 1;
+        return Err(format!(
+            "object {id} contains forbidden word {index} of {CONFIG}"
+        ));
     }
     Ok(())
 }
 
 /// The first object that contains a forbidden string, with the string.
-fn scan_objects(next: &Path) -> Result<Option<(String, String)>, String> {
-    let forbidden = forbidden();
+fn scan_objects(next: &Path, forbidden: &[String]) -> Result<Option<(String, String)>, String> {
     let mut child = Command::new("git")
         .args(["cat-file", "--batch-all-objects", "--batch"])
         .current_dir(next)
@@ -394,32 +469,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_forbidden_words_without_case() {
-        let mut body = format!("Path C:\\Users\\{}\\x", USER.to_ascii_uppercase()).into_bytes();
-        body.make_ascii_lowercase();
-        assert!(forbidden().iter().any(|w| contains(&body, w.as_bytes())));
-        assert!(!contains(b"nothing here", USER.as_bytes()));
+    fn finds_words_inside_bytes() {
+        assert!(contains(b"a path c:\\users\\someone\\x", b"someone"));
+        assert!(!contains(b"nothing here", b"someone"));
     }
 
     #[test]
-    fn replacements_put_the_longest_path_first() {
-        let rules = replacements();
-        let first = rules.lines().next().expect("a rule");
-        assert!(first.starts_with("literal:`C:"), "{first}");
-        assert!(
-            rules
-                .lines()
-                .last()
-                .expect("a rule")
-                .ends_with("==><utente>")
+    fn the_config_reads_its_rules() {
+        let text = "# comment\n\nforbid SomeOne\nemail A@Example.org==>b@example.org\nreplace literal:x==>y\n";
+        let config = Config::parse(text).expect("config");
+        assert_eq!(config.forbid, ["someone"]);
+        assert_eq!(
+            config.emails,
+            [("A@Example.org".to_owned(), "b@example.org".to_owned())]
         );
-        assert!(!rules.contains(".md==>la cartella"));
+        assert_eq!(config.replace, ["literal:x==>y"]);
+        assert!(config.email_callback().contains("b'a@example.org'"));
+        assert!(Config::parse("forbid x\n").is_err());
+        assert!(Config::parse("forbid x\nemail a==>b\nwhat y\n").is_err());
     }
 
     #[test]
-    fn private_paths_cover_the_internal_files() {
-        for path in ["CLAUDE.md", ".claude/", "docs/plans/", "samples/", "spec/"] {
-            assert!(PRIVATE_PATHS.contains(&path), "{path}");
+    fn python_bytes_are_escaped() {
+        assert_eq!(py_bytes("a'b\\c"), "b'a\\'b\\\\c'");
+        assert_eq!(py_bytes("è"), "b'\\xc3\\xa8'");
+    }
+
+    #[test]
+    fn private_paths_cover_the_internal_files_and_goldens() {
+        for path in [
+            "CLAUDE.md",
+            ".claude/export.txt",
+            "docs/plans/A1-alpha.md",
+            "samples/pe11/x.pes",
+            "spec/x.md",
+            "crates/ricuci-formats/tests/golden/write/pe11-10-rect-fill.pes.dst",
+            "crates/ricuci-formats/tests/golden/read/pe11/10-rect-fill.pes.txt",
+        ] {
+            assert!(is_private(path).is_some(), "{path}");
+        }
+        for path in [
+            "README.md",
+            "crates/ricuci-formats/tests/golden/write/ts-lobster.pes.dst",
+            "docs/ROADMAP.mdx",
+        ] {
+            assert!(is_private(path).is_none(), "{path}");
         }
     }
 
@@ -427,5 +521,17 @@ mod tests {
     fn sibling_adds_a_suffix() {
         let next = sibling(Path::new("C:/dev/public"), "next").expect("name");
         assert_eq!(next, Path::new("C:/dev/public.next"));
+    }
+
+    #[test]
+    fn this_file_holds_no_private_word() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let Ok(config) = Config::load(&root) else {
+            return; // The public repository has no private configuration.
+        };
+        let text = include_str!("export.rs").to_ascii_lowercase();
+        for word in &config.forbid {
+            assert!(!text.contains(word.as_str()), "forbidden word in export.rs");
+        }
     }
 }

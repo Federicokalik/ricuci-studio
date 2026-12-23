@@ -55,8 +55,6 @@ fn markers() -> Vec<(String, bool)> {
         (format!("{}{}", "undefined", 8), false),
         (format!("{}{}", "Ghi", "dra"), false),
         (format!("{}{}", "decomp", "iled"), false),
-        
-        
         (format!("{}{}", "investigation", ".cany"), false),
     ]
 }
@@ -87,6 +85,10 @@ fn content_violations(text: &str) -> Vec<(usize, String)> {
 /// Every violation in the repository at `root`.
 fn scan(root: &Path) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
+    // Private words (user name, local paths of the dirty room) come from the
+    // private configuration of the export (ADR 0031), which only the internal
+    // repository has.
+    let private = crate::export::private_words(root);
     for file in repo_files(root)? {
         if let Some(reason) = path_violation(&file) {
             out.push(format!("{file}: {reason}"));
@@ -101,6 +103,13 @@ fn scan(root: &Path) -> Result<Vec<String>, String> {
         };
         for (line, marker) in content_violations(&text) {
             out.push(format!("{file}:{line}: marker `{marker}`"));
+        }
+        let lower = text.to_ascii_lowercase();
+        if let Some(index) = private.iter().position(|w| lower.contains(w.as_str())) {
+            out.push(format!(
+                "{file}: private word {} of .claude/export.txt",
+                index + 1
+            ));
         }
     }
     Ok(out)
