@@ -325,12 +325,15 @@ impl<'a> Importer<'a> {
                         .total_cmp(&ricuci_geom::signed_area(&a.1).abs())
                 });
                 let mut roles = Vec::with_capacity(rings.len());
+                let mut parents = Vec::with_capacity(rings.len());
                 for i in 0..rings.len() {
                     let mut winding = 0i32;
                     let mut depth = 0usize;
+                    let mut parent = None;
                     for j in 0..i {
                         self.charge(rings[j].1.len())?;
                         if contains(&rings[j].1, rings[i].1[0]) {
+                            parent = Some(j);
                             depth += 1;
                             winding += if ricuci_geom::signed_area(&rings[j].1) > 0.0 {
                                 1
@@ -354,22 +357,39 @@ impl<'a> Importer<'a> {
                         (true, false) => Some(ContourRole::Cut),
                         _ => None,
                     });
+                    parents.push(parent);
                 }
-                let (main, _) = rings.remove(0);
-                let contours = rings
-                    .into_iter()
-                    .zip(roles.into_iter().skip(1))
-                    .filter_map(|((shape, _), role)| role.map(|role| Contour { shape, role }))
-                    .collect();
+                // Add contours are united before cuts in the document model.
+                // An island inside a cut therefore needs its own fill object.
+                let mut groups: Vec<(Shape, Vec<Contour>)> = Vec::new();
+                let mut owners: Vec<usize> = Vec::with_capacity(rings.len());
+                for (i, ((shape, _), role)) in rings.into_iter().zip(roles).enumerate() {
+                    let parent = parents[i];
+                    let owner = parent.map_or(0, |p| owners[p]);
+                    let owner = match role {
+                        Some(ContourRole::Add) if groups.is_empty() || parent.is_some() => {
+                            groups.push((shape, Vec::new()));
+                            groups.len() - 1
+                        }
+                        Some(role) => {
+                            groups[owner].1.push(Contour { shape, role });
+                            owner
+                        }
+                        None => owner,
+                    };
+                    owners.push(owner);
+                }
                 let rgb = self.paint(fill.paint());
-                self.push(
-                    path.id(),
-                    main,
-                    StitchSpec::Fill(FillParams::default()),
-                    contours,
-                    rgb,
-                    true,
-                );
+                for (main, contours) in groups {
+                    self.push(
+                        path.id(),
+                        main,
+                        StitchSpec::Fill(FillParams::default()),
+                        contours,
+                        rgb,
+                        true,
+                    );
+                }
             }
         }
         if let Some(stroke) = path.stroke() {

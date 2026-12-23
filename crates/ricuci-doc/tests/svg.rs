@@ -119,13 +119,35 @@ fn curves_and_nonzero_islands_are_preserved() {
     let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
     match &result.objects[0].body {
         ObjectBody::Shape { contours, .. } => {
-            assert_eq!(contours.len(), 2);
+            assert_eq!(contours.len(), 1);
             assert_eq!(contours[0].role, ricuci_doc::ContourRole::Cut);
-            assert_eq!(contours[1].role, ricuci_doc::ContourRole::Add);
         }
         _ => panic!("expected fill"),
     }
     match &result.objects[1].body {
+        ObjectBody::Shape {
+            stitch: StitchSpec::Fill(_),
+            contours,
+            ..
+        } => assert!(contours.is_empty()),
+        _ => panic!("expected island fill"),
+    }
+    let center = ricuci_geom::Vec2::new(0.0, 0.0);
+    assert!(
+        !result.objects[0]
+            .coverage()
+            .unwrap()
+            .unwrap()
+            .contains(center)
+    );
+    assert!(
+        result.objects[1]
+            .coverage()
+            .unwrap()
+            .unwrap()
+            .contains(center)
+    );
+    match &result.objects[2].body {
         ObjectBody::Shape { shape, .. } => assert!(
             shape
                 .nodes
