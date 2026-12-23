@@ -65,15 +65,59 @@ pub(super) fn open_regular_nofollow(path: &Path) -> Option<File> {
         target_os = "dragonfly"
     ))]
     const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
+    // Linux: the generic value; 32-bit ARM has its own (there 0o400000 is
+    // O_LARGEFILE). Elsewhere no flag: the checks after the open stay.
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        target_arch = "arm"
+    ))]
+    const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        )
+    ))]
     const O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        not(any(
+            target_arch = "arm",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        ))
+    ))]
+    const O_NOFOLLOW: i32 = 0;
 
     let file = std::fs::OpenOptions::new()
         .read(true)
