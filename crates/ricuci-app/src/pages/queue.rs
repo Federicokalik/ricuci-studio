@@ -2087,13 +2087,21 @@ fn dialog_contents(
                         .selectable(false),
                     );
                     ui.add_space(8.0);
-                    let body = tr_args(
-                        "queue.confirm_delete_order_body",
-                        &[
-                            ("client", &short(&order.client)),
-                            ("n", &format::count(count)),
-                        ],
-                    );
+                    let client = short(&order.client);
+                    let body = match count {
+                        0 => tr_args(
+                            "queue.confirm_delete_order_body_none",
+                            &[("client", &client)],
+                        ),
+                        1 => tr_args(
+                            "queue.confirm_delete_order_body_one",
+                            &[("client", &client)],
+                        ),
+                        _ => tr_args(
+                            "queue.confirm_delete_order_body",
+                            &[("client", &client), ("n", &format::count(count))],
+                        ),
+                    };
                     ui.add(
                         egui::Label::new(
                             RichText::new(body)
