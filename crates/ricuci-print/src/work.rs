@@ -354,7 +354,7 @@ fn part(
     thumbnail(
         &mut flow.items,
         &part.design,
-        &input.block_colors,
+        &part.block_colors,
         [MARGIN, top],
         PART_THUMB,
     )?;

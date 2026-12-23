@@ -187,6 +187,24 @@ fn tenths(mm: f64) -> u32 {
     }
 }
 
+/// The box the hoop for writing must hold, 0.1 mm: the design, or with a
+/// division the hoop it was divided for (every part fits it, turned parts
+/// included), so the automatic choice takes that hoop and not «none fits».
+pub(super) fn sending_extents(app: &RicuciApp) -> ricuci_doc::Extents {
+    match &app.split {
+        Some(options) => {
+            let [width, height] = options.hoop_mm;
+            ricuci_doc::Extents {
+                min_x: -width * 5.0,
+                max_x: width * 5.0,
+                min_y: -height * 5.0,
+                max_y: height * 5.0,
+            }
+        }
+        None => app.editor().output().design.extents(),
+    }
+}
+
 /// The hoop used for writing: the chosen one, or the smallest owned hoop in
 /// which the design fits (turned included), otherwise the largest owned one.
 /// The bool is `true` when the automatic choice found a hoop that fits.
@@ -660,6 +678,7 @@ fn build_sheet(
             .iter()
             .zip(part_instructions)
             .map(|(design, instruction)| PartSection {
+                block_colors: block_colors(design),
                 design: design.clone(),
                 instruction: instruction.clone(),
             })

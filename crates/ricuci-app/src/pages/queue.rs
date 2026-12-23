@@ -1194,27 +1194,37 @@ fn center_contents(
     let due_sub = if schedule.due_today == 0 {
         tr("queue.kpi_due_zero").to_owned()
     } else {
-        tr_args(
-            "queue.kpi_due_some",
-            &[("n", &format::count(schedule.due_today))],
-        )
+        let n = format::count(schedule.due_today);
+        if schedule.due_today == 1 {
+            tr_args("queue.kpi_due_one", &[("n", &n)])
+        } else {
+            tr_args("queue.kpi_due_some", &[("n", &n)])
+        }
     };
     let kpis = [
         (
             tr("queue.kpi_left"),
             format::count(usize::try_from(schedule.pieces_left).unwrap_or(0)),
-            tr_args(
-                "queue.kpi_left_sub",
-                &[("n", &format::count(schedule.order_count))],
-            ),
+            if schedule.order_count == 1 {
+                tr_args("queue.kpi_left_sub_one", &[("n", "1")])
+            } else {
+                tr_args(
+                    "queue.kpi_left_sub",
+                    &[("n", &format::count(schedule.order_count))],
+                )
+            },
         ),
         (
             tr("queue.kpi_hours"),
             format::number(schedule.total_minutes / 60.0, 1),
-            tr_args(
-                "queue.kpi_hours_sub",
-                &[("n", &format::count(schedule.machine_count))],
-            ),
+            if schedule.machine_count == 1 {
+                tr_args("queue.kpi_hours_sub_one", &[("n", "1")])
+            } else {
+                tr_args(
+                    "queue.kpi_hours_sub",
+                    &[("n", &format::count(schedule.machine_count))],
+                )
+            },
         ),
         (
             tr("queue.kpi_changes"),

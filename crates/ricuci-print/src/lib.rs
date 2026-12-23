@@ -218,6 +218,9 @@ pub struct WorkSheetLabels {
 pub struct PartSection {
     /// The part's file, centred on its hoop.
     pub design: MachineDesign,
+    /// RGB of each colour block of the part (`0xRRGGBB`): a part has its own
+    /// blocks (the marks first), so not the colours of the whole design.
+    pub block_colors: Vec<u32>,
     /// How to move the hoop from the previous part, already worded by the
     /// app («Sposta il telaio di 90 mm a destra…»).
     pub instruction: String,

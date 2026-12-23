@@ -632,6 +632,16 @@ fn part_direction(
     }
 }
 
+/// The colour of each block of a part's file: its own threads, the marks
+/// included.
+fn part_colors(design: &MachineDesign) -> Vec<u32> {
+    if design.threads.is_empty() {
+        FALLBACK_PALETTE.to_vec()
+    } else {
+        design.threads.iter().map(|t| t.rgb & 0x00FF_FFFF).collect()
+    }
+}
+
 fn part_instruction(index: usize, part: &Part) -> String {
     let [x, y] = [part.move_from_previous_mm.x, part.move_from_previous_mm.y];
     if index == 0 || (x.abs() <= 0.05 && y.abs() <= 0.05) {
@@ -797,6 +807,7 @@ fn sheet_input_from(
             for (index, part) in plan.parts.iter().enumerate() {
                 let output = part.document.to_machine(&mut part_cache);
                 parts.push(PartSection {
+                    block_colors: part_colors(&output.design),
                     design: output.design,
                     instruction: part_instruction(index, part),
                 });
@@ -1609,6 +1620,8 @@ fn controls_contents(ui: &mut Ui, state: &mut State, palette: &Palette, info: &C
                     state.pieces,
                     parse_rate(&state.rate_text),
                 );
+                // The rest of the row; the result wraps rather than run under
+                // the work sheet column.
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(
                         Label::new(
@@ -1616,6 +1629,7 @@ fn controls_contents(ui: &mut Ui, state: &mut State, palette: &Palette, info: &C
                                 .font(FontId::new(12.5, FontFamily::Monospace))
                                 .color(palette.ink),
                         )
+                        .wrap()
                         .selectable(false),
                     );
                 });

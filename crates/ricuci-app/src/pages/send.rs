@@ -620,6 +620,25 @@ fn done_text(kind: DestKind) -> &'static str {
     }
 }
 
+/// Why the list of files is empty: no machine, no hoop, a failed division,
+/// an empty design.
+fn empty_list_reason(computed: &Computed) -> String {
+    if computed.key.machine.is_none() {
+        return tr("send.reason_no_machine").to_owned();
+    }
+    if computed.key.hoop.is_none() {
+        return tr("send.reason_no_hoops").to_owned();
+    }
+    if let Some(error) = &computed.division_error {
+        return error.clone();
+    }
+    if computed.empty {
+        tr("send.reason_empty").to_owned()
+    } else {
+        tr("send.reason_no_stitches").to_owned()
+    }
+}
+
 fn blocked_reason(
     computed: &Computed,
     machine: Option<&MachineProfile>,
@@ -706,7 +725,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         state.folder.as_deref(),
     );
 
-    let extents = app.editor().output().design.extents();
+    let extents = model::sending_extents(app);
     let resolved_hoop = machine
         .as_ref()
         .and_then(|machine| model::resolve_hoop(machine, state.selected_hoop, &extents));
@@ -1351,13 +1370,7 @@ fn right_contents(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     if computed.files.is_empty() && computed.sheet.is_none() {
-                        let message = computed.division_error.clone().unwrap_or_else(|| {
-                            if computed.empty {
-                                tr("send.reason_empty").to_owned()
-                            } else {
-                                tr("send.reason_no_stitches").to_owned()
-                            }
-                        });
+                        let message = empty_list_reason(computed);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(message)
@@ -1582,7 +1595,7 @@ fn no_machine_card(ui: &mut Ui, palette: &Palette) {
         .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
         .inner_margin(Margin::same(22))
         .show(ui, |ui| {
-            ui.set_max_width(560.0);
+            ui.set_max_width(ui.available_width().min(560.0));
             ui.add(
                 egui::Label::new(
                     RichText::new(tr("send.no_machine"))
@@ -1864,13 +1877,7 @@ fn compatibility_section(
     });
 
     if computed.files.is_empty() {
-        let message = computed.division_error.clone().unwrap_or_else(|| {
-            if computed.empty {
-                tr("send.reason_empty").to_owned()
-            } else {
-                tr("send.reason_no_stitches").to_owned()
-            }
-        });
+        let message = empty_list_reason(computed);
         widgets::muted_text(ui, palette, &message);
         return;
     }

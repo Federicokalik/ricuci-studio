@@ -377,6 +377,7 @@ fn a_divided_design_has_a_section_per_part() {
     input.parts = (0..4)
         .map(|_| PartSection {
             design: zigzag(100.0, 60.0, 300, 2),
+            block_colors: vec![0x00D8_738D, 0x002E_4F8F],
             instruction: "Sposta il telaio di 90 mm a destra e allinea le croci. ".repeat(3),
         })
         .collect();
