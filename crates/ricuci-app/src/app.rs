@@ -496,10 +496,17 @@ impl RicuciApp {
         bytes: &[u8],
         path: Option<PathBuf>,
     ) -> Result<(), OpenError> {
-        match document::open(file_name, bytes) {
+        let svg = ricuci_doc::svg::SvgOptions {
+            palette: self.library.owned_colors(),
+            ..ricuci_doc::svg::SvgOptions::default()
+        };
+        match document::open_with(file_name, bytes, &svg) {
             Ok(opened) => {
                 let file = opened.file_name.clone();
-                let native = opened.format.is_none();
+                let native = opened.format.is_none() && !opened.imported;
+                let imported = opened.imported;
+                let svg_notes: Vec<String> =
+                    opened.svg_warnings.iter().map(svg_warning_text).collect();
                 let mut editor =
                     Editor::from_document(opened.document, opened.file_name, opened.format);
                 editor.new_thread = threads::thread(0);
@@ -517,14 +524,18 @@ impl RicuciApp {
                 self.file_path = if native { path } else { None };
                 self.set_design(editor);
                 let text = tr_args(
-                    "message.opened",
+                    if imported {
+                        "message.imported_svg"
+                    } else {
+                        "message.opened"
+                    },
                     &[
                         ("file", &file),
                         ("stitches", &stitches),
                         ("colors", &colors),
                     ],
                 );
-                self.message = Some(MessageState::new(text, false, Vec::new()));
+                self.message = Some(MessageState::new(text, false, svg_notes));
                 Ok(())
             }
             Err(err) => {
@@ -2313,6 +2324,35 @@ fn open_error_text(err: &OpenError) -> String {
         OpenError::DesignTooLarge => tr("error.design_too_large").to_owned(),
         OpenError::Read(read) => read_error_text(read).to_owned(),
         OpenError::Native(native) => native_error_text(native),
+        OpenError::Svg(svg) => svg_error_text(svg).to_owned(),
+        _ => tr("error.other").to_owned(),
+    }
+}
+
+/// Italian text of an SVG import error (ADR 0030).
+#[allow(unreachable_patterns)]
+fn svg_error_text(err: &ricuci_doc::svg::SvgError) -> &'static str {
+    use ricuci_doc::svg::SvgError;
+    match err {
+        SvgError::TooLarge => tr("error.svg_too_large"),
+        SvgError::Parse(_) => tr("error.svg_unreadable"),
+        SvgError::Empty => tr("error.svg_empty"),
+        SvgError::TooMuchWork => tr("error.svg_too_much_work"),
+        _ => tr("error.other"),
+    }
+}
+
+/// Italian text of what an SVG import left out or changed (ADR 0030).
+#[allow(unreachable_patterns)]
+fn svg_warning_text(warning: &ricuci_doc::svg::SvgWarning) -> String {
+    use ricuci_doc::svg::SvgWarning;
+    let count = |n: &usize| n.to_string();
+    match warning {
+        SvgWarning::TextSkipped(n) => tr_args("svg.text_skipped", &[("n", &count(n))]),
+        SvgWarning::ImageSkipped(n) => tr_args("svg.image_skipped", &[("n", &count(n))]),
+        SvgWarning::TooManyElements(n) => tr_args("svg.too_many_elements", &[("n", &count(n))]),
+        SvgWarning::ShapeSkipped(n) => tr_args("svg.shape_skipped", &[("n", &count(n))]),
+        SvgWarning::PaintSimplified(n) => tr_args("svg.paint_simplified", &[("n", &count(n))]),
         _ => tr("error.other").to_owned(),
     }
 }

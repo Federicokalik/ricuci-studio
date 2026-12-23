@@ -155,3 +155,36 @@ fn a_far_design_is_centred_in_a_small_hoop() {
         .bounds_mm;
     assert_eq!(bounds, Some([-5.0, 0.0, 5.0, 0.0]));
 }
+
+const LOGO_SVG: &str = r##"<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+  <rect x="2" y="2" width="30" height="20" fill="#e5482d"/>
+  <circle cx="45" cy="25" r="10" fill="#2f6fdb"/>
+  <path d="M 2 35 L 58 35" stroke="#121210" stroke-width="0.4" fill="none"/>
+  <text x="5" y="10">Ricuci</text>
+</svg>"##;
+
+#[test]
+fn an_svg_opens_as_a_new_imported_design() {
+    let opened = document::open("logo.svg", LOGO_SVG.as_bytes()).unwrap();
+    assert!(opened.imported);
+    assert_eq!(opened.format, None);
+    assert!(
+        opened.document.objects.len() >= 3,
+        "{}",
+        opened.document.objects.len()
+    );
+    assert!(opened.document.hoop.width_mm >= 60.0 && opened.document.hoop.height_mm >= 40.0);
+    assert!(
+        opened
+            .svg_warnings
+            .contains(&ricuci_doc::svg::SvgWarning::TextSkipped(1))
+    );
+    // Without the extension, the content says it is an SVG.
+    let sniffed = document::open("disegno", LOGO_SVG.as_bytes()).unwrap();
+    assert!(sniffed.imported);
+    assert!(matches!(
+        document::open("vuoto.svg", br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#),
+        Err(document::OpenError::Svg(_))
+    ));
+}

@@ -35,10 +35,16 @@ pub const MAX_DESIGN_MM: f64 = 10_000.0;
 pub struct Opened {
     /// Name of the file, with its extension.
     pub file_name: String,
-    /// The machine format it was read from; `None` for a `.ric` file.
+    /// The machine format it was read from; `None` for a `.ric` file or an
+    /// imported SVG.
     pub format: Option<Format>,
     /// The document.
     pub document: Document,
+    /// An SVG drawing imported into a new document (ADR 0030): saving never
+    /// writes over the original file.
+    pub imported: bool,
+    /// What the SVG import could not bring as it is.
+    pub svg_warnings: Vec<ricuci_doc::svg::SvgWarning>,
 }
 
 /// Why a file did not open.
@@ -56,6 +62,59 @@ pub enum OpenError {
     Read(ReadError),
     /// The `.ric` file could not be read.
     Native(NativeError),
+    /// The SVG drawing could not be imported (ADR 0030).
+    Svg(ricuci_doc::svg::SvgError),
+}
+
+/// The file looks like an SVG drawing: `.svg` extension, or XML text with an
+/// `<svg` element near the start.
+#[must_use]
+pub fn looks_like_svg(file_name: &str, bytes: &[u8]) -> bool {
+    let extension = file_name.rsplit_once('.').map(|(_, ext)| ext);
+    if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+        return true;
+    }
+    let head = &bytes[..bytes.len().min(4096)];
+    let start = head
+        .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+        .unwrap_or(head);
+    start.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
+        && head.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"))
+}
+
+/// A new document with the drawing of the SVG file `bytes`, in a hoop that
+/// holds it.
+fn open_svg(
+    file_name: &str,
+    bytes: &[u8],
+    options: &ricuci_doc::svg::SvgOptions,
+) -> Result<Opened, OpenError> {
+    let imported = ricuci_doc::svg::import(bytes, options).map_err(OpenError::Svg)?;
+    let (width, height) = imported.size_mm;
+    if !(width.is_finite() && height.is_finite()) || width > MAX_DESIGN_MM || height > MAX_DESIGN_MM
+    {
+        return Err(OpenError::DesignTooLarge);
+    }
+    let mut document = Document::new();
+    // The import numbers its objects from 1.
+    document.next_id = 1;
+    let side = |s: f64| (((s + 10.0) / 10.0).ceil() * 10.0).max(100.0);
+    document.hoop.width_mm = side(width);
+    document.hoop.height_mm = side(height);
+    document.hoop.declared = false;
+    ricuci_doc::Command::AddObjects {
+        index: 0,
+        objects: imported.objects,
+    }
+    .apply(&mut document)
+    .map_err(|_| OpenError::DesignTooLarge)?;
+    Ok(Opened {
+        file_name: file_name.to_owned(),
+        format: None,
+        document,
+        imported: true,
+        svg_warnings: imported.warnings,
+    })
 }
 
 impl fmt::Display for OpenError {
@@ -66,6 +125,7 @@ impl fmt::Display for OpenError {
             Self::DesignTooLarge => f.write_str("the design is too large to show"),
             Self::Read(err) => write!(f, "{err}"),
             Self::Native(err) => write!(f, "{err}"),
+            Self::Svg(err) => write!(f, "{err}"),
         }
     }
 }
@@ -89,6 +149,19 @@ pub fn block_name(n: usize) -> String {
 /// [`OpenError`] when the format is unknown, the file is too large or the
 /// reader refuses it.
 pub fn open(file_name: &str, bytes: &[u8]) -> Result<Opened, OpenError> {
+    open_with(file_name, bytes, &ricuci_doc::svg::SvgOptions::default())
+}
+
+/// [`open`], with the options of an SVG import (the threads to choose from).
+///
+/// # Errors
+///
+/// As [`open`], and [`OpenError::Svg`] for an SVG that does not import.
+pub fn open_with(
+    file_name: &str,
+    bytes: &[u8],
+    svg: &ricuci_doc::svg::SvgOptions,
+) -> Result<Opened, OpenError> {
     let extension = file_name.rsplit_once('.').map(|(_, ext)| ext);
     let native = extension.is_some_and(|ext| ext.eq_ignore_ascii_case(NATIVE_EXTENSION))
         || bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
@@ -98,7 +171,12 @@ pub fn open(file_name: &str, bytes: &[u8]) -> Result<Opened, OpenError> {
             file_name: file_name.to_owned(),
             format: None,
             document,
+            imported: false,
+            svg_warnings: Vec::new(),
         });
+    }
+    if looks_like_svg(file_name, bytes) {
+        return open_svg(file_name, bytes, svg);
     }
 
     if bytes.len() > MAX_INPUT_LEN {
@@ -126,6 +204,8 @@ pub fn open(file_name: &str, bytes: &[u8]) -> Result<Opened, OpenError> {
         file_name: file_name.to_owned(),
         format: Some(format),
         document,
+        imported: false,
+        svg_warnings: Vec::new(),
     })
 }
 

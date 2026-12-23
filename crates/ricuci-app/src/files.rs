@@ -317,7 +317,8 @@ impl Files {
         let busy = Arc::clone(&self.busy);
         let ctx = ctx.clone();
         let filter_name = tr("file.filter_name").to_owned();
-        let extensions: Vec<&'static str> = std::iter::once("ric")
+        let extensions: Vec<&'static str> = ["ric", "svg"]
+            .into_iter()
             .chain(READABLE.iter().map(|f| f.extension()))
             .collect();
         #[cfg(not(target_arch = "wasm32"))]
@@ -579,7 +580,8 @@ impl Files {
         let parent = self.parent.clone();
         let ctx = ctx.clone();
         let filter_name = tr("file.filter_name").to_owned();
-        let extensions: Vec<&'static str> = std::iter::once("ric")
+        let extensions: Vec<&'static str> = ["ric", "svg"]
+            .into_iter()
             .chain(READABLE.iter().map(|f| f.extension()))
             .collect();
         std::thread::spawn(move || {
@@ -614,7 +616,8 @@ impl Files {
         let busy = Arc::clone(&self.busy);
         let ctx = ctx.clone();
         let filter_name = tr("file.filter_name").to_owned();
-        let extensions: Vec<&'static str> = std::iter::once("ric")
+        let extensions: Vec<&'static str> = ["ric", "svg"]
+            .into_iter()
             .chain(READABLE.iter().map(|f| f.extension()))
             .collect();
         wasm_bindgen_futures::spawn_local(async move {

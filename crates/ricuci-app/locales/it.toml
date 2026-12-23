@@ -87,6 +87,7 @@ filter_native = "Ricuci (*.ric)"
 
 [message]
 opened = "Aperto {file}: {stitches}, {colors}."
+imported_svg = "Importato il disegno {file}: {stitches}, {colors}. Controlla tipi di punto e colori."
 saved = "Salvato {file}."
 open_failed = "Non riesco ad aprire {file}: {reason}"
 no_path_in_browser = "nel browser si apre un file con «Apri»"
@@ -1015,6 +1016,10 @@ trim_dropped = "Il formato non registra i tagli: sono stati tolti."
 other = "Il formato ha cambiato il disegno."
 
 [error]
+svg_too_large = "il disegno SVG supera 16 MB"
+svg_unreadable = "non è un disegno SVG valido"
+svg_empty = "il disegno SVG non ha forme da ricamare"
+svg_too_much_work = "il disegno SVG ha troppe forme o forme troppo complesse"
 unknown_format = "non riconosco il formato del file."
 too_large = "il file supera i 16 MB."
 design_too_large = "il disegno è troppo grande: più di 2 milioni di punti o più di 10 m di lato."
@@ -1431,3 +1436,11 @@ machines_add = "Aggiungi"
 machine_meta = "{format} · telaio {hoop}"
 machine_meta_no_hoop = "{format} · nessun telaio"
 no_results = "Nessun risultato per «{query}»."
+
+[svg]
+# What the SVG import left out or changed (P9, ADR 0030).
+text_skipped = "Testi saltati: {n}. Trasformali in tracciati nel programma di disegno."
+image_skipped = "Immagini saltate: {n}. Ricuci ricama solo forme e linee."
+too_many_elements = "Elementi oltre il limite saltati: {n}."
+shape_skipped = "Forme saltate perché troppo complesse o vuote: {n}."
+paint_simplified = "Sfumature e motivi ricamati con un solo colore: {n}."
