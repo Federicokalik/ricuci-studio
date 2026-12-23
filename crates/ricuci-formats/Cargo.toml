@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 ricuci-doc.workspace = true
+ricuci-threads.workspace = true
 
 [lints]
 workspace = true

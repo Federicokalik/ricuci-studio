@@ -235,6 +235,16 @@ pub enum Action {
     OpenQueue,
     /// Open the Placement print page (P8, ADR 0024).
     OpenPrint,
+    /// Open the Home (P9, ADR 0025).
+    OpenHome,
+    /// Open the Library of threads and designs (P9, ADR 0026).
+    OpenLibrary,
+    /// Open the Batch conversion page (P9, ADR 0027).
+    OpenConvert,
+    /// Open the Version history (P9, ADR 0028).
+    OpenHistory,
+    /// Open the Settings (P9, ADR 0025).
+    OpenSettings,
 }
 
 impl Action {
@@ -281,6 +291,13 @@ impl Action {
             Self::OpenSend,
             Self::OpenQueue,
             Self::OpenPrint,
+        ]);
+        actions.extend([
+            Self::OpenHome,
+            Self::OpenLibrary,
+            Self::OpenConvert,
+            Self::OpenHistory,
+            Self::OpenSettings,
         ]);
         actions
     }
@@ -349,6 +366,11 @@ impl Action {
             Self::OpenSend => "command.open_send",
             Self::OpenQueue => "command.open_queue",
             Self::OpenPrint => "command.open_print",
+            Self::OpenHome => "command.open_home",
+            Self::OpenLibrary => "command.open_library",
+            Self::OpenConvert => "command.open_convert",
+            Self::OpenHistory => "command.open_history",
+            Self::OpenSettings => "command.open_settings",
         }
     }
 
@@ -407,6 +429,11 @@ impl Action {
             Self::OpenSend => tr("command.open_send").to_owned(),
             Self::OpenQueue => tr("command.open_queue").to_owned(),
             Self::OpenPrint => tr("command.open_print").to_owned(),
+            Self::OpenHome => tr("command.open_home").to_owned(),
+            Self::OpenLibrary => tr("command.open_library").to_owned(),
+            Self::OpenConvert => tr("command.open_convert").to_owned(),
+            Self::OpenHistory => tr("command.open_history").to_owned(),
+            Self::OpenSettings => tr("command.open_settings").to_owned(),
         }
     }
 
@@ -443,6 +470,9 @@ impl Action {
             Self::OpenApplique => Some("P"),
             Self::OpenMultiHoop => Some("G"),
             Self::OpenSend => Some("Ctrl+Invio"),
+            Self::OpenLibrary => Some("L"),
+            Self::OpenSettings => Some("Ctrl+,"),
+            Self::OpenHome | Self::OpenConvert | Self::OpenHistory => None,
             Self::Export
             | Self::Deselect
             | Self::MirrorHorizontal
@@ -550,7 +580,12 @@ impl Action {
             | Self::OpenLettering
             | Self::OpenApplique
             | Self::MoreFonts
-            | Self::OpenQueue => Ok(()),
+            | Self::OpenQueue
+            | Self::OpenHome
+            | Self::OpenLibrary
+            | Self::OpenConvert
+            | Self::OpenHistory
+            | Self::OpenSettings => Ok(()),
         }
     }
 
@@ -618,6 +653,11 @@ impl Action {
             Self::OpenSend => app.page = crate::pages::Page::Send,
             Self::OpenQueue => app.page = crate::pages::Page::Queue,
             Self::OpenPrint => app.page = crate::pages::Page::Print,
+            Self::OpenHome => app.page = crate::pages::Page::Home,
+            Self::OpenLibrary => app.page = crate::pages::Page::Library,
+            Self::OpenConvert => app.page = crate::pages::Page::Convert,
+            Self::OpenHistory => app.page = crate::pages::Page::History,
+            Self::OpenSettings => app.page = crate::pages::Page::Settings,
             Self::MoreFonts => app.fonts_online.open_dialog(),
             Self::Deselect => app.editor.clear_selection(),
             Self::MirrorHorizontal => {
@@ -795,6 +835,7 @@ pub fn undo_step_text(kind: CommandKind) -> &'static str {
         CommandKind::Fix => tr("undo.fix"),
         CommandKind::FixAll => tr("undo.fix_all"),
         CommandKind::Text => tr("undo.text"),
+        CommandKind::Restore => tr("undo.restore"),
         CommandKind::Edit => tr("undo.edit"),
     }
 }

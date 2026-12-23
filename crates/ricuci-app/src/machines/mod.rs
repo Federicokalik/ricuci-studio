@@ -84,6 +84,52 @@ pub struct MachineProfile {
     pub destination: PreferredDestination,
 }
 
+impl MachineProfile {
+    /// A machine of the checked model `model` (ADR 0025, point 1) with the
+    /// id `id`: its name, the preset of its brand, its format and all its
+    /// embroidery fields. `None` when no brand preset reads its format.
+    #[must_use]
+    pub fn from_model(
+        id: u64,
+        model: &ricuci_formats::machine_models::MachineModel,
+    ) -> Option<Self> {
+        let preset = ricuci_formats::machines::preset_for_model(model)?;
+        let hoops = model
+            .hoops
+            .iter()
+            .take(MAX_HOOPS)
+            .map(|h| OwnedHoop {
+                width_mm: f64::from(h.width) / 10.0,
+                height_mm: f64::from(h.height) / 10.0,
+                name: clip(h.name, MAX_NAME_BYTES),
+            })
+            .collect();
+        let destination = if cfg!(target_arch = "wasm32") {
+            PreferredDestination::Download
+        } else {
+            PreferredDestination::Usb
+        };
+        Some(Self {
+            id,
+            name: clip(model.label, MAX_NAME_BYTES),
+            preset: preset.id.to_owned(),
+            format: model.format,
+            hoops,
+            stitches_per_minute: DEFAULT_SPEED,
+            destination,
+        })
+    }
+}
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn clip(text: &str, max: usize) -> String {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end().to_owned()
+}
+
 /// Why the store could not be written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
@@ -102,6 +148,9 @@ pub struct MachineStore {
     current: Option<u64>,
     /// The saved machines this version does not read, as they are.
     unread: Vec<serde_json::Value>,
+    /// Fields of the saved machines this version does not know, by id:
+    /// written back with their machine.
+    extras: std::collections::BTreeMap<u64, storage::ExtraFields>,
     loaded: bool,
     place: Place,
     /// The saved store does not read and could not be put aside yet: a save
@@ -118,6 +167,7 @@ impl MachineStore {
             machines,
             current,
             unread: Vec::new(),
+            extras: std::collections::BTreeMap::new(),
             loaded: true,
             place: Place::Session,
             unreadable: false,
@@ -145,6 +195,7 @@ impl MachineStore {
                     .or_else(|| machines.first().map(|m| m.id));
                 self.machines = machines;
                 self.unread = saved.unread;
+                self.extras = saved.extras;
             }
             None => self.unreadable = !self.place.set_aside(),
         }
@@ -166,7 +217,7 @@ impl MachineStore {
             }
             self.unreadable = false;
         }
-        let text = storage::to_json(&self.machines, &self.unread, self.current)
+        let text = storage::to_json(&self.machines, &self.unread, self.current, &self.extras)
             .ok_or(StoreError::Write)?;
         // A longer file would not load again. The hoops take most of it.
         if text.len() > MAX_STORE_BYTES {

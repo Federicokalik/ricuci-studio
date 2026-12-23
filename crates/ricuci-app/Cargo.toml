@@ -21,9 +21,14 @@ serde_json.workspace = true
 sha2.workspace = true
 ricuci-doc.workspace = true
 ricuci-formats.workspace = true
+ricuci-jobs.workspace = true
 ricuci-print.workspace = true
+ricuci-threads.workspace = true
+# The ZIP of the batch conversion in the browser (ADR 0027).
+miniz_oxide.workspace = true
 ricuci-text.workspace = true
 toml.workspace = true
+unicode-normalization.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 env_logger.workspace = true

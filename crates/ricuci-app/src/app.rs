@@ -32,6 +32,7 @@ use crate::fonts_online::FontsOnline;
 use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
+use crate::jobs::{self, Runner};
 use crate::pages::{self, Page};
 use crate::palette::{self, PaletteState};
 use crate::panels::check;
@@ -239,6 +240,8 @@ impl MessageState {
 enum PendingAction {
     /// Start a new document.
     New,
+    /// Start a new document in a hoop (first start, Home).
+    NewInHoop(ricuci_doc::HoopSize),
     /// Open the file dialog.
     Open,
     /// Open a file that was dropped on the window.
@@ -302,6 +305,10 @@ pub struct RicuciApp {
     message: Option<MessageState>,
     /// What the window shows: the editor or a page (P7).
     pub(crate) page: Page,
+    /// The work off the interface thread (ADR 0029).
+    pub jobs: Runner,
+    /// Until when the status bar says that the browser worker is missing.
+    worker_notice: Option<f64>,
     /// The fonts of the libraries and of the computer (ADR 0021).
     pub fonts_online: FontsOnline,
     /// The user's machines (ADR 0023, point 2), loaded on first use.
@@ -316,6 +323,25 @@ pub struct RicuciApp {
     /// The folder the last folder dialog gave, for the page that asked
     /// ([`Self::pick_folder`]); the page takes it.
     pub picked_folder: Option<PathBuf>,
+    /// The files the last «Scegli i file» gave ([`Self::pick_files`]); the
+    /// page that asked takes them.
+    pub picked_files: Option<Vec<files::PickedFile>>,
+    /// The user's settings (ADR 0025, point 4). In memory with the defaults
+    /// until [`Self::start_with_saved_settings`] reads the saved ones: the
+    /// interface tests never touch the data folder.
+    pub settings: crate::settings::SettingsStore,
+    /// An SVG import running on its thread (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    svg_import: Option<PendingSvg>,
+    /// The version history (ADR 0028). In memory until
+    /// [`Self::start_with_saved_settings`].
+    pub versions: crate::versions::VersionStore,
+    /// When the last version was recorded: `ctx` time in seconds and the
+    /// editor generation it saw.
+    version_clock: (f64, u64),
+    /// The Library of threads and designs (ADR 0026). In memory until
+    /// [`Self::start_with_saved_settings`].
+    pub library: crate::library::Library,
 }
 
 impl RicuciApp {
@@ -374,7 +400,6 @@ impl RicuciApp {
             editor.panels = PanelStyle::Floating;
         }
         canvas.bench = options.bench.clone().map(BenchRun::new);
-        #[allow(unused_mut)]
         let mut app = Self {
             smoke_frames_left: options.smoke_frames,
             canvas,
@@ -406,13 +431,27 @@ impl RicuciApp {
             files: Files::new(),
             message: None,
             page: Page::Editor,
+            jobs: Runner::new(),
+            worker_notice: None,
             fonts_online: FontsOnline::new(),
             machines: crate::machines::MachineStore::default(),
             queue: crate::queue::QueueStore::default(),
             sender: crate::send::Sender::new(),
             split: None,
             picked_folder: None,
+            picked_files: None,
+            settings: crate::settings::SettingsStore::session(crate::settings::Settings::default()),
+            #[cfg(not(target_arch = "wasm32"))]
+            svg_import: None,
+            versions: crate::versions::VersionStore::session(),
+            version_clock: (0.0, 0),
+            library: crate::library::Library::session(),
         };
+        // The real app, which draws on wgpu; the interface tests start the
+        // jobs themselves when they want them off the thread.
+        if render.is_some() {
+            app.jobs.start(ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
             let name = files::file_name_of_path(&path);
@@ -462,31 +501,111 @@ impl RicuciApp {
         bytes: &[u8],
         path: Option<PathBuf>,
     ) -> Result<(), OpenError> {
-        match document::open(file_name, bytes) {
+        let svg = ricuci_doc::svg::SvgOptions {
+            palette: self.library.owned_colors(),
+            ..ricuci_doc::svg::SvgOptions::default()
+        };
+        // An SVG import runs on its own thread with a large stack (ADR 0029,
+        // review P9): the interface keeps drawing.
+        #[cfg(not(target_arch = "wasm32"))]
+        if document::looks_like_svg(file_name, bytes) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let name = file_name.to_owned();
+            let data = bytes.to_vec();
+            let options = svg.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ricuci-svg".into())
+                .stack_size(16 << 20)
+                .spawn(move || {
+                    let _ = tx.send(document::open_with(&name, &data, &options));
+                });
+            if spawned.is_ok() {
+                self.svg_import = Some(PendingSvg {
+                    name: file_name.to_owned(),
+                    path,
+                    rx,
+                });
+                let text = tr_args("message.importing_svg", &[("file", file_name)]);
+                self.message = Some(MessageState::new(text, false, Vec::new()));
+                return Ok(());
+            }
+        }
+        let result = document::open_with(file_name, bytes, &svg);
+        self.finish_open(file_name, result, path)
+    }
+
+    /// Takes the result of an SVG import running on its thread.
+    fn poll_svg_import(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(pending) = self.svg_import.as_ref() else {
+                return;
+            };
+            match pending.rx.try_recv() {
+                Ok(result) => {
+                    if let Some(pending) = self.svg_import.take() {
+                        let _ = self.finish_open(&pending.name, result, pending.path);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(pending) = self.svg_import.take() {
+                        self.show_open_failed(&pending.name, tr("error.other"));
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+
+    /// Shows an opened file, or why it did not open.
+    fn finish_open(
+        &mut self,
+        file_name: &str,
+        result: Result<document::Opened, OpenError>,
+        path: Option<PathBuf>,
+    ) -> Result<(), OpenError> {
+        match result {
             Ok(opened) => {
                 let file = opened.file_name.clone();
-                let native = opened.format.is_none();
+                let native = opened.format.is_none() && !opened.imported;
+                let imported = opened.imported;
+                let svg_notes: Vec<String> =
+                    opened.svg_warnings.iter().map(svg_warning_text).collect();
                 let mut editor =
                     Editor::from_document(opened.document, opened.file_name, opened.format);
                 editor.new_thread = threads::thread(0);
                 // The downloaded and local fonts of its texts first: the
                 // message counts their stitches too.
                 self.fonts_online.load_cached(&mut editor);
+                editor.set_check_in_job(self.jobs.is_started());
                 editor.refresh();
                 let stats = editor.mesh().stats;
                 let stitches = format::counted(stats.stitches, format::Counted::Stitches);
                 let colors = format::counted(stats.colors, format::Counted::Colors);
+                if let Some(path) = &path {
+                    self.remember_recent(path);
+                }
                 self.file_path = if native { path } else { None };
                 self.set_design(editor);
-                let text = tr_args(
-                    "message.opened",
-                    &[
-                        ("file", &file),
-                        ("stitches", &stitches),
-                        ("colors", &colors),
-                    ],
-                );
-                self.message = Some(MessageState::new(text, false, Vec::new()));
+                // The versions of an opened document start loading now.
+                if let Some(id) = self.document_id().map(str::to_owned) {
+                    self.versions.prefetch(&id);
+                }
+                let args = [
+                    ("file", file.as_str()),
+                    ("stitches", stitches.as_str()),
+                    ("colors", colors.as_str()),
+                ];
+                let text = if imported {
+                    tr_args("message.imported_svg", &args)
+                } else {
+                    tr_args("message.opened", &args)
+                };
+                self.message = Some(MessageState::new(text, false, svg_notes));
                 Ok(())
             }
             Err(err) => {
@@ -530,9 +649,22 @@ impl RicuciApp {
 
     /// A new empty document, keeping the mode and the panel style.
     fn new_document(&mut self) {
+        self.new_document_in(None);
+    }
+
+    /// A new empty document, in `hoop` when given, with the editor defaults
+    /// of the settings (automatic holes and merges).
+    fn new_document_in(&mut self, hoop: Option<ricuci_doc::HoopSize>) {
         let mode = self.editor.mode;
         let panels = self.editor.panels;
-        let mut editor = Editor::new();
+        let defaults = self.settings.current().editor;
+        let mut doc = ricuci_doc::Document::new();
+        doc.settings.auto_holes = defaults.auto_holes;
+        doc.settings.auto_merge = defaults.auto_merge;
+        if let Some(hoop) = hoop {
+            doc.hoop = hoop;
+        }
+        let mut editor = Editor::from_document(doc, String::new(), None);
         editor.mode = mode;
         editor.panels = panels;
         editor.new_thread = threads::thread(0);
@@ -550,6 +682,202 @@ impl RicuciApp {
         self.request_pending(PendingAction::New, ctx);
     }
 
+    /// Starts a new design in `hoop` and shows the editor, after asking to
+    /// save the open one when it changed (first start, Home).
+    pub fn request_new_in_hoop(&mut self, ctx: &egui::Context, hoop: ricuci_doc::HoopSize) {
+        self.page = Page::Editor;
+        self.request_pending(PendingAction::NewInHoop(hoop), ctx);
+    }
+
+    /// Starts a new design in the largest hoop of the current machine, or in
+    /// the default hoop without machines, and shows the editor («Disegna da
+    /// zero»).
+    pub fn request_new_design(&mut self, ctx: &egui::Context) {
+        let hoop = self
+            .machines
+            .current()
+            .and_then(|m| {
+                m.hoops.iter().max_by(|a, b| {
+                    (a.width_mm * a.height_mm).total_cmp(&(b.width_mm * b.height_mm))
+                })
+            })
+            .map(|h| ricuci_doc::HoopSize {
+                width_mm: h.width_mm,
+                height_mm: h.height_mm,
+                name: Some(h.name.clone()),
+                declared: true,
+            });
+        self.page = Page::Editor;
+        match hoop {
+            Some(hoop) => self.request_pending(PendingAction::NewInHoop(hoop), ctx),
+            None => self.request_pending(PendingAction::New, ctx),
+        }
+    }
+
+    /// Opens the file at `path` (desktop) and shows the editor, after asking
+    /// to save the open design when it changed. A file that does not read
+    /// shows why.
+    pub fn open_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        self.page = Page::Editor;
+        let name = files::file_name_of_path(path);
+        #[cfg(not(target_arch = "wasm32"))]
+        match files::read_path(path) {
+            Ok(bytes) => self.request_pending(
+                PendingAction::Drop {
+                    name,
+                    bytes,
+                    path: Some(path.to_path_buf()),
+                },
+                ctx,
+            ),
+            Err(error) => {
+                let reason = file_error_text(error);
+                self.show_open_failed(&name, reason);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            self.show_open_failed(&name, tr("message.no_path_in_browser"));
+        }
+    }
+
+    /// The id of the open document, made now when it has none; a new id has no
+    /// versions yet, and the store knows it at once.
+    fn ensure_id(&mut self) -> String {
+        let had = self.document_id().is_some();
+        let id = self.editor.ensure_document_id(new_document_id);
+        if !had {
+            self.versions.begin_new(&id);
+        }
+        id
+    }
+
+    /// The id of the open document, made on the first save or version.
+    #[must_use]
+    pub fn document_id(&self) -> Option<&str> {
+        self.editor
+            .document()
+            .id
+            .as_deref()
+            .filter(|id| ricuci_doc::is_document_id(id))
+    }
+
+    /// Records the open document as a version (named or not, automatic or
+    /// not). Returns its number.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::versions::VersionStoreError`] when the store refuses it.
+    pub fn record_version(
+        &mut self,
+        name: Option<&str>,
+        auto: bool,
+    ) -> Result<u64, crate::versions::VersionStoreError> {
+        let id = self.ensure_id();
+        self.editor.refresh();
+        let bytes = native::save(
+            self.editor.document(),
+            &SaveMeta {
+                saved_at: files::now_iso_utc(),
+                app: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+        )
+        .map_err(|_| crate::versions::VersionStoreError::TooLarge)?;
+        let summary = ricuci_doc::versions::summary(
+            self.editor.document(),
+            Some(&self.editor.output().design),
+        );
+        let seq =
+            self.versions
+                .record(&id, &bytes, name, auto, summary, files::now_unix_seconds())?;
+        self.version_clock.1 = self.editor.generation();
+        Ok(seq)
+    }
+
+    /// Restores version `seq` of the open document as one Annulla step,
+    /// after recording the current state as a version (ADR 0028, point 5).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::versions::VersionStoreError`] when the version does not read
+    /// or the store refuses the version of the current state.
+    pub fn restore_version(&mut self, seq: u64) -> Result<(), crate::versions::VersionStoreError> {
+        use crate::versions::VersionStoreError;
+        let id = self
+            .document_id()
+            .map(str::to_owned)
+            .ok_or(VersionStoreError::NotFound)?;
+        let bytes = self.versions.load(&id, seq)?;
+        let mut restored = native::load(&bytes).map_err(|_| VersionStoreError::Corrupt)?;
+        restored.id = Some(id);
+        if self.editor.is_dirty() || self.editor.generation() != self.version_clock.1 {
+            self.record_version(None, true)?;
+        }
+        if self.execute_command(
+            Command::Restore {
+                document: Box::new(restored),
+            },
+            CommandKind::Restore,
+        ) {
+            Ok(())
+        } else {
+            Err(VersionStoreError::Corrupt)
+        }
+    }
+
+    /// An automatic version every [`crate::versions::AUTOSAVE_SECS`] while
+    /// the design changes, when the setting is on.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        self.versions.poll();
+        let now = ctx.input(|i| i.time);
+        let generation = self.editor.generation();
+        let changed = self.editor.is_dirty() && generation != self.version_clock.1;
+        if !changed {
+            // The clock starts again from the first change.
+            self.version_clock.0 = now;
+            return;
+        }
+        if !self.settings.current().autosave || self.editor.document().objects.is_empty() {
+            return;
+        }
+        if now - self.version_clock.0 >= crate::versions::AUTOSAVE_SECS {
+            self.version_clock.0 = now;
+            let _ = self.record_version(None, true);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        }
+    }
+
+    /// The page the window shows.
+    #[must_use]
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// Shows `page` (tests, the first start, the Home).
+    pub fn open_page(&mut self, page: Page) {
+        self.page = page;
+    }
+
+    /// The files opened or saved last, newest first (desktop paths).
+    #[must_use]
+    pub fn recent_files(&self) -> &[String] {
+        &self.settings.current().recent_files
+    }
+
+    /// Puts `path` first among the recent files.
+    fn remember_recent(&mut self, path: &std::path::Path) {
+        let Some(text) = path.to_str().map(str::to_owned) else {
+            return;
+        };
+        let _ = self.settings.update(|s| {
+            s.recent_files.retain(|p| p != &text);
+            s.recent_files.insert(0, text);
+            s.recent_files.truncate(crate::settings::MAX_RECENT);
+        });
+    }
+
     pub(crate) fn request_open(&mut self, ctx: &egui::Context) {
         self.request_pending(PendingAction::Open, ctx);
     }
@@ -565,6 +893,7 @@ impl RicuciApp {
     fn resolve_pending(&mut self, pending: PendingAction, ctx: &egui::Context) {
         match pending {
             PendingAction::New => self.new_document(),
+            PendingAction::NewInHoop(hoop) => self.new_document_in(Some(hoop)),
             PendingAction::Open => {
                 self.open_expected = true;
                 self.files.open(ctx);
@@ -594,6 +923,7 @@ impl RicuciApp {
     /// Saves the document as `.ric`: to its path when it has one and `save_as`
     /// is false, otherwise with the save dialog or a browser download.
     pub(crate) fn save_native(&mut self, ctx: &egui::Context, save_as: bool) {
+        self.ensure_id();
         let bytes = native::save(
             self.editor.document(),
             &SaveMeta {
@@ -670,6 +1000,17 @@ impl RicuciApp {
     /// (browser): «Esporta PDF» of the P8 pages.
     pub fn save_pdf(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
         self.files.save_pdf(ctx, file_name, bytes);
+    }
+
+    /// Opens the dialog for many files; the choice lands in
+    /// [`Self::picked_files`] (P9, batch conversion).
+    pub fn pick_files(&mut self, ctx: &egui::Context) {
+        self.files.pick_files(ctx);
+    }
+
+    /// Saves a ZIP with the dialog (desktop) or as a download (browser).
+    pub fn save_zip(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.files.save_zip(ctx, file_name, bytes);
     }
 
     /// Opens the folder dialog (desktop); the choice lands in
@@ -819,10 +1160,75 @@ impl RicuciApp {
         &self.document_name
     }
 
+    /// Reads the saved settings, applies them and chooses the first page: the
+    /// first start when it was never done, otherwise the Home (ADR 0025,
+    /// points 3 and 6). A file or a measurement given at start keeps the
+    /// editor. Only the real app calls it.
+    pub fn start_with_saved_settings(&mut self, ctx: &egui::Context) {
+        let mut store = crate::settings::SettingsStore::default();
+        store.ensure_loaded();
+        self.settings = store;
+        self.versions = crate::versions::VersionStore::platform();
+        // The browser answers asynchronously: each answer asks for a frame.
+        self.versions.set_context(ctx);
+        self.library = crate::library::Library::platform(&self.settings.current().library_folders);
+        self.apply_settings(ctx);
+        let opened = self.file_path.is_some()
+            || self.canvas.bench.is_some()
+            || !self.editor.document().objects.is_empty();
+        if self.page == Page::Editor && !opened {
+            self.page = if self.settings.current().first_start_done {
+                Page::Home
+            } else {
+                Page::FirstStart
+            };
+        }
+    }
+
+    /// Applies the settings to the interface: level, panels, theme, accent.
+    pub fn apply_settings(&mut self, ctx: &egui::Context) {
+        let settings = self.settings.current().clone();
+        self.set_mode(settings.mode);
+        self.editor.panels = settings.panels;
+        ctx.set_theme(match settings.theme {
+            crate::settings::ThemeChoice::System => egui::ThemePreference::System,
+            crate::settings::ThemeChoice::Light => egui::ThemePreference::Light,
+            crate::settings::ThemeChoice::Dark => egui::ThemePreference::Dark,
+        });
+        theme::set_accent(ctx, settings.accent);
+    }
+
+    /// Saves level, panels and theme when a toggle changed them. A refused
+    /// write keeps the change on screen and tries again at the next change.
+    fn sync_settings(&mut self, ctx: &egui::Context) {
+        let theme = match ctx.options(|o| o.theme_preference) {
+            egui::ThemePreference::System => crate::settings::ThemeChoice::System,
+            egui::ThemePreference::Light => crate::settings::ThemeChoice::Light,
+            egui::ThemePreference::Dark => crate::settings::ThemeChoice::Dark,
+        };
+        let current = self.settings.current();
+        if current.mode == self.editor.mode
+            && current.panels == self.editor.panels
+            && current.theme == theme
+        {
+            return;
+        }
+        let (mode, panels) = (self.editor.mode, self.editor.panels);
+        let _ = self.settings.update(|s| {
+            s.mode = mode;
+            s.panels = panels;
+            s.theme = theme;
+        });
+    }
+
     /// Draws the whole interface into `ui`. Tests call this through
     /// `egui_kittest`.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.sync_settings(&ctx);
+        self.poll_svg_import(&ctx);
+        self.autosave(&ctx);
+        self.library.poll(&ctx);
         let palette = theme::palette_of(ui);
         self.theme_is_dark = ctx.theme() == egui::Theme::Dark;
         self.smooth_zoom = canvas::smooth_zoom(ui);
@@ -832,6 +1238,11 @@ impl RicuciApp {
             self.fonts_online.redownload(&font);
         }
         self.fonts_online.poll(&ctx, &mut self.editor);
+        self.worker_notice = jobs::frame(&ctx, &mut self.jobs, self.worker_notice);
+        jobs::check(&mut self.jobs, &mut self.editor);
+        if self.page != Page::Editor {
+            self.editor.note_issues_read();
+        }
 
         match self.page {
             Page::Editor => {
@@ -851,6 +1262,12 @@ impl RicuciApp {
             Page::Send => pages::send::show(ui, self, &palette),
             Page::Queue => pages::queue::show(ui, self, &palette),
             Page::Print => pages::print::show(ui, self, &palette),
+            Page::Home => pages::home::show(ui, self, &palette),
+            Page::FirstStart => pages::first_start::show(ui, self, &palette),
+            Page::Library => pages::library::show(ui, self, &palette),
+            Page::Convert => pages::convert::show(ui, self, &palette),
+            Page::History => pages::history::show(ui, self, &palette),
+            Page::Settings => pages::settings::show(ui, self, &palette),
         }
         if let Some(page) = self.editor.take_page_request() {
             self.page = page;
@@ -869,11 +1286,17 @@ impl RicuciApp {
             self.paint_drop_hint(&ctx, &palette);
         }
         self.show_message(&ctx, &palette);
+        if self.editor.check_waits() {
+            // The check of this frame's design leaves at the next one.
+            ctx.request_repaint();
+        }
     }
 
     fn draw_canvas(&mut self, ui: &mut egui::Ui) {
         self.editor.refresh();
-        let show_issues = self.editor.mode == Mode::Simple || self.panel_tab == RightTab::Check;
+        let defaults = self.settings.current().editor;
+        let show_issues = defaults.show_issues
+            && (self.editor.mode == Mode::Simple || self.panel_tab == RightTab::Check);
         let scene = Scene {
             dev: self.dev,
             cpu_s: self.cpu_s,
@@ -882,6 +1305,7 @@ impl RicuciApp {
             free: self.free_area,
             density: self.density_map,
             show_issues,
+            show_grid: defaults.show_grid,
             fabric: self.editor.document().production.fabric,
         };
         let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
@@ -1166,6 +1590,11 @@ impl RicuciApp {
                 FileEvent::SavedNative { name, path } => {
                     self.editor.set_file_name(name.clone());
                     self.editor.mark_saved();
+                    // Every save is a version (ADR 0028, point 3).
+                    let _ = self.record_version(None, false);
+                    if let Some(path) = &path {
+                        self.remember_recent(path);
+                    }
                     self.file_path = path;
                     if let Some((stem, _)) = name.rsplit_once('.')
                         && !stem.is_empty()
@@ -1179,6 +1608,7 @@ impl RicuciApp {
                     }
                 }
                 FileEvent::FolderPicked(path) => self.picked_folder = Some(path),
+                FileEvent::FilesPicked(files) => self.picked_files = Some(files),
                 FileEvent::Cancelled => {
                     self.open_expected = false;
                     self.save_then = None;
@@ -1198,7 +1628,9 @@ impl RicuciApp {
                         let reason = file_error_text(error);
                         self.show_save_native_failed(reason);
                     }
-                    FileFailure::SaveCut { error } | FileFailure::SavePdf { error } => {
+                    FileFailure::SaveCut { error }
+                    | FileFailure::SavePdf { error }
+                    | FileFailure::SaveZip { error } => {
                         self.show_save_native_failed(file_error_text(error));
                     }
                 },
@@ -1208,6 +1640,11 @@ impl RicuciApp {
 
     /// Hands the first dropped file to the file service.
     fn poll_dropped(&mut self, ctx: &egui::Context) {
+        // The pages that take dropped files read them themselves (Converti):
+        // only the editor and the Home open the first one (review P9).
+        if !matches!(self.page, Page::Editor | Page::Home) {
+            return;
+        }
         let dropped = ctx.input(|i| i.raw.dropped_files.first().cloned());
         if let Some(file) = dropped {
             self.files.dropped(ctx, file);
@@ -1434,9 +1871,14 @@ impl RicuciApp {
                     chosen_action = Some(Action::OpenSend);
                 }
                 if let Some(machine) = self.machines.current() {
+                    // The largest hoop the machine owns (P9: a model brings
+                    // all its hoops, smallest first).
                     let hoop = machine
                         .hoops
-                        .first()
+                        .iter()
+                        .max_by(|a, b| {
+                            (a.width_mm * a.height_mm).total_cmp(&(b.width_mm * b.height_mm))
+                        })
                         .map(|h| {
                             format!(
                                 "  {}\u{d7}{}",
@@ -1447,7 +1889,12 @@ impl RicuciApp {
                         .unwrap_or_default();
                     let brand = ricuci_formats::machines::preset(&machine.preset)
                         .map_or("", |preset| preset.brand);
-                    let label = format!("{brand} \u{b7} {}{hoop}", machine.name);
+                    // A model name already starts with its brand.
+                    let label = if brand.is_empty() || machine.name.starts_with(brand) {
+                        format!("{}{hoop}", machine.name)
+                    } else {
+                        format!("{brand} \u{b7} {}{hoop}", machine.name)
+                    };
                     if ui
                         .add_enabled(has_objects, theme::small_button(&label))
                         .accessible_name(tr("header.machine"))
@@ -1650,6 +2097,13 @@ impl RicuciApp {
                         .color(p.ink2),
                 );
             }
+            if self.worker_notice.is_some() {
+                ui.label(
+                    RichText::new(tr("jobs.no_worker"))
+                        .font(mono.clone())
+                        .color(p.ink2),
+                );
+            }
             if self.editor.is_dirty() {
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter().circle_filled(rect.center(), 3.0, p.acc);
@@ -1766,6 +2220,12 @@ impl RicuciApp {
             }
             if consume_plain(i, Key::P) {
                 actions_to_run.push(Action::OpenApplique);
+            }
+            if consume_plain(i, Key::L) {
+                actions_to_run.push(Action::OpenLibrary);
+            }
+            if i.consume_key(cmd, Key::Comma) {
+                actions_to_run.push(Action::OpenSettings);
             }
             if consume_plain(i, Key::G) {
                 actions_to_run.push(Action::OpenMultiHoop);
@@ -1963,6 +2423,37 @@ fn open_error_text(err: &OpenError) -> String {
         OpenError::DesignTooLarge => tr("error.design_too_large").to_owned(),
         OpenError::Read(read) => read_error_text(read).to_owned(),
         OpenError::Native(native) => native_error_text(native),
+        OpenError::Svg(svg) => svg_error_text(svg).to_owned(),
+        _ => tr("error.other").to_owned(),
+    }
+}
+
+/// Italian text of an SVG import error (ADR 0030).
+#[allow(unreachable_patterns)]
+fn svg_error_text(err: &ricuci_doc::svg::SvgError) -> &'static str {
+    use ricuci_doc::svg::SvgError;
+    match err {
+        SvgError::TooLarge => tr("error.svg_too_large"),
+        SvgError::Parse(_) => tr("error.svg_unreadable"),
+        SvgError::Empty => tr("error.svg_empty"),
+        SvgError::TooMuchWork => tr("error.svg_too_much_work"),
+        _ => tr("error.other"),
+    }
+}
+
+/// Italian text of what an SVG import left out or changed (ADR 0030).
+#[allow(unreachable_patterns)]
+fn svg_warning_text(warning: &ricuci_doc::svg::SvgWarning) -> String {
+    use ricuci_doc::svg::SvgWarning;
+    let count = |n: &usize| n.to_string();
+    match warning {
+        SvgWarning::TextSkipped(n) => tr_args("svg.text_skipped", &[("n", &count(n))]),
+        SvgWarning::ImageSkipped(n) => tr_args("svg.image_skipped", &[("n", &count(n))]),
+        SvgWarning::TooManyElements(n) => tr_args("svg.too_many_elements", &[("n", &count(n))]),
+        SvgWarning::ShapeSkipped(n) => tr_args("svg.shape_skipped", &[("n", &count(n))]),
+        SvgWarning::PaintSimplified(n) => tr_args("svg.paint_simplified", &[("n", &count(n))]),
+        SvgWarning::MarkersSkipped(n) => tr_args("svg.markers_skipped", &[("n", &count(n))]),
+        SvgWarning::ShapeSimplified(n) => tr_args("svg.shape_simplified", &[("n", &count(n))]),
         _ => tr("error.other").to_owned(),
     }
 }
@@ -2028,6 +2519,49 @@ fn file_error_text(err: FileError) -> &'static str {
         FileError::DiskRead => tr("error.disk_read"),
         FileError::DiskWrite => tr("error.disk_write"),
     }
+}
+
+/// An SVG import running on its thread (desktop).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PendingSvg {
+    /// File name.
+    name: String,
+    /// Path on the desktop.
+    path: Option<PathBuf>,
+    /// The result of [`document::open_with`].
+    rx: std::sync::mpsc::Receiver<Result<document::Opened, OpenError>>,
+}
+
+/// A new document id (ADR 0028, point 1): the SHA-256 of the time, the
+/// process, a counter and, in the browser, `Math.random`. It only needs to be
+/// unique on this computer; it is not a secret.
+fn new_document_id() -> String {
+    use sha2::{Digest, Sha256};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut hash = Sha256::new();
+    hash.update(
+        COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_le_bytes(),
+    );
+    hash.update(files::now_unix_seconds().to_le_bytes());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        hash.update(nanos.to_le_bytes());
+        hash.update(std::process::id().to_le_bytes());
+    }
+    #[cfg(target_arch = "wasm32")]
+    for _ in 0..4 {
+        hash.update(js_sys::Math::random().to_le_bytes());
+    }
+    let digest = hash.finalize();
+    let mut random = [0_u8; 16];
+    random.copy_from_slice(&digest[..16]);
+    ricuci_doc::document_id(random)
 }
 
 impl eframe::App for RicuciApp {

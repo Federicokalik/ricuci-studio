@@ -10,6 +10,8 @@
 //!   selects the first object of the marker under the pointer.
 //! - Every text comes from the `[check]` table of the catalogue.
 
+use std::time::Duration;
+
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Label, Layout, Margin,
     Painter, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2 as ScreenVec2,
@@ -22,6 +24,7 @@ use crate::editor::Editor;
 use crate::fonts;
 use crate::format;
 use crate::i18n::{tr, tr_args};
+use crate::jobs::SHOW_AFTER_S;
 use crate::panels::widgets;
 use crate::theme::{self, Palette};
 
@@ -235,10 +238,29 @@ pub fn badge_widget(ui: &mut Ui, text: &str, color: Color32) -> Response {
         .inner
 }
 
+/// Whether to say that the check is running: only after [`SHOW_AFTER_S`], so
+/// that a quick one does not flicker.
+fn shows_checking(ui: &Ui, editor: &Editor) -> bool {
+    let id = egui::Id::unique("ricuci_check_running_since");
+    if !editor.is_checking() {
+        ui.data_mut(|data| data.remove::<f64>(id));
+        return false;
+    }
+    let now = ui.input(|input| input.time);
+    let since = ui.data_mut(|data| *data.get_temp_mut_or(id, now));
+    let left = since + SHOW_AFTER_S - now;
+    if left > 0.0 {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(left));
+    }
+    left <= 0.0
+}
+
 /// Header of the check: badge on the left, density map switch on the right.
-fn header(ui: &mut Ui, p: &Palette, editor: &mut Editor, density_map: &mut bool) {
+fn header(ui: &mut Ui, p: &Palette, editor: &mut Editor, density_map: &mut bool, checking: bool) {
     let issues = editor.issues();
     let (text, color) = match highest_severity(issues) {
+        _ if checking => (tr("jobs.checking").to_owned(), p.ink2),
         None => (tr("check.ready").to_owned(), p.ok),
         Some(severity) => (count_text(issues.len()), severity_color(severity, p)),
     };
@@ -249,6 +271,10 @@ fn header(ui: &mut Ui, p: &Palette, editor: &mut Editor, density_map: &mut bool)
             *density_map = !*density_map;
         }
     });
+    if checking && !editor.issues().is_empty() {
+        ui.add_space(4.0);
+        widgets::muted_text(ui, p, tr("jobs.checking_hint"));
+    }
 }
 
 /// The two automatic switches with their hints.
@@ -297,7 +323,10 @@ fn number_circle(ui: &mut Ui, number: usize, color: Color32) {
 fn fix_control(ui: &mut Ui, p: &Palette, editor: &mut Editor, issue: &Issue) {
     if issue.fix.is_some() {
         let label = rule_fix_label(issue.rule());
-        let response = ui.add(theme::small_button(label)).accessible_name(label);
+        let enabled = !shows_checking(ui, editor);
+        let response = ui
+            .add_enabled(enabled, theme::small_button(label))
+            .accessible_name(label);
         if response.clicked() {
             let _ = editor.fix(issue);
             let _ = editor.refresh();
@@ -349,7 +378,9 @@ fn work_sheet_button(ui: &mut Ui, editor: &mut Editor, width: f32) {
 /// it is off.
 fn fix_all_button(ui: &mut Ui, editor: &mut Editor, width: f32) -> bool {
     let label = tr("check.fix_all");
-    let enabled = editor.issues().iter().any(|issue| issue.fix.is_some());
+    let fixable = editor.issues().iter().any(|issue| issue.fix.is_some());
+    let checking = shows_checking(ui, editor);
+    let enabled = fixable && !checking;
     let response = ui.add_enabled(
         enabled,
         theme::small_button(label).min_size(ScreenVec2::new(width, theme::SMALL_BUTTON_HEIGHT)),
@@ -357,6 +388,8 @@ fn fix_all_button(ui: &mut Ui, editor: &mut Editor, width: f32) -> bool {
     let response = response.accessible_name(label);
     let response = if enabled {
         response
+    } else if checking {
+        response.on_disabled_hover_text(tr("jobs.checking"))
     } else {
         response.on_disabled_hover_text(tr("check.fix_all_disabled"))
     };
@@ -364,7 +397,7 @@ fn fix_all_button(ui: &mut Ui, editor: &mut Editor, width: f32) -> bool {
         let _ = editor.fix_all();
         let _ = editor.refresh();
     }
-    enabled
+    fixable || checking
 }
 
 /// «Correggi tutto» and «Scheda di lavoro» side by side (mockup
@@ -446,9 +479,10 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, density_map: &mut bool) {
     let p = theme::palette_of(ui);
     crate::panels::properties::commit_pending(ui, editor);
     let _ = editor.refresh();
+    let checking = shows_checking(ui, editor);
 
     ui.add_space(4.0);
-    header(ui, &p, editor, density_map);
+    header(ui, &p, editor, density_map, checking);
     ui.add_space(6.0);
     auto_switches(ui, &p, editor);
     ui.add_space(8.0);
@@ -456,7 +490,10 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, density_map: &mut bool) {
     ui.add_space(8.0);
 
     let issues = editor.issues().to_vec();
-    if issues.is_empty() {
+    if issues.is_empty() && checking {
+        // Nothing to say yet: the header says why.
+        ui.add_space(24.0);
+    } else if issues.is_empty() {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
             let _ = badge_widget(ui, tr("check.ready"), p.ok);
@@ -490,6 +527,7 @@ pub fn simple_card(ui: &mut Ui, editor: &mut Editor) -> Rect {
     ui.add_space(10.0);
 
     let issues = editor.issues().to_vec();
+    let checking = shows_checking(ui, editor);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(tr("check.before"))
@@ -499,6 +537,9 @@ pub fn simple_card(ui: &mut Ui, editor: &mut Editor) -> Rect {
         ui.with_layout(
             Layout::right_to_left(Align::Center),
             |ui| match highest_severity(&issues) {
+                _ if checking => {
+                    let _ = badge_widget(ui, tr("jobs.checking"), p.ink2);
+                }
                 None => {
                     let _ = badge_widget(ui, tr("check.ready"), p.ok);
                 }
@@ -512,7 +553,9 @@ pub fn simple_card(ui: &mut Ui, editor: &mut Editor) -> Rect {
     ui.add_space(8.0);
 
     if issues.is_empty() {
-        widgets::muted_text(ui, &p, tr("check.no_issues"));
+        if !checking {
+            widgets::muted_text(ui, &p, tr("check.no_issues"));
+        }
     } else {
         for (index, issue) in issues.iter().enumerate() {
             let color = severity_color(issue.severity, &p);

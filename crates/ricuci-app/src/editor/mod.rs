@@ -40,6 +40,7 @@ use ricuci_doc::{
     Object, ObjectBody, ObjectId, StitchCache, StitchError, Thread, Vec2,
 };
 use ricuci_formats::Format;
+use ricuci_jobs::{Job, JobFonts};
 
 use crate::actions::{self, Disabled};
 use crate::mesh::{self, StitchMesh};
@@ -158,6 +159,17 @@ pub struct NodeRef {
     pub index: usize,
 }
 
+/// Where the sewing check of the current generation is (ADR 0029).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckState {
+    /// Still to be made, here or by a job.
+    Due,
+    /// Asked with [`Editor::check_job`].
+    Asked,
+    /// [`Editor::issues`] are those of this generation.
+    Done,
+}
+
 /// The open document and the state of the editing.
 #[derive(Debug)]
 pub struct Editor {
@@ -201,8 +213,13 @@ pub struct Editor {
     /// and the status bar count them).
     stitches: HashMap<ObjectId, usize>,
     mesh: Arc<StitchMesh>,
-    /// Findings of the sewing check, as of the last refresh.
+    /// Findings of the sewing check: those of the last one that ended.
     issues: Vec<Issue>,
+    check: CheckState,
+    /// The check runs in a job: [`Editor::refresh`] leaves it due.
+    check_in_job: bool,
+    /// Someone read the document of this generation before its findings came.
+    read_early: bool,
     /// Density map and the generation it was built for.
     density: Option<(u64, Arc<DensityGrid>)>,
     /// Order with the fewest colour changes and the generation it was
@@ -284,13 +301,18 @@ impl Editor {
             stitches: HashMap::new(),
             mesh: Arc::default(),
             issues: Vec::new(),
+            check: CheckState::Due,
+            check_in_job: false,
+            read_early: false,
             density: None,
             optimal_order: None,
             outlines: RefCell::default(),
             selection_box: RefCell::default(),
             joins: RefCell::default(),
         };
-        editor.refresh();
+        // The check waits for the first `refresh`: the app opens the file
+        // before it says who runs it.
+        editor.rebuild();
         editor
     }
 
@@ -622,11 +644,23 @@ impl Editor {
     }
 
     /// Rebuilds the export and the mesh if the document changed since the last
-    /// call. Returns `true` when it did.
+    /// call, and returns `true` when it did. Then runs the sewing check, unless
+    /// a job does ([`Self::set_check_in_job`]).
     pub fn refresh(&mut self) -> bool {
-        if !self.stale {
-            return false;
+        let rebuilt = self.stale;
+        if rebuilt {
+            self.rebuild();
         }
+        if self.check == CheckState::Due && !self.check_in_job {
+            self.issues = check::check(&self.doc, &self.output, &mut self.cache);
+            self.check = CheckState::Done;
+        }
+        rebuilt
+    }
+
+    /// The export, the mesh and the counts of the document as it is now; the
+    /// findings stay the ones before.
+    fn rebuild(&mut self) {
         self.stale = false;
         let output = self.doc.to_machine(&mut self.cache);
         self.cache.retain(&self.doc);
@@ -655,14 +689,78 @@ impl Editor {
                 (span.id, count)
             })
             .collect();
-        self.issues = check::check(&self.doc, &output, &mut self.cache);
         self.output = Arc::new(output);
         self.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.check = CheckState::Due;
+        self.read_early = false;
+    }
+
+    /// Whether the check runs in a job from now on (ADR 0029): the app takes
+    /// it with [`Self::check_job`] and gives the findings back with
+    /// [`Self::set_issues`]. Otherwise [`Self::refresh`] runs it.
+    pub fn set_check_in_job(&mut self, in_job: bool) {
+        if !in_job && self.check == CheckState::Asked {
+            self.check = CheckState::Due;
+        }
+        self.check_in_job = in_job;
+    }
+
+    /// The check of this generation, to run in a job; once per generation, and
+    /// `None` while the document is ahead of it.
+    pub fn check_job(&mut self) -> Option<(u64, Job)> {
+        if !self.check_in_job || self.stale || self.check != CheckState::Due {
+            return None;
+        }
+        self.check = CheckState::Asked;
+        let job = Job::Check {
+            document: Arc::new(self.doc.clone()),
+            fonts: JobFonts::of(&self.doc, self.cache.fonts()),
+        };
+        Some((self.generation, job))
+    }
+
+    /// The findings of the job of `generation`; `None` when it failed, and the
+    /// earlier ones stay. Dropped (`false`) when the design changed meanwhile.
+    pub fn set_issues(&mut self, generation: u64, issues: Option<Vec<Issue>>) -> bool {
+        if generation != self.generation || self.check != CheckState::Asked {
+            return false;
+        }
+        self.check = CheckState::Done;
+        if let Some(issues) = issues {
+            self.issues = issues;
+        }
+        if self.read_early {
+            // Who keeps something made from the findings, by generation,
+            // makes it again.
+            self.read_early = false;
+            self.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
         true
     }
 
-    /// Findings of the sewing check, as of the last refresh, in the order of
-    /// `ricuci_doc::check` (errors first).
+    /// Says that something is being made from [`Self::issues`] and kept by
+    /// generation (the pages): when findings still on their way arrive, they
+    /// start a new generation.
+    pub fn note_issues_read(&mut self) {
+        self.read_early |= self.is_checking();
+    }
+
+    /// [`Self::check_job`] has a job to give.
+    #[must_use]
+    pub fn check_waits(&self) -> bool {
+        self.check_in_job && !self.stale && self.check == CheckState::Due
+    }
+
+    /// The findings of the document as it is now are not there yet:
+    /// [`Self::issues`] are the ones before.
+    #[must_use]
+    pub fn is_checking(&self) -> bool {
+        self.check_in_job && (self.stale || self.check != CheckState::Done)
+    }
+
+    /// Findings of the sewing check, in the order of `ricuci_doc::check`
+    /// (errors first): as of the last refresh, or of the last job that ended
+    /// ([`Self::is_checking`]).
     #[must_use]
     pub fn issues(&self) -> &[Issue] {
         &self.issues
@@ -672,9 +770,14 @@ impl Editor {
     ///
     /// # Errors
     ///
-    /// [`CommandError::Empty`] for an issue without a correction; the error of
-    /// the command otherwise. Nothing changes on error.
+    /// [`CommandError::Empty`] for an issue without a correction, and while
+    /// the findings are of an earlier design: their corrections could undo the
+    /// last change. The error of the command otherwise. Nothing changes on
+    /// error.
     pub fn fix(&mut self, issue: &Issue) -> Result<(), CommandError> {
+        if self.is_checking() {
+            return Err(CommandError::Empty);
+        }
         let fix = issue.fix.clone().ok_or(CommandError::Empty)?;
         self.execute_as(fix, CommandKind::Fix)
     }
@@ -683,8 +786,12 @@ impl Editor {
     ///
     /// # Errors
     ///
-    /// [`CommandError::Empty`] when no correction applies.
+    /// [`CommandError::Empty`] when no correction applies, and as in
+    /// [`Self::fix`].
     pub fn fix_all(&mut self) -> Result<(), CommandError> {
+        if self.is_checking() {
+            return Err(CommandError::Empty);
+        }
         let command = check::fix_all_with(&self.doc, &self.issues, self.cache.fonts())
             .ok_or(CommandError::Empty)?;
         self.execute_as(command, CommandKind::FixAll)
@@ -815,6 +922,23 @@ impl Editor {
     /// Remembers the current state as saved.
     pub fn mark_saved(&mut self) {
         self.history.mark_saved();
+    }
+
+    /// The id of the document, made with `make` the first time (ADR 0028,
+    /// point 1). The id is metadata: no Annulla step, the document does not
+    /// become changed.
+    pub fn ensure_document_id(&mut self, make: impl FnOnce() -> String) -> String {
+        if let Some(id) = self
+            .doc
+            .id
+            .as_ref()
+            .filter(|id| ricuci_doc::is_document_id(id))
+        {
+            return id.clone();
+        }
+        let id = make();
+        self.doc.id = Some(id.clone());
+        id
     }
 
     /// After every change: export and mesh are stale, and the selection keeps
@@ -958,6 +1082,76 @@ mod tests {
             .unwrap();
         editor.refresh();
         (editor, ids)
+    }
+
+    #[test]
+    fn a_check_in_a_job_keeps_the_findings_before() {
+        let mut editor = Editor::new();
+        editor.set_check_in_job(true);
+        let nodes = [-20.0, 20.0].map(|x| ricuci_doc::Node {
+            pos: Vec2::new(x, 0.0),
+            kind: ricuci_doc::NodeKind::Corner,
+        });
+        let line = ricuci_doc::Shape {
+            nodes: nodes.to_vec(),
+            closed: false,
+        };
+        let stitch = ricuci_doc::StitchSpec::Satin(ricuci_doc::SatinParams {
+            width: 8.0,
+            ..ricuci_doc::SatinParams::default()
+        });
+        let mut wide = Object {
+            id: editor.document().new_ids(1)[0],
+            name: "colonna".into(),
+            thread: None,
+            body: ObjectBody::shape(line, stitch),
+        };
+        editor.add_object(wide.clone()).unwrap();
+        let _ = editor.refresh();
+        let (first, _) = editor.check_job().unwrap();
+        assert!(editor.is_checking());
+        assert!(editor.check_job().is_none(), "asked once");
+
+        // The design changes before the answer: it is dropped.
+        wide.id = editor.document().new_ids(1)[0];
+        editor.add_object(wide).unwrap();
+        assert!(editor.check_job().is_none(), "ahead of the export");
+        let _ = editor.refresh();
+        assert!(!editor.set_issues(first, Some(Vec::new())));
+        let (second, job) = editor.check_job().unwrap();
+        let output = ricuci_jobs::run(&job, &ricuci_jobs::Cancel::new());
+        let ricuci_jobs::JobOutput::Checked(issues) = output else {
+            panic!("{output:?}");
+        };
+        assert!(!issues.is_empty());
+        assert!(editor.set_issues(second, Some(issues.clone())));
+        assert!(!editor.is_checking());
+        assert_eq!(editor.generation(), second);
+        editor.stale = true;
+        editor.set_check_in_job(false);
+        let _ = editor.refresh();
+        assert_eq!(editor.issues(), issues);
+    }
+
+    #[test]
+    fn findings_read_too_early_start_a_generation() {
+        let mut editor = Editor::new();
+        editor.set_check_in_job(true);
+        editor.stale = true;
+        let _ = editor.refresh();
+        let (asked, _) = editor.check_job().unwrap();
+        editor.note_issues_read();
+        assert!(editor.set_issues(asked, Some(Vec::new())));
+        assert_ne!(editor.generation(), asked);
+        assert!(!editor.is_checking());
+        assert!(editor.check_job().is_none());
+    }
+
+    #[test]
+    fn nothing_is_fixed_from_old_findings() {
+        let mut editor = Editor::new();
+        editor.set_check_in_job(true);
+        assert_eq!(editor.fix_all(), Err(CommandError::Empty));
     }
 
     #[test]

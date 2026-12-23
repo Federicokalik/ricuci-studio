@@ -7,7 +7,9 @@
     <meta name="color-scheme" content="light dark" />
     <title>Ricuci Studio</title>
     <link data-trunk rel="icon" href="favicon.svg" />
-    <link data-trunk rel="rust" href="../crates/ricuci-app/Cargo.toml" data-bin="ricuci-app" data-wasm-opt="z" />
+    <link data-trunk rel="rust" href="../crates/ricuci-app/Cargo.toml" data-type="main" data-bin="ricuci-app" data-wasm-opt="z" />
+    <!-- The jobs off the interface thread (ADR 0029): `ricuci-worker_loader.js`. -->
+    <link data-trunk rel="rust" href="../crates/ricuci-worker/Cargo.toml" data-type="worker" data-bin="ricuci-worker" data-loader-shim data-wasm-opt="z" />
     <style>
       html, body { margin: 0; height: 100%; overflow: hidden; background: #F3F1EC; }
       @media (prefers-color-scheme: dark) { html, body { background: #121210; } }

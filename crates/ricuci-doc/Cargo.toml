@@ -11,8 +11,11 @@ publish.workspace = true
 ricuci-geom.workspace = true
 ricuci-stitch.workspace = true
 ricuci-text.workspace = true
+ricuci-threads.workspace = true
+miniz_oxide.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+usvg.workspace = true
 
 [lints]
 workspace = true

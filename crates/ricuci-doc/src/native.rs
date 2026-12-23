@@ -160,6 +160,10 @@ struct DocumentFile {
     /// files of designs without production data keep their bytes.
     #[serde(default, skip_serializing_if = "ProductionFile::is_empty")]
     production: ProductionFile,
+    /// P9 (ADR 0028, point 2): absent until the app gives the document an
+    /// id, so older files keep their bytes. A malformed id reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
 }
 /// Production data. A fabric key this version does not know reads as none.
 #[derive(Serialize, Deserialize, Default)]
@@ -666,6 +670,7 @@ impl From<&Document> for DocumentFile {
             settings: d.settings.into(),
             next_id: d.next_id,
             production: (&d.production).into(),
+            id: d.id.clone(),
         }
     }
 }
@@ -678,6 +683,7 @@ impl From<DocumentFile> for Document {
             settings: d.settings.into(),
             next_id: d.next_id,
             production: d.production.into(),
+            id: d.id.filter(|id| crate::document::is_document_id(id)),
         }
     }
 }

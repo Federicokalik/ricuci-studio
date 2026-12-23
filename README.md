@@ -5,12 +5,12 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P8 «Produzione» completata il 2026-12-23: divisione su più
-> telai con segni di allineamento, simulazione sui tessuti e scheda di lavoro
-> A4, stampa di posizionamento 1:1 in PDF, invio su chiavetta o cartella con
-> il controllo di compatibilità per marca, coda di produzione. Restano da fare
-> le prove fisiche (carta, chiavetta, download). Prossima fase: P9, gestione
-> (vedi [ROADMAP](docs/ROADMAP.md)).
+> **Stato:** P9 «Gestione» completata il 2026-12-23: primo avvio con 171
+> modelli di macchina verificati, Home, Libreria di 21 138 fili e dei
+> disegni, conversione in blocco con rapporto, cronologia delle versioni con
+> confronto e ripristino, impostazioni, import SVG, lavoro fuori dal thread
+> (Web Worker nel browser). Prossima fase: A1, alpha pubblica 0.0.9 su
+> GitHub (vedi [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve
 

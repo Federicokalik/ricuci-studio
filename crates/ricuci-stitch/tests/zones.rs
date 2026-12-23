@@ -517,15 +517,16 @@ fn square_with_576_holes() -> Region {
 
 /// Review R2 (third round): every fill has a limit of work, counted in units
 /// that depend only on the shape and the parameters. Past it the fill has no
-/// points, within a few hundred milliseconds. A simple fill of a convex
-/// polygon of 6000 vertices cost 0.24 s, and its cost grew with the square
-/// of the vertices: the inset of the underlay and every travel check every
-/// vertex against every edge.
+/// points, within a few hundred milliseconds. The convex polygon of 6000
+/// vertices was past it too, because every inset checked every vertex against
+/// every edge. Since P9 (ADR 0030, point 3) the inset of a large convex
+/// polygon is no longer quadratic: the polygon has its points, in the same
+/// time limit.
 #[test]
 fn heavy_fills_stop_early() {
-    for (name, region) in [
-        ("convex polygon of 6000 vertices", polygon_6000()),
-        ("square with 24 × 24 holes", square_with_576_holes()),
+    for (name, region, sewn) in [
+        ("convex polygon of 6000 vertices", polygon_6000(), true),
+        ("square with 24 × 24 holes", square_with_576_holes(), false),
     ] {
         let start = std::time::Instant::now();
         let result = fill(&region, &FillParams::default());
@@ -534,7 +535,11 @@ fn heavy_fills_stop_early() {
             "{name}: {:?} in {elapsed} ms",
             result.as_ref().map(Vec::len)
         );
-        assert_eq!(result, Err(StitchError::TooLarge), "{name}");
+        if sewn {
+            assert!(result.is_ok_and(|points| !points.is_empty()), "{name}");
+        } else {
+            assert_eq!(result, Err(StitchError::TooLarge), "{name}");
+        }
         if !cfg!(debug_assertions) {
             assert!(elapsed < 300, "{name}: {elapsed} ms, limit 300 ms");
         }

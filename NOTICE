@@ -97,3 +97,34 @@ Font
 
 I font in crates/ricuci-app/assets/fonts/ sono sotto SIL Open Font License
 1.1, con la licenza accanto ai file.
+
+Cataloghi dei fili
+------------------
+
+I cataloghi dei fili di crates/ricuci-threads (tabelle generate in
+src/catalogs.rs) vengono dai file in data/threads/ (ADR 0026); fonti,
+versioni ed esclusioni in data/threads/README.md.
+
+Ink/Stitch
+  https://github.com/inkstitch/inkstitch — GNU General Public License
+  versione 3 o successiva (GPL-3.0-or-later), Copyright (c) 2010 Authors.
+  Palette dei fili della cartella palettes/ (70 file), al commit
+  17704fb6ee8b0a73c3695f03b7f642389852b091; testo della licenza in
+  data/threads/inkstitch/LICENSE.
+
+KXStitch
+  https://invent.kde.org/graphics/kxstitch — GNU General Public License
+  versione 2 o successiva (GPL-2.0-or-later), usata qui come GPL-3.0;
+  Stephen Allewell e i contributori di KXStitch. Schemi dmc.xml, anchor.xml
+  e madeira.xml della cartella schemes/, al commit
+  cc0743a5ccbf03601b2ec5eb9e4f662e9d08feee; testo della licenza in
+  data/threads/kxstitch/COPYING.
+
+pyembroidery
+  Le tabelle JEF, SEW, HUS e SHV dei formati (vedi sopra, MIT) diventano anche
+  cataloghi della Libreria.
+
+Questi dati, sotto GPL versione 3 o successiva, si combinano con Ricuci
+Studio (AGPL-3.0-or-later) secondo la sezione 13 delle due licenze. I colori
+dei cataloghi sono stime: gli equivalenti fra marchi che Ricuci calcola sono
+approssimati e non sono equivalenze ufficiali dei produttori.

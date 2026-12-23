@@ -45,3 +45,9 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0022](0022-divisione-su-piu-telai.md) | Divisione su più telai | Accettato |
 | [0023](0023-macchine-invio-coda.md) | Macchine, compatibilità, simulazione, invio e coda | Accettato |
 | [0024](0024-schede-e-stampa-pdf.md) | Schede e stampa 1:1 in PDF | Accettato |
+| [0025](0025-primo-avvio-macchine-impostazioni.md) | Primo avvio, modelli di macchina, impostazioni e Home | Accettato |
+| [0026](0026-libreria-fili-e-disegni.md) | Libreria dei fili e dei disegni | Accettato |
+| [0027](0027-conversione-in-blocco.md) | Conversione in blocco | Accettato |
+| [0028](0028-cronologia-delle-versioni.md) | Cronologia delle versioni | Accettato |
+| [0029](0029-lavoro-fuori-dal-thread.md) | Lavoro fuori dal thread dell'interfaccia | Accettato |
+| [0030](0030-import-svg-e-forme-grandi.md) | Import SVG e forme di migliaia di vertici | Accettato |

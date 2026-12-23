@@ -144,6 +144,12 @@ pub enum Command {
     /// Several commands as one step, in order. If one fails, the ones before
     /// it are undone and the document is unchanged.
     Batch(Vec<Command>),
+    /// Replaces the whole document with a version of it (ADR 0028, point 7);
+    /// its inverse carries the document it replaced.
+    Restore {
+        /// The document to restore; it must pass validation.
+        document: Box<Document>,
+    },
 }
 
 /// The label of a step of the history. The app translates it
@@ -198,6 +204,8 @@ pub enum CommandKind {
     FixAll,
     /// A text edited on the lettering page.
     Text,
+    /// A version restored from the history (ADR 0028).
+    Restore,
     /// Anything else (inverses, batches).
     Edit,
 }
@@ -229,6 +237,7 @@ impl Command {
             Self::SetText { .. } => CommandKind::Text,
             Self::ReplaceObjects { .. } | Self::SetNextId(_) => CommandKind::Edit,
             Self::Batch(commands) => commands.first().map_or(CommandKind::Edit, Self::kind),
+            Self::Restore { .. } => CommandKind::Restore,
         }
     }
 
@@ -264,6 +273,12 @@ impl Command {
             Self::Batch(commands) => commands
                 .iter()
                 .fold(0usize, |sum, c| sum.saturating_add(c.held_bytes())),
+            Self::Restore { document } => document
+                .objects
+                .iter()
+                .fold(document.production.text_bytes(), |sum, o| {
+                    sum.saturating_add(object_bytes(o))
+                }),
         };
         own.saturating_add(inner)
     }
@@ -346,6 +361,13 @@ impl Command {
                 }
                 inverses.reverse();
                 Ok(Self::Batch(inverses))
+            }
+            Self::Restore { document } => {
+                crate::validate::document(document)?;
+                let old = std::mem::replace(doc, (**document).clone());
+                Ok(Self::Restore {
+                    document: Box::new(old),
+                })
             }
             Self::AddObjects { index, objects } => {
                 if objects.is_empty() {

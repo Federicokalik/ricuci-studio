@@ -282,6 +282,13 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
                 ids: vec![ObjectId(2)],
             },
         ]),
+        Command::Restore {
+            document: Box::new({
+                let mut version = doc.clone();
+                version.objects.truncate(1);
+                version
+            }),
+        },
     ];
     // Exhaustive: a new variant needs a case in the list above.
     for command in &commands {
@@ -303,6 +310,7 @@ fn one_of_each(doc: &Document) -> Vec<Command> {
             | Command::SetProduction { .. }
             | Command::SetBlockPoints { .. }
             | Command::SetText { .. }
+            | Command::Restore { .. }
             | Command::Batch(_) => {}
         }
     }

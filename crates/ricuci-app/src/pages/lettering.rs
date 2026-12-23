@@ -7,9 +7,10 @@
 //!
 //! # Work of a frame
 //!
-//! - The preview is made once per change. While a key or a slider changes the
-//!   text, the page shows the outline of the letters, which is quick to make;
-//!   the stitches follow [`PAUSE_S`] after the last change.
+//! - The preview is made once per change. The page shows at once the outline of
+//!   the letters, which is quick to make; the stitches are a job
+//!   (`crate::jobs`) and take its place when they arrive. They are asked for
+//!   [`PAUSE_S`] after the last change of a key or a slider.
 //! - What is on the screen is one mesh ([`Drawn`]), made again only when the
 //!   preview, its place or its colours change, with the lines thinned to the
 //!   screen ([`thin_lines`]). The Appliqué page draws its stitches the same
@@ -28,18 +29,19 @@ use eframe::egui::{
     Shape as EguiShape, Stroke, StrokeKind, Ui, Vec2 as ScreenVec2, WidgetInfo,
 };
 use ricuci_doc::auto;
-use ricuci_doc::machine::Command as MachineCommand;
 use ricuci_doc::{
     Bounds, BuiltinFont, Command, CommandKind, Document, FillParams, Font, FontRef, Object,
     ObjectBody, ObjectId, Placement, RunningParams, SatinFillParams, SatinParams, Shape,
     StitchCache, StitchSpec, TextLayout, TextObject, TextSpec, TextStitch, Thread, Vec2,
 };
+use ricuci_jobs::{Job, JobFonts, JobOutput};
 use ricuci_text::{Category, LayoutSpec, layout as text_layout, missing as missing_glyphs};
 
 use crate::app::RicuciApp;
 use crate::fonts;
 use crate::format;
 use crate::i18n::{tr, tr_args};
+use crate::jobs;
 use crate::pages::Page;
 use crate::panels::{check, widgets};
 use crate::theme::{self, Palette};
@@ -342,7 +344,7 @@ struct Drawn {
 /// Stitches and statistics of the preview, built once per change.
 #[derive(Clone, Debug, Default)]
 struct Preview {
-    /// The stitches, or the outline of the letters while the text changes.
+    /// The stitches, or the outline of the letters until they arrive.
     lines: Vec<Vec<Vec2>>,
     bounds: Option<Bounds>,
     stitches: usize,
@@ -383,6 +385,8 @@ struct State {
     /// Time of the last change whose stitches are still to be made: the
     /// preview shows the outline of the letters.
     pending: Option<f64>,
+    /// The request of the stitches on their way (`crate::jobs`).
+    asked: Option<jobs::JobId>,
     preview: Arc<Preview>,
     drawn: Option<Drawn>,
     /// Built glyph outlines of the family names in the font list, by font.
@@ -415,6 +419,7 @@ impl State {
             dirty: true,
             typing: false,
             pending: None,
+            asked: None,
             preview: Arc::default(),
             drawn: None,
             samples: Arc::default(),
@@ -544,10 +549,10 @@ impl State {
     }
 
     /// Makes the preview follow the changes since the last call (module
-    /// documentation). The stitches that waited for a pause are made only
+    /// documentation). The stitches that waited for a pause are asked for only
     /// with `settle`, once the fields of the frame had their say: a key may
     /// come in the very frame the pause ends.
-    fn sync(&mut self, ctx: &egui::Context, editor: &crate::editor::Editor, settle: bool) {
+    fn sync(&mut self, ctx: &egui::Context, app: &mut RicuciApp, settle: bool) {
         let now = ctx.input(|input| input.time);
         let changed = self.dirty || self.typing;
         if self.typing || (self.dirty && self.preview.stitches > HEAVY_STITCHES) {
@@ -558,19 +563,36 @@ impl State {
         self.dirty = false;
         self.typing = false;
         let wait = self.pending.map(|since| since + PAUSE_S - now);
-        match wait {
+        let ask = match wait {
             Some(wait) if wait > 0.0 => {
-                if changed {
-                    self.show_preview(build_outline_preview(self, editor));
-                }
                 ctx.request_repaint_after(Duration::from_secs_f64(wait));
+                false
             }
-            Some(_) if settle => {
-                self.pending = None;
-                self.show_preview(build_preview(self, editor));
+            Some(_) => settle,
+            None => changed,
+        };
+        if changed {
+            // The stitches of the text before are no longer wanted.
+            if self.asked.take().is_some() {
+                app.jobs.cancel(jobs::Key::Lettering);
             }
-            None if changed => self.show_preview(build_preview(self, editor)),
-            _ => {}
+            self.show_preview(build_outline_preview(self, app.editor()));
+        }
+        if ask {
+            self.pending = None;
+            let document = Arc::new(draft(self, app.editor()).doc);
+            let fonts = JobFonts::of(&document, app.editor().fonts());
+            let job = Job::Lettering { document, fonts };
+            self.asked = Some(app.jobs.submit(jobs::Key::Lettering, job));
+        }
+        if self.asked.is_some()
+            && let Some((id, output)) = app.jobs.take(jobs::Key::Lettering)
+            && self.asked == Some(id)
+        {
+            self.asked = None;
+            if let Some(preview) = stitched_preview(self, output) {
+                self.show_preview(preview);
+            }
         }
     }
 
@@ -948,12 +970,8 @@ fn draft(state: &State, editor: &crate::editor::Editor) -> Draft {
             },
         });
     }
-    let mut cache = StitchCache::new();
-    if !matches!(spec.font, FontRef::Builtin(_))
-        && let Some(font) = font
-    {
-        cache.add_font(font.clone());
-    }
+    // The fonts already read: those of the application are megabytes.
+    let cache = StitchCache::with_fonts(editor.fonts().clone());
     Draft {
         doc,
         cache,
@@ -1007,76 +1025,22 @@ fn build_outline_preview(state: &State, editor: &crate::editor::Editor) -> Previ
     }
 }
 
-fn build_preview(state: &State, editor: &crate::editor::Editor) -> Preview {
-    let Draft {
-        doc,
-        mut cache,
-        missing,
-        font_missing,
-        empty,
-    } = draft(state, editor);
-    let ids: Vec<ObjectId> = doc.objects.iter().map(|object| object.id).collect();
-    let output = doc.to_machine(&mut cache);
-
-    let mut lines: Vec<Vec<Vec2>> = Vec::new();
-    let mut current: Vec<Vec2> = Vec::new();
-    let mut stitches = 0usize;
-    let mut previous_stitch = false;
-    for record in &output.design.records {
-        match record.command {
-            MachineCommand::Stitch => {
-                stitches = stitches.saturating_add(1);
-                let point = Vec2::new(record.x / 10.0, -record.y / 10.0);
-                if previous_stitch && !current.is_empty() {
-                    current.push(point);
-                } else {
-                    if current.len() >= 2 {
-                        lines.push(std::mem::take(&mut current));
-                    } else {
-                        current.clear();
-                    }
-                    current.push(point);
-                }
-                previous_stitch = true;
-            }
-            MachineCommand::Jump
-            | MachineCommand::Trim
-            | MachineCommand::Stop
-            | MachineCommand::ColorChange
-            | MachineCommand::End => {
-                if current.len() >= 2 {
-                    lines.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-                previous_stitch = false;
-            }
-        }
-    }
-    if current.len() >= 2 {
-        lines.push(current);
-    }
-
-    let mut bounds = doc.bounds_of_with(&cache, &ids);
-    if bounds.is_none() {
-        let mut points = lines.iter().flat_map(|line| line.iter().copied());
-        if let Some(first) = points.next() {
-            let mut b = Bounds::point(first);
-            for point in points {
-                b = b.including(point);
-            }
-            bounds = Some(b);
-        }
-    }
-    Preview {
-        lines,
-        bounds,
-        stitches,
-        minutes: estimated_minutes(stitches),
-        missing,
-        font_missing,
-        empty,
-    }
+/// The preview with the stitches of `output`; `None` when the job failed,
+/// and the outline stays.
+fn stitched_preview(state: &State, output: JobOutput) -> Option<Preview> {
+    let JobOutput::Lettering(made) = output else {
+        log::error!("the preview has no stitches: {output:?}");
+        return None;
+    };
+    Some(Preview {
+        lines: made.lines,
+        bounds: made.bounds,
+        stitches: made.stitches,
+        minutes: estimated_minutes(made.stitches),
+        missing: state.preview.missing.clone(),
+        font_missing: state.preview.font_missing,
+        empty: state.preview.empty,
+    })
 }
 
 /// Draws the page.
@@ -1118,7 +1082,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         .map_or_else(|| family_of(&state.font), |entry| entry.style.clone())
         .to_lowercase();
 
-    state.sync(&ctx, app.editor(), false);
+    state.sync(&ctx, app, false);
 
     let mut header_action: Option<HeaderAction> = None;
     let mut chosen_kind: Option<Kind> = None;
@@ -1147,7 +1111,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         state.kind = kind;
         state.dirty = true;
     }
-    state.sync(&ctx, app.editor(), false);
+    state.sync(&ctx, app, false);
 
     egui::Panel::left("lettering_left")
         .exact_size(LEFT_WIDTH)
@@ -1166,7 +1130,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
                     left_contents(ui, app, &mut state, palette, &entries)
                 });
         });
-    state.sync(&ctx, app.editor(), false);
+    state.sync(&ctx, app, false);
 
     egui::Panel::right("lettering_right")
         .exact_size(RIGHT_WIDTH)
@@ -1183,7 +1147,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| right_contents(ui, app, &mut state, palette));
         });
-    state.sync(&ctx, app.editor(), true);
+    state.sync(&ctx, app, true);
 
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(palette.stage))
@@ -1192,7 +1156,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         });
 
     banners(&ctx, app, &mut state, palette, min_height, &style_lower);
-    state.sync(&ctx, app.editor(), false);
+    state.sync(&ctx, app, false);
 
     let mut leave = header_action == Some(HeaderAction::Cancel);
     let mut primary = header_action == Some(HeaderAction::Primary);
@@ -1206,6 +1170,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
     }
 
     if leave {
+        app.jobs.cancel(jobs::Key::Lettering);
         ctx.data_mut(|data| data.remove::<State>(id));
         app.page = Page::Editor;
         return;
@@ -1217,6 +1182,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
             insert_into_drawing(app, &state)
         };
         if ok {
+            app.jobs.cancel(jobs::Key::Lettering);
             ctx.data_mut(|data| data.remove::<State>(id));
             app.page = Page::Editor;
             return;

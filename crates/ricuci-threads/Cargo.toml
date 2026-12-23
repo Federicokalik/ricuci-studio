@@ -1,0 +1,15 @@
+[package]
+name = "ricuci-threads"
+description = "Thread colour catalogues of Ricuci Studio: brands and lines, CIEDE2000 colour distance, equivalents between brands and the nearest owned thread."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Only `std` (ADR 0026, point 1). New dependencies only through the
+# coordinator (ADR 0009).
+[dependencies]
+
+[lints]
+workspace = true

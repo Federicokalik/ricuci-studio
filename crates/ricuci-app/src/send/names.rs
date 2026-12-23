@@ -20,19 +20,27 @@ pub(super) fn temporary_name(name: &str) -> String {
 }
 
 /// Checks every name before anything is written. Two names that are the same
-/// file on a disk that ignores case are refused too: the second would replace
-/// the first without asking.
+/// file on a disk that ignores case, or on one that stores accents in another
+/// Unicode form (macOS keeps names decomposed), are refused too: the second
+/// would replace the first without asking.
 pub(super) fn check_names(files: &[OutFile]) -> Result<(), SendError> {
     let mut seen = BTreeSet::new();
     for file in files {
-        if !is_safe_name(&file.name) || !seen.insert(file.name.to_lowercase()) {
+        if !is_safe_name(&file.name) || !seen.insert(same_file_key(&file.name)) {
             return Err(SendError::BadName(file.name.clone()));
         }
     }
     Ok(())
 }
 
-fn is_safe_name(name: &str) -> bool {
+/// The key under which two names are the same file: lower case, then
+/// composed (NFC).
+pub(crate) fn same_file_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    name.to_lowercase().nfc().collect()
+}
+
+pub(crate) fn is_safe_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_FILE_NAME_BYTES
         && !name.chars().any(is_forbidden_in_name)
@@ -110,5 +118,10 @@ mod tests {
             Err(SendError::BadName("rosa.PES".into()))
         );
         assert_eq!(check_names(&[file("a.pes"), file("b.pes")]), Ok(()));
+        // «è» composed and decomposed (e + combining grave) is one file.
+        assert_eq!(
+            check_names(&[file("Ros\u{e8}.pes"), file("rose\u{300}.PES")]),
+            Err(SendError::BadName("rose\u{300}.PES".into()))
+        );
     }
 }

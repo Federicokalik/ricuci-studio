@@ -58,10 +58,14 @@ use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, fmt};
 
 use crate::{Path, Region, Vec2, flatten};
 
+mod clearance;
 mod snap;
 mod work;
 
-use snap::{Bounds, Bvh, ray_left, snap_round};
+pub(crate) use clearance::Clearance;
+#[cfg(test)]
+use snap::snap_round;
+use snap::{Bounds, Bvh, fragments, ray_left};
 pub use work::Work;
 use work::{RING_VERTEX_MEMORY, SEGMENT_MEMORY};
 
@@ -206,8 +210,11 @@ fn grid_segments(rings: &[Ring]) -> Result<Vec<GridSegment>, BooleanError> {
     Ok(segments)
 }
 
+/// Cross product of two grid vectors. Grid coordinates stay within 2²² and
+/// their differences within 2²³ ([`MAX_BOOLEAN_COORDINATE_MM`]): the products
+/// fit in `i64`.
 fn cross(ax: i64, ay: i64, bx: i64, by: i64) -> i128 {
-    i128::from(ax) * i128::from(by) - i128::from(ay) * i128::from(bx)
+    i128::from(ax * by - ay * bx)
 }
 
 fn orientation(a: GridPoint, b: GridPoint, c: GridPoint) -> i128 {
@@ -358,6 +365,18 @@ struct Edge {
     count: [i32; 2],
 }
 
+impl Edge {
+    fn of(segment: GridSegment) -> Self {
+        let mut count = [0; 2];
+        count[usize::from(segment.group)] = if segment.forward { 1 } else { -1 };
+        Self {
+            start: segment.start,
+            end: segment.end,
+            count,
+        }
+    }
+}
+
 /// Directions around a vertex, counter-clockwise from the positive x axis.
 fn direction_order(a: (i64, i64), b: (i64, i64)) -> Ordering {
     let half = |(x, y): (i64, i64)| u8::from(y < 0 || (y == 0 && x < 0));
@@ -366,8 +385,29 @@ fn direction_order(a: (i64, i64), b: (i64, i64)) -> Ordering {
         .then_with(|| 0_i128.cmp(&cross(a.0, a.1, b.0, b.1)))
 }
 
-/// The distinct edges of the split `segments` (sorted, fully split) with the
-/// windings of each group on their left and right: `(edges, left, right)`.
+/// The distinct edges of the split `segments` (sorted, fully split), each
+/// with its net counts.
+#[cfg(test)]
+fn edges_of(segments: &[GridSegment]) -> Vec<Edge> {
+    merged(segments.iter().map(|&segment| Edge::of(segment)).collect())
+}
+
+/// `edges` with the equal ones merged, sorted by their ends.
+fn merged(mut edges: Vec<Edge>) -> Vec<Edge> {
+    edges.sort_unstable_by_key(|edge| (edge.start, edge.end));
+    edges.dedup_by(|edge, kept| {
+        let same = edge.start == kept.start && edge.end == kept.end;
+        if same {
+            kept.count[0] += edge.count[0];
+            kept.count[1] += edge.count[1];
+        }
+        same
+    });
+    edges
+}
+
+/// The windings of each group on the left and right of `edges`, distinct,
+/// sorted and fully split: `(edges, left, right)`.
 ///
 /// The edges form a plane graph. Its faces come from the order of the edges
 /// around each vertex; crossing an edge from right to left adds its count.
@@ -379,29 +419,9 @@ fn direction_order(a: (i64, i64), b: (i64, i64)) -> Ordering {
 /// plus one ray in the hierarchy per component.
 #[allow(clippy::type_complexity)]
 fn edge_windings(
-    segments: &[GridSegment],
+    edges: Vec<Edge>,
     budget: &mut Work,
 ) -> Result<(Vec<Edge>, Vec<[i32; 2]>, Vec<[i32; 2]>), BooleanError> {
-    budget.spend(segments.len())?;
-    let mut edges: Vec<Edge> = Vec::with_capacity(segments.len());
-    for segment in segments {
-        let sign = if segment.forward { 1 } else { -1 };
-        let group = usize::from(segment.group);
-        match edges.last_mut() {
-            Some(last) if last.start == segment.start && last.end == segment.end => {
-                last.count[group] += sign;
-            }
-            _ => {
-                let mut count = [0; 2];
-                count[group] = sign;
-                edges.push(Edge {
-                    start: segment.start,
-                    end: segment.end,
-                    count,
-                });
-            }
-        }
-    }
     // Half-edge 2e goes from start to end of edge e, 2e + 1 back.
     let half_count = 2 * edges.len();
     // Charged before the half-edges and the hierarchy are allocated: the
@@ -545,11 +565,11 @@ fn edge_windings(
 }
 
 fn boundary_edges(
-    segments: &[GridSegment],
+    edges: Vec<Edge>,
     operation: Operation,
     budget: &mut Work,
 ) -> Result<Vec<(GridPoint, GridPoint)>, BooleanError> {
-    let (edges, left, right) = edge_windings(segments, budget)?;
+    let (edges, left, right) = edge_windings(edges, budget)?;
     let inside = |w: [i32; 2]| {
         let (a, b) = (w[0], w[1]);
         match operation {
@@ -740,6 +760,43 @@ fn ring_bounds(ring: &[Vec2]) -> (Vec2, Vec2) {
     })
 }
 
+/// The distinct edges of the plane graph of `segments`, sorted, fully split.
+///
+/// Equal segments (the bands of an offset share the sides at every vertex)
+/// are snapped once, with their net count. One with a net count of zero still
+/// takes part in the snap rounding, so that the hot pixels, and the result,
+/// are those of all the segments; its fragments have the same winding on both
+/// sides and are dropped.
+fn split_edges(segments: &[GridSegment], work: &mut Work) -> Result<Vec<Edge>, BooleanError> {
+    let distinct = merged(segments.iter().map(|&segment| Edge::of(segment)).collect());
+    // The snap rounding charges the sort of the distinct segments; this is
+    // the share of the equal ones.
+    work.spend_sort(segments.len() - distinct.len())?;
+    let segments: Vec<GridSegment> = distinct
+        .iter()
+        .map(|edge| GridSegment {
+            start: edge.start,
+            end: edge.end,
+            forward: true,
+            group: 0,
+        })
+        .collect();
+    let mut edges = Vec::with_capacity(segments.len());
+    let mut count = 0_usize;
+    fragments(&segments, work, |index, start, end, along| {
+        count += 1;
+        let [a, b] = distinct[index].count;
+        if (a, b) != (0, 0) {
+            let count = if along { [a, b] } else { [-a, -b] };
+            edges.push(Edge { start, end, count });
+        }
+    })?;
+    work.spend(count)?;
+    let mut edges = merged(edges);
+    edges.retain(|edge| edge.count != [0, 0]);
+    Ok(edges)
+}
+
 fn overlay(
     a: &[Ring],
     b: &[Ring],
@@ -762,9 +819,8 @@ fn overlay(
         segment.group = 1;
     }
     segments.extend(other);
-    segments.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
-    let segments = snap_round(&segments, work)?;
-    let edges = boundary_edges(&segments, operation, work)?;
+    let edges = split_edges(&segments, work)?;
+    let edges = boundary_edges(edges, operation, work)?;
     let rings = trace_rings(&edges, work)?;
     canonical_area(rings, work)
 }
@@ -1276,7 +1332,7 @@ mod tests {
         let windings = |ring: Ring| {
             let segments = split_segments(&grid_segments(&[ring]).unwrap());
             let (edges, left, right) =
-                edge_windings(&segments, &mut Work::new(Work::DEFAULT_UNITS)).unwrap();
+                edge_windings(edges_of(&segments), &mut Work::new(Work::DEFAULT_UNITS)).unwrap();
             let e = edges
                 .iter()
                 .position(|e| e.start.y == 0 && e.end.y == 0)
@@ -1293,7 +1349,7 @@ mod tests {
             &grid_segments(&[square(0.0, 0.0, 4.0), square(1.0, 1.0, 1.0)]).unwrap(),
         );
         let (edges, left, right) =
-            edge_windings(&segments, &mut Work::new(Work::DEFAULT_UNITS)).unwrap();
+            edge_windings(edges_of(&segments), &mut Work::new(Work::DEFAULT_UNITS)).unwrap();
         let e = edges
             .iter()
             .position(|e| e.start.y == 1024 && e.end.y == 1024)

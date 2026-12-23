@@ -339,3 +339,51 @@ fn a_session_never_touches_the_disk() {
     store.remove(1).unwrap();
     assert_eq!(store.current(), Some(&machine(2)));
 }
+
+#[test]
+fn unknown_fields_of_a_read_machine_survive_a_save() {
+    let dir = temp_folder("extra-fields");
+    let mut store = loaded(&dir);
+    store.upsert(machine(1)).unwrap();
+    store.upsert(machine(2)).unwrap();
+    let path = dir.join("machines.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    saved["machines"][0]["laser"] = serde_json::json!({"watt": 0.1, "on": [true, null]});
+    saved["machines"][0]["note"] = serde_json::json!("dal 2027");
+    fs::write(&path, saved.to_string()).unwrap();
+
+    let mut store = loaded(&dir);
+    assert_eq!(
+        store.machines(),
+        [machine(1), machine(2)],
+        "the machine is read"
+    );
+    let mut renamed = machine(1);
+    renamed.name = "Laboratorio grande".into();
+    store.upsert(renamed.clone()).unwrap();
+    let after = saved_machines(&dir);
+    assert_eq!(after[0]["name"], "Laboratorio grande");
+    assert_eq!(after[0]["laser"], saved["machines"][0]["laser"]);
+    assert_eq!(after[0]["note"], "dal 2027");
+    assert!(after[1].get("laser").is_none(), "only on its own machine");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_checked_model_makes_a_valid_machine() {
+    for model in ricuci_formats::machine_models::MACHINE_MODELS {
+        let machine = MachineProfile::from_model(1, model);
+        assert!(machine.is_some(), "{}", model.id);
+        let machine = machine.unwrap();
+        assert_eq!(storage::validate(&machine), Ok(()), "{}", model.id);
+        assert_eq!(
+            machine.hoops.len(),
+            model.hoops.len().min(MAX_HOOPS),
+            "{}",
+            model.id
+        );
+        let mut store = MachineStore::session(Vec::new());
+        assert_eq!(store.upsert(machine), Ok(()), "{}", model.id);
+    }
+}

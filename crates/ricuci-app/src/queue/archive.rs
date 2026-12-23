@@ -5,8 +5,10 @@
 //! `queue.json` holds the orders, the jobs with their summaries and the next
 //! ids; the copies of the designs live in one `.ric` per job (desktop) or in
 //! the copies store of the browser, tied to its job by the SHA-256 of its
-//! bytes. Reading is untrusted input: entries out of the limits are dropped,
-//! never a panic.
+//! bytes. Reading is untrusted input, never a panic: entries out of the
+//! limits are not read, and are kept as they are (at most [`MAX_KEPT`] of
+//! each kind) and written back, so that a newer version or a repair finds
+//! them again.
 
 use ricuci_doc::Thread;
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,8 @@ const MAX_SIZE_MM: f64 = 10_000.0;
 const MAX_PIECE_S: f64 = 366.0 * 24.0 * 3600.0;
 /// Most stitches in one summary.
 const MAX_STITCHES: usize = 100_000_000;
+/// Most orders, and most jobs, kept as they are without being read.
+pub(super) const MAX_KEPT: usize = 1000;
 
 /// SHA-256 of an archive text; `None` when there is no archive.
 pub(super) type Seen = Option<[u8; 32]>;
@@ -73,6 +77,10 @@ pub(super) struct StoreData {
     pub(super) jobs: Vec<Job>,
     pub(super) next_order: u64,
     pub(super) next_job: u64,
+    /// Saved orders that were not read, as they are; written after the others.
+    pub(super) kept_orders: Vec<serde_json::Value>,
+    /// Saved jobs that were not read, as they are.
+    pub(super) kept_jobs: Vec<serde_json::Value>,
 }
 
 impl Default for StoreData {
@@ -82,6 +90,8 @@ impl Default for StoreData {
             jobs: Vec::new(),
             next_order: 1,
             next_job: 1,
+            kept_orders: Vec::new(),
+            kept_jobs: Vec::new(),
         }
     }
 }
@@ -90,8 +100,24 @@ impl Default for StoreData {
 struct SavedStore<'a> {
     next_order: u64,
     next_job: u64,
-    orders: Vec<SavedOrder<'a>>,
-    jobs: Vec<SavedJob<'a>>,
+    orders: Vec<Entry<'a, SavedOrder<'a>>>,
+    jobs: Vec<Entry<'a, SavedJob<'a>>>,
+}
+
+/// A saved entry: read and written again, or kept as it was.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Entry<'a, T> {
+    Read(T),
+    Kept(&'a serde_json::Value),
+}
+
+/// The id of a kept entry, if it has a usable one.
+fn kept_id(value: &serde_json::Value) -> Option<u64> {
+    value
+        .get("id")?
+        .as_u64()
+        .filter(|id| (1..=MAX_ID).contains(id))
 }
 
 #[derive(Serialize)]
@@ -203,43 +229,49 @@ pub(super) fn encode(data: &StoreData) -> Option<String> {
     let orders = data
         .orders
         .iter()
-        .map(|o| SavedOrder {
-            id: o.id,
-            client: &o.client,
-            due: o.due.as_deref(),
-            color: o.color,
+        .map(|o| {
+            Entry::Read(SavedOrder {
+                id: o.id,
+                client: &o.client,
+                due: o.due.as_deref(),
+                color: o.color,
+            })
         })
+        .chain(data.kept_orders.iter().map(Entry::Kept))
         .collect();
     let jobs = data
         .jobs
         .iter()
-        .map(|j| SavedJob {
-            id: j.id,
-            order: j.order,
-            design: &j.design,
-            pieces: j.pieces,
-            done: j.done,
-            machine: j.machine,
-            notes: &j.notes,
-            copy_sha256: j.copy_sha256.as_deref(),
-            summary: SavedSummary {
-                size_mm: j.summary.size_mm,
-                stitches: j.summary.stitches,
-                threads: j
-                    .summary
-                    .threads
-                    .iter()
-                    .map(|t| SavedThread {
-                        rgb: t.rgb,
-                        catalog: t.catalog.as_deref(),
-                        description: t.description.as_deref(),
-                        brand: t.brand.as_deref(),
-                        chart: t.chart.as_deref(),
-                    })
-                    .collect(),
-                piece_s: j.summary.piece_s,
-            },
+        .map(|j| {
+            Entry::Read(SavedJob {
+                id: j.id,
+                order: j.order,
+                design: &j.design,
+                pieces: j.pieces,
+                done: j.done,
+                machine: j.machine,
+                notes: &j.notes,
+                copy_sha256: j.copy_sha256.as_deref(),
+                summary: SavedSummary {
+                    size_mm: j.summary.size_mm,
+                    stitches: j.summary.stitches,
+                    threads: j
+                        .summary
+                        .threads
+                        .iter()
+                        .map(|t| SavedThread {
+                            rgb: t.rgb,
+                            catalog: t.catalog.as_deref(),
+                            description: t.description.as_deref(),
+                            brand: t.brand.as_deref(),
+                            chart: t.chart.as_deref(),
+                        })
+                        .collect(),
+                    piece_s: j.summary.piece_s,
+                },
+            })
         })
+        .chain(data.kept_jobs.iter().map(Entry::Kept))
         .collect();
     serde_json::to_string(&SavedStore {
         next_order: data.next_order,
@@ -250,16 +282,20 @@ pub(super) fn encode(data: &StoreData) -> Option<String> {
     .ok()
 }
 
-/// Reads a saved archive, keeping the valid entries within the limits;
-/// `None` when the text is not an archive at all.
+/// Reads a saved archive: the valid entries within the limits, and the others
+/// kept as they are (module rules); `None` when the text is not an archive at
+/// all.
 pub(super) fn decode(text: &str) -> Option<StoreData> {
     let store: LooseStore = serde_json::from_str(text).ok()?;
-    let mut orders: Vec<Order> = Vec::new();
-    for value in store.orders {
-        if orders.len() == MAX_ORDERS {
-            break;
+    let keep = |kept: &mut Vec<serde_json::Value>, value: serde_json::Value| {
+        if kept.len() < MAX_KEPT {
+            kept.push(value);
         }
-        let Some(order) = serde_json::from_value::<SavedOrderIn>(value)
+    };
+    let mut orders: Vec<Order> = Vec::new();
+    let mut kept_orders = Vec::new();
+    for value in store.orders {
+        let order = serde_json::from_value::<SavedOrderIn>(value.clone())
             .ok()
             .map(|saved| Order {
                 id: saved.id,
@@ -267,32 +303,47 @@ pub(super) fn decode(text: &str) -> Option<StoreData> {
                 due: saved.due,
                 color: saved.color,
             })
-            .filter(|order| validate_order(order).is_ok())
-        else {
-            continue;
-        };
-        if !orders.iter().any(|o| o.id == order.id) {
-            orders.push(order);
+            .filter(|order| {
+                validate_order(order).is_ok()
+                    && orders.len() < MAX_ORDERS
+                    && !orders.iter().any(|o| o.id == order.id)
+            });
+        match order {
+            Some(order) => orders.push(order),
+            None => keep(&mut kept_orders, value),
         }
     }
     let mut jobs: Vec<Job> = Vec::new();
+    let mut kept_jobs = Vec::new();
     for value in store.jobs {
-        if jobs.len() == MAX_JOBS {
-            break;
-        }
-        let Some(job) = serde_json::from_value::<SavedJobIn>(value)
+        let job = serde_json::from_value::<SavedJobIn>(value.clone())
             .ok()
             .map(job_from_saved)
-            .filter(|job| validate_job(job).is_ok())
-        else {
-            continue;
-        };
-        if orders.iter().any(|o| o.id == job.order) && !jobs.iter().any(|j| j.id == job.id) {
-            jobs.push(job);
+            .filter(|job| {
+                validate_job(job).is_ok()
+                    && jobs.len() < MAX_JOBS
+                    && orders.iter().any(|o| o.id == job.order)
+                    && !jobs.iter().any(|j| j.id == job.id)
+            });
+        match job {
+            Some(job) => jobs.push(job),
+            None => keep(&mut kept_jobs, value),
         }
     }
-    let max_order = orders.iter().map(|o| o.id).max().unwrap_or(0);
-    let max_job = jobs.iter().map(|j| j.id).max().unwrap_or(0);
+    // New ids go past the kept entries too: a kept job may still have its
+    // copy, and a kept order may come back.
+    let max_order = orders
+        .iter()
+        .map(|o| o.id)
+        .chain(kept_orders.iter().filter_map(kept_id))
+        .max()
+        .unwrap_or(0);
+    let max_job = jobs
+        .iter()
+        .map(|j| j.id)
+        .chain(kept_jobs.iter().filter_map(kept_id))
+        .max()
+        .unwrap_or(0);
     let saved_next = |value: &serde_json::Value| value.as_u64().filter(|v| *v <= MAX_ID);
     let next_after = |max: u64, saved: Option<u64>| {
         let floor = max.saturating_add(1);
@@ -303,6 +354,8 @@ pub(super) fn decode(text: &str) -> Option<StoreData> {
         next_job: next_after(max_job, saved_next(&store.next_job)),
         orders,
         jobs,
+        kept_orders,
+        kept_jobs,
     })
 }
 

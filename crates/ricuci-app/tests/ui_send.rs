@@ -225,6 +225,23 @@ fn without_machines_the_page_invites_to_add_one_and_wifi_is_off() {
 }
 
 #[test]
+fn the_desktop_offers_no_download_for_a_machine() {
+    let mut harness = harness();
+    add_rect(&mut harness, Vec2::new(-20.0, -10.0), Vec2::new(20.0, 10.0));
+    open_send(&mut harness);
+    harness.get_by_label(tr("machines.add")).click();
+    harness.run();
+    harness.get_by_label(tr("machines.dest_usb_option"));
+    harness.get_by_label(tr("machines.dest_folder_option"));
+    assert!(
+        harness
+            .query_by_label(tr("machines.dest_download_option"))
+            .is_none(),
+        "only the browser downloads"
+    );
+}
+
+#[test]
 fn a_brother_machine_is_added_edited_and_deleted_from_the_panel() {
     let mut harness = harness();
     add_rect(&mut harness, Vec2::new(-20.0, -10.0), Vec2::new(20.0, 10.0));
@@ -477,6 +494,25 @@ fn a_divided_design_sends_one_file_per_part() {
     );
     harness.get_by_label(&part1);
     harness.get_by_label(&part2);
+    // The whole design is outside the hoop of the document, but every part
+    // fits its own: the check of the sent files does not count it.
+    let issues = harness.state().editor().issues();
+    assert!(
+        issues
+            .iter()
+            .any(|i| matches!(i.detail, ricuci_doc::check::Detail::OutsideHoop { .. })),
+        "the editor still sees the whole design outside the hoop"
+    );
+    let sent = issues
+        .iter()
+        .filter(|i| !matches!(i.detail, ricuci_doc::check::Detail::OutsideHoop { .. }))
+        .count();
+    let badge = if sent == 0 {
+        tr("check.ready").to_owned()
+    } else {
+        ricuci_app::panels::check::count_text(sent)
+    };
+    harness.get_by_label(&badge);
     harness.get_by_label(tr("send.action_folder")).click();
     wait_for_label(&mut harness, tr("send.done_folder"));
 

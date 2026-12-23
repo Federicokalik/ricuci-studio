@@ -69,6 +69,16 @@ impl Bounds {
         }
     }
 
+    /// The box from `min` to `max`, in doubled grid coordinates.
+    pub(super) const fn of_corners(min: (i64, i64), max: (i64, i64)) -> Self {
+        Self {
+            min_x: min.0,
+            min_y: min.1,
+            max_x: max.0,
+            max_y: max.1,
+        }
+    }
+
     /// The closed pixel of `center`.
     fn of_pixel(center: GridPoint) -> Self {
         Self {
@@ -105,14 +115,13 @@ impl Bounds {
             2 * (segment.end.x - segment.start.x),
             2 * (segment.end.y - segment.start.y),
         );
-        let side = |x: i64, y: i64| (dx * (y - ay) - dy * (x - ax)).signum();
-        let corners = [
-            side(self.min_x, self.min_y),
-            side(self.max_x, self.min_y),
-            side(self.min_x, self.max_y),
-            side(self.max_x, self.max_y),
-        ];
-        !(corners.iter().all(|&s| s > 0) || corners.iter().all(|&s| s < 0))
+        // Twice the cross product at the center of the box, against the most
+        // it changes from there to a corner: all the corners are strictly on
+        // one side when it is larger. Below 2^51: exact in `i64`.
+        let center =
+            dx * (self.min_y + self.max_y - 2 * ay) - dy * (self.min_x + self.max_x - 2 * ax);
+        let reach = dx.abs() * (self.max_y - self.min_y) + dy.abs() * (self.max_x - self.min_x);
+        center.abs() <= reach
     }
 }
 
@@ -420,25 +429,17 @@ fn proper_crossing(a: GridSegment, b: GridSegment) -> Option<GridPoint> {
     if a.start == b.start || a.start == b.end || a.end == b.start || a.end == b.end {
         return None;
     }
-    let (rx, ry) = (
-        i128::from(a.end.x - a.start.x),
-        i128::from(a.end.y - a.start.y),
-    );
-    let (sx, sy) = (
-        i128::from(b.end.x - b.start.x),
-        i128::from(b.end.y - b.start.y),
-    );
+    // Differences stay within 2²³: these products fit in `i64`.
+    let (rx, ry) = (a.end.x - a.start.x, a.end.y - a.start.y);
+    let (sx, sy) = (b.end.x - b.start.x, b.end.y - b.start.y);
     let den = rx * sy - ry * sx;
     if den == 0 {
         return None;
     }
-    let (qx, qy) = (
-        i128::from(b.start.x - a.start.x),
-        i128::from(b.start.y - a.start.y),
-    );
+    let (qx, qy) = (b.start.x - a.start.x, b.start.y - a.start.y);
     let t = qx * sy - qy * sx;
     let u = qx * ry - qy * rx;
-    let inside = |n: i128| {
+    let inside = |n: i64| {
         if den > 0 {
             0 < n && n < den
         } else {
@@ -448,6 +449,8 @@ fn proper_crossing(a: GridSegment, b: GridSegment) -> Option<GridPoint> {
     if !inside(t) || !inside(u) {
         return None;
     }
+    let (rx, ry) = (i128::from(rx), i128::from(ry));
+    let (t, den) = (i128::from(t), i128::from(den));
     Some(GridPoint {
         x: round_half_up(i128::from(a.start.x) * den + rx * t, den),
         y: round_half_up(i128::from(a.start.y) * den + ry * t, den),
@@ -455,12 +458,35 @@ fn proper_crossing(a: GridSegment, b: GridSegment) -> Option<GridPoint> {
 }
 
 /// Snap round `segments`: the fragments of every segment, with its group and
-/// direction, sorted. Two fragments are then equal, disjoint or meet only
-/// at an end.
+/// direction, sorted.
+#[cfg(test)]
 pub(super) fn snap_round(
     segments: &[GridSegment],
     budget: &mut Work,
 ) -> Result<Vec<GridSegment>, BooleanError> {
+    let mut result = Vec::new();
+    fragments(segments, budget, |index, start, end, along| {
+        result.push(GridSegment {
+            start,
+            end,
+            forward: segments[index].forward == along,
+            group: segments[index].group,
+        });
+    })?;
+    result.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
+    Ok(result)
+}
+
+/// Snap round `segments`: calls `emit(index, start, end, along)` for every
+/// fragment of the segment `index`, with `start < end`; `along` when the
+/// fragment goes from the start to the end of its segment. Two fragments are
+/// equal, disjoint or meet only at an end. The sort of the fragments, which
+/// the caller does, is charged here.
+pub(super) fn fragments(
+    segments: &[GridSegment],
+    budget: &mut Work,
+    mut emit: impl FnMut(usize, GridPoint, GridPoint, bool),
+) -> Result<(), BooleanError> {
     budget.spend_sort(segments.len())?;
     let boxes: Vec<Bounds> = segments.iter().map(|&s| Bounds::of_segment(s)).collect();
     let tree = Bvh::new(&boxes);
@@ -500,10 +526,10 @@ pub(super) fn snap_round(
 
     let pixels: Vec<Bounds> = hot.iter().map(|&p| Bounds::of_pixel(p)).collect();
     let hot_tree = Bvh::new(&pixels);
-    let mut result = Vec::with_capacity(segments.len());
+    let mut count = 0_usize;
     let mut centers: Vec<GridPoint> = Vec::new();
     let mut near: Vec<GridPoint> = Vec::new();
-    for &segment in segments {
+    for (index, &segment) in segments.iter().enumerate() {
         centers.clear();
         near.clear();
         centers.extend([segment.start, segment.end]);
@@ -551,23 +577,16 @@ pub(super) fn snap_round(
         work += centers.len() * (near.len() + 1);
         budget.spend(work)?;
         budget.spend_each(centers.len().saturating_sub(1), FRAGMENT_MEMORY)?;
+        count += centers.len().saturating_sub(1);
         for pair in centers.windows(2) {
-            let (start, end, forward) = if pair[0] < pair[1] {
-                (pair[0], pair[1], segment.forward)
+            if pair[0] < pair[1] {
+                emit(index, pair[0], pair[1], true);
             } else {
-                (pair[1], pair[0], !segment.forward)
-            };
-            result.push(GridSegment {
-                start,
-                end,
-                forward,
-                group: segment.group,
-            });
+                emit(index, pair[1], pair[0], false);
+            }
         }
     }
-    budget.spend_sort(result.len())?;
-    result.sort_unstable_by_key(|s| (s.start, s.end, s.group, s.forward));
-    Ok(result)
+    budget.spend_sort(count)
 }
 
 #[cfg(test)]

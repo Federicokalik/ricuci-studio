@@ -295,3 +295,20 @@ fn p6_fields_round_trip_and_p5_files_still_open() {
     assert_eq!(opened.settings, DocSettings::imported());
     assert_eq!(opened.objects, plain.objects);
 }
+
+#[test]
+fn the_document_id_is_kept_and_a_bad_one_is_dropped() {
+    let mut doc = sample();
+    let plain = native::save(&doc, &meta()).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&plain).contains("\"id\":\""),
+        "no id, no field"
+    );
+    doc.id = Some(ricuci_doc::document_id([0xAB; 16]));
+    let bytes = native::save(&doc, &meta()).unwrap();
+    assert_eq!(native::load(&bytes).unwrap().id, doc.id);
+    let bad = String::from_utf8(bytes)
+        .unwrap()
+        .replace(&"ab".repeat(16), "../../etc/passwd");
+    assert_eq!(native::load(bad.as_bytes()).unwrap().id, None);
+}

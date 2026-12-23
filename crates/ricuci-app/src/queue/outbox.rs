@@ -220,6 +220,7 @@ mod tests {
                 .collect(),
             next_order: 2,
             next_job: jobs.iter().max().map_or(1, |id| id + 1),
+            ..StoreData::default()
         }
     }
 

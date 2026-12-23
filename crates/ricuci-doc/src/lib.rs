@@ -18,6 +18,8 @@
 //! - P8: the division on more hoops ([`split`], ADR 0022), the estimates of
 //!   time and thread ([`stats`]) and the production data ([`production`],
 //!   ADR 0023).
+//! - P9: the identity of a document and its versions ([`versions`],
+//!   ADR 0028), the import of SVG files ([`svg`], ADR 0030).
 //!
 //! Rules (ADR 0004, ADR 0006):
 //! - the object is the source of truth; stitches are derived;
@@ -37,7 +39,9 @@ pub mod order;
 pub mod production;
 pub mod split;
 pub mod stats;
+pub mod svg;
 pub mod text;
+pub mod versions;
 
 mod command;
 mod document;
@@ -54,9 +58,9 @@ pub mod validate;
 
 pub use command::{Command, CommandError, CommandKind};
 pub use document::{
-    DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_CONTOURS, MAX_DOCUMENT_STITCHES,
-    MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS, MAX_TEXT_CHARACTERS,
-    MAX_TEXTS,
+    DOCUMENT_ID_LEN, DocSettings, Document, HoopSize, MAX_BLOCK_POINTS, MAX_CONTOURS,
+    MAX_DOCUMENT_STITCHES, MAX_KNOCKOUTS, MAX_NEXT_ID, MAX_NODES, MAX_OBJECT_NODES, MAX_OBJECTS,
+    MAX_TEXT_CHARACTERS, MAX_TEXTS, document_id, is_document_id,
 };
 pub use export::{DOC_WORK_UNITS, MachineOutput, ObjectSpan, SkippedObject};
 pub use fonts::FontLibrary;

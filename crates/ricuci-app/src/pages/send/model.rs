@@ -266,7 +266,7 @@ pub(super) fn resolve_hoop(
 pub(super) fn compute(app: &RicuciApp, key: &ComputedKey) -> Computed {
     let doc = app.editor().document();
     let output = app.editor().output();
-    let issues = app.editor().issues().to_vec();
+    let mut issues = app.editor().issues().to_vec();
     let has_blocks = doc
         .objects
         .iter()
@@ -320,6 +320,11 @@ pub(super) fn compute(app: &RicuciApp, key: &ComputedKey) -> Computed {
     } else if let Some(options) = &key.split {
         match split::split(doc, &mut cache, options) {
             Ok(plan) if plan.parts.len() > 1 => {
+                // Every part fits its hoop: the whole design outside the
+                // hoop is not a problem of what is sent.
+                issues.retain(|issue| {
+                    !matches!(issue.detail, ricuci_doc::check::Detail::OutsideHoop { .. })
+                });
                 for (index, part) in plan.parts.iter().enumerate() {
                     let part_output = part.document.to_machine(&mut cache);
                     let number = index + 1;

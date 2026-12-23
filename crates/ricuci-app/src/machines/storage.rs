@@ -233,6 +233,10 @@ struct LooseStore {
     machines: Vec<serde_json::Value>,
 }
 
+/// Fields of a saved machine that this version does not know, kept as they
+/// are and written back (a newer version may have added them).
+pub(super) type ExtraFields = serde_json::Map<String, serde_json::Value>;
+
 #[derive(Serialize, Deserialize)]
 struct SavedMachine {
     id: u64,
@@ -244,6 +248,9 @@ struct SavedMachine {
     hoops: Vec<SavedHoop>,
     stitches_per_minute: f64,
     destination: SavedDestination,
+    /// Every other field, as it was read.
+    #[serde(flatten)]
+    extra: ExtraFields,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -269,6 +276,9 @@ pub(super) struct Parsed {
     pub(super) unread: Vec<serde_json::Value>,
     /// The current id, not checked.
     pub(super) current: Option<u64>,
+    /// Fields this version does not know, by machine id (only machines that
+    /// have some).
+    pub(super) extras: std::collections::BTreeMap<u64, ExtraFields>,
 }
 
 /// The JSON of the store, the `unread` entries last; `None` never happens for
@@ -277,10 +287,17 @@ pub(super) fn to_json(
     machines: &[MachineProfile],
     unread: &[serde_json::Value],
     current: Option<u64>,
+    extras: &std::collections::BTreeMap<u64, ExtraFields>,
 ) -> Option<String> {
     let machines = machines
         .iter()
-        .map(|m| SavedEntry::Machine(to_saved(m)))
+        .map(|m| {
+            let mut saved = to_saved(m);
+            if let Some(extra) = extras.get(&m.id) {
+                saved.extra.clone_from(extra);
+            }
+            SavedEntry::Machine(saved)
+        })
         .chain(unread.iter().map(SavedEntry::Unread))
         .collect();
     let store = SavedStore { current, machines };
@@ -297,13 +314,24 @@ pub(super) fn parse(text: &str) -> Option<Parsed> {
     let store: LooseStore = serde_json::from_str(text).ok()?;
     let mut machines: Vec<MachineProfile> = Vec::new();
     let mut unread = Vec::new();
+    let mut extras = std::collections::BTreeMap::new();
     for value in store.machines {
         let profile = SavedMachine::deserialize(&value)
             .ok()
-            .and_then(from_saved)
-            .filter(|p| machines.len() < MAX_MACHINES && machines.iter().all(|m| m.id != p.id));
+            .and_then(|mut saved| {
+                let extra = std::mem::take(&mut saved.extra);
+                from_saved(saved).map(|p| (p, extra))
+            })
+            .filter(|(p, _)| {
+                machines.len() < MAX_MACHINES && machines.iter().all(|m| m.id != p.id)
+            });
         match profile {
-            Some(profile) => machines.push(profile),
+            Some((profile, extra)) => {
+                if !extra.is_empty() {
+                    extras.insert(profile.id, extra);
+                }
+                machines.push(profile);
+            }
             None => unread.push(value),
         }
     }
@@ -311,6 +339,7 @@ pub(super) fn parse(text: &str) -> Option<Parsed> {
         machines,
         unread,
         current: store.current.as_u64(),
+        extras,
     })
 }
 
@@ -343,6 +372,7 @@ fn to_saved(profile: &MachineProfile) -> SavedMachine {
             PreferredDestination::Folder(path) => SavedDestination::Folder { path: path.clone() },
             PreferredDestination::Download => SavedDestination::Download,
         },
+        extra: ExtraFields::new(),
     }
 }
 

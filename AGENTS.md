@@ -51,6 +51,9 @@ scrive un nuovo ADR che sostituisce il precedente.
 - **Commit** convenzionali (`feat`, `fix`, `docs`, `refactor`, `test`, `chore`),
   con ambito facoltativo (`feat(stitch): …`). Staging per percorsi espliciti,
   **mai `git add -A`**. Niente `git stash` senza nome. **Mai push.**
+- **Autore dei commit**: solo l'utente. Nessuna riga `Co-Authored-By` (né di
+  Claude né di altri agenti) nei messaggi di commit, anche se lo strumento la
+  propone (decisione dell'utente del 2026-12-23).
 
 ## Rust
 

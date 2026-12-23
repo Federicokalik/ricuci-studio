@@ -137,6 +137,34 @@ pub struct Document {
     pub production: Production,
     /// The id of the next new object. Only [`crate::Command`]s change it.
     pub next_id: u64,
+    /// Identity of the document across saves, for its version history
+    /// (ADR 0028, point 2): 32 lowercase hex digits (128 random bits from the
+    /// app, see [`document_id`]). `None` until the app gives one.
+    pub id: Option<String>,
+}
+
+/// Length of a [`Document::id`], characters.
+pub const DOCUMENT_ID_LEN: usize = 32;
+
+/// The [`Document::id`] of 16 random bytes: 32 lowercase hex digits.
+#[must_use]
+pub fn document_id(random: [u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut id = String::with_capacity(DOCUMENT_ID_LEN);
+    for byte in random {
+        // Writing to a `String` cannot fail.
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
+/// `id` is a valid [`Document::id`].
+#[must_use]
+pub fn is_document_id(id: &str) -> bool {
+    id.len() == DOCUMENT_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl Document {

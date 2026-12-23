@@ -17,6 +17,9 @@ ricuci-formats = { path = "crates/ricuci-formats" }
 ricuci-doc = { path = "crates/ricuci-doc" }
 ricuci-text = { path = "crates/ricuci-text" }
 ricuci-print = { path = "crates/ricuci-print" }
+ricuci-threads = { path = "crates/ricuci-threads" }
+ricuci-jobs = { path = "crates/ricuci-jobs" }
+ricuci-worker = { path = "crates/ricuci-worker" }
 
 # UI stack (ADR 0003). No `default_fonts` (Ubuntu Font Licence) and no
 # `system_fonts`: the app ships only its own OFL fonts (ADR 0007, ADR 0009).
@@ -49,6 +52,7 @@ web-sys = { version = "=0.3.107", features = [
     "AbortSignal",
     "Blob",
     "BlobPropertyBag",
+    "DedicatedWorkerGlobalScope",
     "Document",
     "DomException",
     "Element",
@@ -64,6 +68,7 @@ web-sys = { version = "=0.3.107", features = [
     "IdbTransaction",
     "IdbTransactionMode",
     "IdbVersionChangeEvent",
+    "MessageEvent",
     "ReadableStream",
     "ReadableStreamDefaultReader",
     "ReferrerPolicy",
@@ -76,6 +81,7 @@ web-sys = { version = "=0.3.107", features = [
     "Storage",
     "Url",
     "Window",
+    "Worker",
 ] }
 wasm-bindgen = "=0.2.130"
 
@@ -112,6 +118,12 @@ sysinfo = { version = "=0.40.5", default-features = false, features = ["disk"] }
 # process. Native only; bundles the time zone database only on Windows.
 # (`chrono` is flagged unmaintained, RUSTSEC-2026-0543.)
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+
+# P9: import of SVG files (ADR 0030), without the default features (no
+# text, system fonts, writer or svgz): paths and shapes only.
+usvg = { version = "=0.51.0", default-features = false }
+# P9: names of the files on the USB key compared in NFC (P8 «Resta aperto»).
+unicode-normalization = { version = "=0.1.26", default-features = false, features = ["std"] }
 
 # Developer tooling (xtask only).
 cargo_metadata = "=0.23.1"

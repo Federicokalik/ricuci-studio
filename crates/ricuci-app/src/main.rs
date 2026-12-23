@@ -35,6 +35,7 @@ fn main() -> eframe::Result {
             // The user's machines, for the header (P8). Only the real app
             // reads them at start: tests never touch the data folder.
             app.machines.ensure_loaded();
+            app.start_with_saved_settings(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -86,6 +87,7 @@ fn main() {
                     let mut app =
                         RicuciApp::new(&cc.egui_ctx, options, cc.wgpu_render_state.as_ref());
                     app.machines.ensure_loaded();
+                    app.start_with_saved_settings(&cc.egui_ctx);
                     Ok(Box::new(app))
                 }),
             )
