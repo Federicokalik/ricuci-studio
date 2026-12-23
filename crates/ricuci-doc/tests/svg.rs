@@ -439,6 +439,11 @@ fn markers_are_not_expanded() {
         );
         let import = bounded(name, svg, SvgOptions::default()).unwrap();
         assert!(import.objects.len() <= 2, "{name}");
+        assert!(
+            import.warnings.contains(&SvgWarning::MarkersSkipped(1)),
+            "{name}: {:?}",
+            import.warnings
+        );
     }
 }
 
@@ -613,4 +618,67 @@ fn patterns_keep_the_colour_of_the_cascade() {
         ]
     );
     assert_eq!(import.warnings, vec![SvgWarning::PaintSimplified(5)]);
+}
+
+#[test]
+fn lost_markers_are_reported() {
+    let import = |body: &str| {
+        let svg = format!("{HEAD}{body}{SMALL}</svg>");
+        import(svg.as_bytes(), &SvgOptions::default())
+            .unwrap()
+            .warnings
+    };
+    let marker =
+        r##"<marker id="m"><path d="M0 0h1v1z" marker-end="url(#m)" class="arrow"/></marker>"##;
+    // One element for each way to ask for a marker; `none` asks for nothing.
+    let arrows = r##"<style>/* arrows */ g > .arrow.big, #x:hover { marker-end : url(#m) } .off{marker:none}</style>
+        <line x2="9" stroke="red" marker-end="url(#m)" marker-start="url(#m)"/>
+        <line x2="9" stroke="red" style="marker:url(#m)"/>
+        <g><line x2="9" stroke="red" class="big arrow"/><line x2="9" stroke="red" class="arrow"/></g>
+        <line x2="9" stroke="red" class="off" marker-end="none"/>"##;
+    assert_eq!(
+        import(&format!("{marker}{arrows}")),
+        vec![SvgWarning::MarkersSkipped(3)]
+    );
+    assert_eq!(import(arrows), vec![], "no marker to lose");
+}
+
+#[test]
+fn style_sheets_are_bounded() {
+    let shapes = SMALL.repeat(5000);
+    let nested = format!("{}{SMALL}{}", "<g>".repeat(50), "</g>".repeat(50));
+    let rules = |count: usize| -> String { (0..count).map(|i| format!(".c{i}{{x:y}}")).collect() };
+    for (name, css, body) in [
+        ("20000 rules, 5000 elements", rules(20_000), &shapes),
+        ("1100 rules, 5000 elements", rules(1100), &shapes),
+        (
+            "20000 selectors in a rule",
+            format!("{}b{{fill:red}}", "a,".repeat(20_000)),
+            &shapes,
+        ),
+        (
+            "20000 declarations",
+            format!("rect{{{}}}", "fill:red;".repeat(20_000)),
+            &shapes,
+        ),
+        ("long sheet", " ".repeat(256 * 1024 + 1), &shapes),
+        (
+            "nested descendants",
+            format!("x {}rect{{fill:red}}", "g ".repeat(20)),
+            &nested,
+        ),
+    ] {
+        let svg = format!("{HEAD}<style>{css}</style>{body}</svg>");
+        assert_eq!(
+            bounded(name, svg, SvgOptions::default()),
+            Err(SvgError::TooMuchWork),
+            "{name}"
+        );
+    }
+    let svg = format!(
+        "{HEAD}<style>{} svg rect{{fill:#010203}}</style>{shapes}</svg>",
+        rules(900)
+    );
+    let import = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+    assert_eq!(colour(&import, 4999), 0x0001_0203);
 }

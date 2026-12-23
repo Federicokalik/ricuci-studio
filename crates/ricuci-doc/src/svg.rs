@@ -68,6 +68,8 @@ pub enum SvgWarning {
     ShapeSkipped(usize),
     /// Gradients and patterns sewn with one colour.
     PaintSimplified(usize),
+    /// Elements that lost their markers, for example the tips of arrows.
+    MarkersSkipped(usize),
 }
 
 /// The result of an import.
@@ -129,6 +131,7 @@ pub fn import(bytes: &[u8], options: &SvgOptions) -> Result<SvgImport, SvgError>
         .descendants()
         .filter(|n| n.has_tag_name("image"))
         .count();
+    let markers = clean::count_markers(&xml);
     let cleaned = clean::Cleaned::new(text, &xml);
     let tree = if cleaned.is_unchanged() {
         convert(&xml)?
@@ -157,6 +160,9 @@ pub fn import(bytes: &[u8], options: &SvgOptions) -> Result<SvgImport, SvgError>
     }
     if images > 0 {
         state.warnings.push(SvgWarning::ImageSkipped(images));
+    }
+    if markers > 0 {
+        state.warnings.push(SvgWarning::MarkersSkipped(markers));
     }
     state.finish()
 }

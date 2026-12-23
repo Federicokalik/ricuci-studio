@@ -15,8 +15,9 @@
 //!   the colour is the one of the full cascade;
 //! - a gradient keeps its first and last stop (only the first is sewn).
 //!
-//! [`check_references`] bounds what is left: `use` and the `href` of gradients
-//! and patterns.
+//! [`check_references`] bounds what is left: `use`, the `href` of gradients
+//! and patterns, and the style sheets, whose selectors `usvg` tries on every
+//! element.
 
 use super::{MAX_SVG_BYTES, SvgError};
 use std::collections::HashMap;
@@ -32,6 +33,16 @@ const MAX_ELEMENT_DEPTH: usize = 64;
 const MAX_EXPANDED_ELEMENTS: usize = 200_000;
 /// Most bytes of attributes copied by references.
 const MAX_EXPANDED_BYTES: usize = 2 * MAX_SVG_BYTES;
+
+/// Most bytes of style sheets.
+const MAX_CSS_BYTES: usize = 256 * 1024;
+/// Most pairs of a selector and an element.
+const MAX_CSS_MATCHES: usize = 5_000_000;
+/// Most pairs of a declaration and an element.
+const MAX_CSS_DECLARATIONS: usize = 20_000_000;
+/// Most ancestors looked at for the selectors: `a b c` tries every way to
+/// place its parts among the ancestors of an element.
+const MAX_CSS_STEPS: usize = 100_000_000;
 
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 /// Name of the elements to skip: not an SVG element.
@@ -101,13 +112,18 @@ pub(super) fn check_references(xml: &Document<'_>) -> Result<(), SvgError> {
         .checked_sub(elements)
         .ok_or(SvgError::TooMuchWork)?;
     let mut bytes = MAX_EXPANDED_BYTES;
+    let mut expanded = 0usize;
+    let mut deepest = 0usize;
     let mut pending = vec![(xml.root_element(), 0usize, 0usize)];
     while let Some((node, depth, references)) = pending.pop() {
         remaining = remaining.checked_sub(1).ok_or(SvgError::TooMuchWork)?;
         if depth > MAX_ELEMENT_DEPTH || references > MAX_REFERENCE_DEPTH {
             return Err(SvgError::TooMuchWork);
         }
-        if references > 0 {
+        expanded += 1;
+        if references == 0 {
+            deepest = deepest.max(depth);
+        } else {
             let size = node.attributes().map(|a| a.value().len()).sum();
             bytes = bytes.checked_sub(size).ok_or(SvgError::TooMuchWork)?;
         }
@@ -147,7 +163,230 @@ pub(super) fn check_references(xml: &Document<'_>) -> Result<(), SvgError> {
             return Err(SvgError::TooMuchWork);
         }
     }
+    check_styles(xml, expanded, deepest)
+}
+
+/// Bounds the work of the style sheets on `elements` elements, with at most
+/// `ancestors` ancestors each.
+fn check_styles(xml: &Document<'_>, elements: usize, ancestors: usize) -> Result<(), SvgError> {
+    let mut bytes = 0usize;
+    let mut cost = CssCost::default();
+    for node in xml.descendants().filter(|n| n.has_tag_name("style")) {
+        let css = style_text(node);
+        bytes += css.len();
+        if bytes > MAX_CSS_BYTES {
+            return Err(SvgError::TooMuchWork);
+        }
+        cost.add(&without_comments(&css), ancestors);
+    }
+    for (count, limit) in [
+        (cost.selectors, MAX_CSS_MATCHES),
+        (cost.declarations, MAX_CSS_DECLARATIONS),
+        (cost.steps, MAX_CSS_STEPS),
+    ] {
+        if count.saturating_mul(elements) > limit {
+            return Err(SvgError::TooMuchWork);
+        }
+    }
     Ok(())
+}
+
+/// Upper bounds for a style sheet without comments. The text is not parsed:
+/// where the parser of `usvg` could read it in two ways, the larger one counts.
+#[derive(Default)]
+struct CssCost {
+    selectors: usize,
+    declarations: usize,
+    steps: usize,
+}
+
+impl CssCost {
+    fn add(&mut self, css: &str, ancestors: usize) {
+        // No selector starts with a digit or a quote: values do.
+        let starts_selector = |rest: &str| {
+            let mut bytes = rest.trim_start().bytes();
+            match bytes.next() {
+                Some(b'.') => !bytes.next().is_some_and(|b| b.is_ascii_digit()),
+                Some(b) => !b.is_ascii_digit() && !matches!(b, b'"' | b'\'' | b'>' | b'+'),
+                None => false,
+            }
+        };
+        let mut descendants = 0usize;
+        // The quote of an attribute value: a delimiter inside may be text.
+        let mut quote = None;
+        let mut previous = b' ';
+        let mut start = true;
+        for (i, byte) in css.bytes().enumerate() {
+            match byte {
+                b'{' => {
+                    self.selectors += 1;
+                    self.declarations += 1;
+                }
+                b',' if starts_selector(&css[i + 1..]) => self.selectors += 1,
+                b';' => self.declarations += 1,
+                _ => {}
+            }
+            match byte {
+                b'{' | b'}' | b',' | b';' if quote.is_none() => {
+                    self.steps = self
+                        .steps
+                        .saturating_add(placements(descendants, ancestors));
+                    descendants = 0;
+                    start = true;
+                }
+                b if b.is_ascii_whitespace() => {
+                    // The first space of a run, between two parts.
+                    let run = css.as_bytes()[i - usize::from(i > 0)].is_ascii_whitespace();
+                    if !start
+                        && (!run || i == 0)
+                        && !matches!(previous, b'>' | b'+')
+                        && starts_selector(&css[i..])
+                    {
+                        descendants += 1;
+                    }
+                }
+                b => {
+                    if quote == Some(b) {
+                        quote = None;
+                    } else if quote.is_none() && previous == b'=' && matches!(b, b'"' | b'\'') {
+                        quote = Some(b);
+                    }
+                    previous = b;
+                    start = false;
+                }
+            }
+        }
+        self.steps = self
+            .steps
+            .saturating_add(placements(descendants, ancestors));
+    }
+}
+
+/// Ways to place up to `parts` parts, in order, among `ancestors` ancestors.
+fn placements(parts: usize, ancestors: usize) -> usize {
+    let mut total = 1usize;
+    let mut ways = 1u128;
+    for i in 0..parts.min(ancestors) {
+        ways = ways * (ancestors - i) as u128 / (i as u128 + 1);
+        total = total.saturating_add(usize::try_from(ways).unwrap_or(usize::MAX));
+    }
+    total
+}
+
+/// The text of a style element as `usvg` reads it: its text children, one
+/// after the other.
+fn style_text(node: Node<'_, '_>) -> String {
+    node.children()
+        .filter(Node::is_text)
+        .filter_map(|n| n.text())
+        .collect()
+}
+
+/// `css` with a space for each comment: what is counted is what is parsed.
+fn without_comments(css: &str) -> String {
+    let mut result = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some((before, comment)) = rest.split_once("/*") {
+        result.push_str(before);
+        result.push(' ');
+        rest = comment.split_once("*/").map_or("", |(_, after)| after);
+    }
+    result.push_str(rest);
+    result
+}
+
+/// The last part of a selector, `tag.class#id`: enough to tell which elements
+/// have a marker.
+struct LastPart {
+    tag: String,
+    classes: Vec<String>,
+    id: Option<String>,
+}
+
+impl LastPart {
+    fn new(selector: &str) -> Option<Self> {
+        let last = selector
+            .trim()
+            .rsplit(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '+'))
+            .next()
+            .filter(|last| !last.is_empty())?;
+        let last = last.split(['[', ':']).next().unwrap_or_default();
+        let name_end = last.find(['.', '#']).unwrap_or(last.len());
+        let mut part = Self {
+            tag: last[..name_end].to_owned(),
+            classes: Vec::new(),
+            id: None,
+        };
+        let mut rest = &last[name_end..];
+        while let Some(kind) = rest.chars().next() {
+            let end = rest[1..].find(['.', '#']).map_or(rest.len(), |at| at + 1);
+            let name = rest[1..end].to_owned();
+            if kind == '#' {
+                part.id = Some(name);
+            } else {
+                part.classes.push(name);
+            }
+            rest = &rest[end..];
+        }
+        Some(part)
+    }
+
+    fn matches(&self, node: Node<'_, '_>) -> bool {
+        (self.tag.is_empty() || self.tag == "*" || self.tag == node.tag_name().name())
+            && self
+                .id
+                .as_deref()
+                .is_none_or(|id| node.attribute("id") == Some(id))
+            && self.classes.iter().all(|class| {
+                node.attribute("class")
+                    .is_some_and(|list| list.split_ascii_whitespace().any(|c| c == class))
+            })
+    }
+}
+
+fn has_marker(declarations: &str) -> bool {
+    declarations.split(';').any(|declaration| {
+        declaration.split_once(':').is_some_and(|(name, value)| {
+            let name = name.trim();
+            name.starts_with("marker")
+                && REMOVED_PROPERTIES.contains(&name)
+                && value.contains("url(")
+        })
+    })
+}
+
+/// Number of elements that name a marker, in an attribute, in `style` or in a
+/// style sheet, when the document has markers. Those inside a marker do not
+/// count.
+pub(super) fn count_markers(xml: &Document<'_>) -> usize {
+    if !xml.descendants().any(|n| n.has_tag_name("marker")) {
+        return 0;
+    }
+    let mut parts = Vec::new();
+    for node in xml.descendants().filter(|n| n.has_tag_name("style")) {
+        for rule in without_comments(&style_text(node)).split('}') {
+            if let Some((selectors, declarations)) = rule.rsplit_once('{')
+                && has_marker(declarations)
+            {
+                parts.extend(selectors.split(',').filter_map(LastPart::new));
+            }
+        }
+    }
+    xml.descendants()
+        .filter(Node::is_element)
+        .filter(|node| {
+            node.attributes().any(|a| {
+                if a.name() == "style" {
+                    has_marker(&without_comments(a.value()))
+                } else {
+                    a.name().starts_with("marker-")
+                        && REMOVED_PROPERTIES.contains(&a.name())
+                        && a.value().contains("url(")
+                }
+            }) || parts.iter().any(|part| part.matches(*node))
+        })
+        .filter(|node| !node.ancestors().any(|n| n.has_tag_name("marker")))
+        .count()
 }
 
 /// A replacement in the text of the document.
@@ -345,13 +584,10 @@ impl<'a> Cleaned<'a> {
     }
 
     fn style(&mut self, node: Node<'_, '_>) {
-        // As `usvg` reads it: the text children, one after the other.
-        let css: String = node
-            .children()
-            .filter(Node::is_text)
-            .filter_map(|n| n.text())
-            .collect();
-        if let (Some(css), Some(end)) = (without_properties(&css), end_tag(self.text, node)) {
+        let text = style_text(node);
+        let css = without_comments(&text);
+        let css = without_properties(&css).or_else(|| (css != text).then_some(css));
+        if let (Some(css), Some(end)) = (css, end_tag(self.text, node)) {
             let start = start_tag_end(self.text, node);
             self.edit(start..end, escaped(&css));
         }
@@ -593,6 +829,29 @@ mod tests {
         ] {
             assert_eq!(without_properties(css).as_deref(), expected, "{css}");
         }
+    }
+
+    #[test]
+    fn the_cost_of_style_sheets_is_never_underestimated() {
+        for (css, selectors, declarations, steps) in [
+            (".a{fill:#fff;stroke:rgb(1, 2, 3)}", 1, 2, 6),
+            (".a, b{fill:red}", 2, 1, 4),
+            ("a b  c{x:y}", 1, 1, 1 + 4 + 6 + 2),
+            ("a > b + c>d{x:y}", 1, 1, 3),
+            // Whether the brace is text or not, the parts add up.
+            ("a[x=\"{\"] b c{x:y}", 2, 2, 1 + 4 + 6 + 2),
+        ] {
+            let mut cost = CssCost::default();
+            cost.add(css, 4);
+            assert_eq!(
+                (cost.selectors, cost.declarations, cost.steps),
+                (selectors, declarations, steps),
+                "{css}"
+            );
+        }
+        assert_eq!(placements(3, 64), 1 + 64 + 2016 + 41_664);
+        assert_eq!(placements(100, 64), usize::MAX);
+        assert_eq!(without_comments("a/*{*/b /* c"), "a b  ");
     }
 
     #[test]
