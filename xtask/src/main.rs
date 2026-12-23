@@ -16,6 +16,7 @@
 //! - `oracle`: checkout of the pinned TypeScript converter in `target/oracle/` (ADR 0011);
 //! - `golden [--private <dir>]`: golden files of `ricuci-formats` from the oracle;
 //! - `fonts-catalog`: the shipped list of Google Fonts, from a partial clone at a fixed commit (ADR 0021).
+//! - `machines`: the table of machine models from `data/machines/models.csv` (ADR 0025).
 
 mod bench;
 mod boundaries;
@@ -24,6 +25,7 @@ mod convert;
 mod fonts_catalog;
 mod gate;
 mod golden;
+mod machines;
 mod oracle;
 mod preview;
 mod preview_formats;
@@ -35,7 +37,7 @@ mod wasm;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | bench | preview | preview-formats | convert | oracle | golden | fonts-catalog>";
+const USAGE: &str = "usage: cargo xtask <gate | boundaries | clean-room | spdx | wasm | smoke | bench | preview | preview-formats | convert | oracle | golden | fonts-catalog | machines>";
 
 fn main() -> ExitCode {
     let root = workspace_root();
@@ -62,6 +64,7 @@ fn main() -> ExitCode {
         }
         "oracle" => oracle::run(&root),
         "fonts-catalog" => fonts_catalog::run(&root),
+        "machines" => machines::run(&root),
         "golden" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             golden::run(&root, &rest)
