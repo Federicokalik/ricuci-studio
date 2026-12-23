@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="60mm" viewBox="0 0 1024 1024">
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later. Made by `cargo xtask logo`; open it in Ricuci Studio. -->
+<rect x="24" y="24" width="976" height="976" rx="160" fill="#121210"/>
+<path d="M119 672C175 605 225 578 270 578C343 578 417 672 490 672C580 672 700 486 830 486C855 486 885 492 905 500" fill="none" stroke="#E5482D" stroke-width="75" stroke-linecap="round"/>
+<line x1="672" y1="244" x2="798" y2="370" stroke="#F1EEE6" stroke-width="52" stroke-linecap="round"/>
+<line x1="798" y1="244" x2="672" y2="370" stroke="#F1EEE6" stroke-width="52" stroke-linecap="round"/>
+<rect x="24" y="24" width="976" height="976" rx="160" fill="none" stroke="#3A3833" stroke-width="48"/>
+</svg>

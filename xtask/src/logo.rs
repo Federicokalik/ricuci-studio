@@ -28,10 +28,13 @@ const TILE: &str = "#121210";
 /// (corner radius 176), the thread (width 75, round ends) and the cross (two
 /// strokes of width 52).
 const MARK: &str = "<rect width=\"1024\" height=\"1024\" rx=\"176\" fill=\"{TILE}\"{EDGE}/>\
-<path d=\"M119 672C175 605 225 578 270 578C343 578 417 672 490 672C580 672 700 486 830 486C855 486 885 492 905 500\" \
+<path d=\"{THREAD}\" \
 fill=\"none\" stroke=\"{ACCENT}\" stroke-width=\"75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\
 <g stroke=\"{PAPER}\" stroke-width=\"52\" stroke-linecap=\"round\">\
 <line x1=\"672\" y1=\"244\" x2=\"798\" y2=\"370\"/><line x1=\"798\" y1=\"244\" x2=\"672\" y2=\"370\"/></g>";
+
+/// The running thread of the mark.
+const THREAD: &str = "M119 672C175 605 225 578 270 578C343 578 417 672 490 672C580 672 700 486 830 486C855 486 885 492 905 500";
 
 /// The mark with its colours. On a dark page the tile gets a thin edge, or it
 /// would melt into the background.
@@ -41,7 +44,8 @@ fn mark(edge: bool) -> String {
     } else {
         ""
     };
-    MARK.replace("{TILE}", TILE)
+    MARK.replace("{THREAD}", THREAD)
+        .replace("{TILE}", TILE)
         .replace("{EDGE}", edge)
         .replace("{ACCENT}", ACCENT)
         .replace("{PAPER}", INK_DARK)
@@ -68,6 +72,19 @@ pub fn run(root: &Path) -> Result<(), String> {
             .map_err(|err| format!("cannot write {}: {err}", file.display()))?;
         println!("logo: {}", file.display());
     }
+    for (name, ink) in [
+        ("wordmark-light.svg", INK_LIGHT),
+        ("wordmark-dark.svg", INK_DARK),
+    ] {
+        let file = dir.join(name);
+        std::fs::write(&file, wordmark_svg(&path, width, ink))
+            .map_err(|err| format!("cannot write {}: {err}", file.display()))?;
+        println!("logo: {}", file.display());
+    }
+    let patch = dir.join("logo-patch.svg");
+    std::fs::write(&patch, patch_svg())
+        .map_err(|err| format!("cannot write {}: {err}", patch.display()))?;
+    println!("logo: {}", patch.display());
     let favicon = root.join("web").join("favicon.svg");
     std::fs::write(&favicon, favicon_svg())
         .map_err(|err| format!("cannot write {}: {err}", favicon.display()))?;
@@ -172,6 +189,38 @@ fn svg(path: &str, width: f64, ink: &str) -> String {
     )
 }
 
+/// The wordmark alone, for a page that shows the mark another way: the
+/// README shows it embroidered (`logo-patch.png`).
+fn wordmark_svg(path: &str, width: f64, ink: &str) -> String {
+    // The text starts at `HEIGHT + 16`; keep 4 units before it.
+    let left = HEIGHT + 12.0;
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{x} 0 {w} {h}\" width=\"{w}\" height=\"{h}\" role=\"img\" aria-label=\"Ricuci Studio\">\n\
+         <!-- SPDX-License-Identifier: AGPL-3.0-or-later. Made by `cargo xtask logo`; the wordmark is set in Instrument Serif (SIL OFL 1.1). -->\n\
+         <path fill=\"{ink}\" fill-rule=\"nonzero\" d=\"{path}\"/>\n\
+         </svg>\n",
+        x = num(left),
+        w = num(width - left),
+        h = num(HEIGHT),
+    )
+}
+
+/// The mark as a 60 mm patch to open in Ricuci Studio: a filled tile with a
+/// satin border, the thread and the cross as satin columns. Its rendering on
+/// denim, in the realistic view, is `logo-patch.png`.
+fn patch_svg() -> String {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60mm\" height=\"60mm\" viewBox=\"0 0 1024 1024\">\n\
+         <!-- SPDX-License-Identifier: AGPL-3.0-or-later. Made by `cargo xtask logo`; open it in Ricuci Studio. -->\n\
+         <rect x=\"24\" y=\"24\" width=\"976\" height=\"976\" rx=\"160\" fill=\"{TILE}\"/>\n\
+         <path d=\"{THREAD}\" fill=\"none\" stroke=\"{ACCENT}\" stroke-width=\"75\" stroke-linecap=\"round\"/>\n\
+         <line x1=\"672\" y1=\"244\" x2=\"798\" y2=\"370\" stroke=\"{INK_DARK}\" stroke-width=\"52\" stroke-linecap=\"round\"/>\n\
+         <line x1=\"798\" y1=\"244\" x2=\"672\" y2=\"370\" stroke=\"{INK_DARK}\" stroke-width=\"52\" stroke-linecap=\"round\"/>\n\
+         <rect x=\"24\" y=\"24\" width=\"976\" height=\"976\" rx=\"160\" fill=\"none\" stroke=\"#3A3833\" stroke-width=\"48\"/>\n\
+         </svg>\n"
+    )
+}
+
 /// The mark alone, for the browser tab.
 fn favicon_svg() -> String {
     format!(
@@ -204,5 +253,7 @@ mod tests {
         assert!(!text.contains("<text"));
         assert!(text.contains(ACCENT) && text.contains(TILE));
         assert!(!favicon_svg().contains('{'));
+        assert!(!patch_svg().contains('{') && patch_svg().contains("60mm"));
+        assert!(!wordmark_svg(&d, width, INK_DARK).contains("<g"));
     }
 }

@@ -1,7 +1,11 @@
 <p align="center">
+  <img src="docs/assets/logo-patch.png" alt="Il marchio di Ricuci Studio, ricamato come una patch sul denim" width="168">
+</p>
+
+<p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-    <img src="docs/assets/logo-light.svg" alt="Ricuci Studio" height="72">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
+    <img src="docs/assets/wordmark-light.svg" alt="Ricuci Studio" height="56">
   </picture>
 </p>
 
