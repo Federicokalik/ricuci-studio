@@ -40,7 +40,8 @@ I piani citano gli hash dei commit, quindi questa storia non si riscrive.
    - `docs/plans/`, `docs/ricerca/`, `docs/ORCHESTRAZIONE.md`;
    - `docs/ROADMAP.md` (roadmap interna);
    - `docs/ui/` (mockup di design, comprese le pagine di Plus);
-   - `.claude/`, `CLAUDE.md`;
+   - `.claude/`, `CLAUDE.md`, `.serena/`, `.task-spec.md` (configurazione e
+     file di lavoro degli agenti);
    - `samples/` (file salvati con PE-DESIGN);
    - `spec/` (spec comportamentali della stanza pulita).
 3. **Testo sostituito in ogni file di ogni commit**: i percorsi locali della

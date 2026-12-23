@@ -24,7 +24,7 @@ use crate::run::{require, status};
 const FILTER_REPO_VERSION: &str = "a40bce548d2c";
 
 /// Paths removed from every commit (ADR 0031, point 2).
-const PRIVATE_PATHS: [&str; 10] = [
+const PRIVATE_PATHS: [&str; 11] = [
     "docs/plans/",
     "docs/ricerca/",
     "docs/ORCHESTRAZIONE.md",
@@ -35,6 +35,7 @@ const PRIVATE_PATHS: [&str; 10] = [
     "samples/",
     "spec/",
     ".task-spec.md",
+    ".serena/",
 ];
 
 // The private strings are written in pieces, so that this file passes its own
