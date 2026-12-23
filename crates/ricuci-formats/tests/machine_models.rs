@@ -45,7 +45,10 @@ fn the_table_matches_the_data() {
         let hoops: Vec<String> = model
             .hoops
             .iter()
-            .map(|h| format!("{}x{}:{}", h.width / 10, h.height / 10, h.name))
+            .map(|h| {
+                let mark = if model.is_multi_position(h) { "*" } else { "" };
+                format!("{mark}{}x{}:{}", h.width / 10, h.height / 10, h.name)
+            })
             .collect();
         assert_eq!(hoops.join("|"), row[4], "{}", model.id);
         let status = match row[5] {
@@ -110,5 +113,32 @@ fn the_converter_models_are_all_there() {
         "Singer",
     ] {
         assert!(brands.contains(brand), "{brand}");
+    }
+}
+
+#[test]
+fn multi_position_hoops_are_not_single_fields() {
+    let pe800 = MACHINE_MODELS
+        .iter()
+        .find(|m| m.id == "brother-pe800")
+        .expect("PE800");
+    let sa445 = pe800
+        .hoops
+        .iter()
+        .find(|h| h.width == 1300 && h.height == 3000)
+        .expect("the 5x12 hoop");
+    assert!(pe800.is_multi_position(sa445));
+    let largest = pe800.largest_hoop().expect("a hoop");
+    assert_eq!((largest.width, largest.height), (1300, 1800));
+    assert!(pe800.single_hoops().all(|h| !pe800.is_multi_position(h)));
+    // Every marked name is a hoop of its model.
+    for model in MACHINE_MODELS {
+        for name in model.multi_position {
+            assert!(
+                model.hoops.iter().any(|h| h.name == *name),
+                "{}: {name}",
+                model.id
+            );
+        }
     }
 }

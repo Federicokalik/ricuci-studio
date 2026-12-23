@@ -101,7 +101,14 @@ pub fn run(root: &Path) -> Result<(), String> {
         let _ = writeln!(out, "        label: {},", lit(label));
         let _ = writeln!(out, "        format: Format::{format},");
         out.push_str("        hoops: &[\n");
+        let mut multi = Vec::new();
         for hoop in hoops.split('|') {
+            // A leading `*` marks a multi-position hoop: the machine sews its
+            // field in several positions, each one within a smaller field.
+            let (is_multi, hoop) = match hoop.strip_prefix('*') {
+                Some(rest) => (true, rest),
+                None => (false, hoop),
+            };
             let (size, name) = hoop
                 .split_once(':')
                 .ok_or_else(|| at(format!("hoop `{hoop}` without a name")))?;
@@ -117,8 +124,12 @@ pub fn run(root: &Path) -> Result<(), String> {
                 h * 10,
                 lit(name)
             );
+            if is_multi {
+                multi.push(lit(name));
+            }
         }
         out.push_str("        ],\n");
+        let _ = writeln!(out, "        multi_position: &[{}],", multi.join(", "));
         let _ = writeln!(out, "        status: ModelStatus::{status},");
         out.push_str("        sources: &[");
         let list: Vec<String> = sources.split_whitespace().map(lit).collect();
@@ -172,6 +183,9 @@ pub struct MachineModel {
     pub format: Format,
     /// Embroidery fields (not outer hoop sizes), smallest first.
     pub hoops: &'static [HoopPreset],
+    /// Names of the hoops of [`Self::hoops`] that the machine sews in several
+    /// positions: their field is larger than what the machine sews at once.
+    pub multi_position: &'static [&'static str],
     /// Result of the cross-check.
     pub status: ModelStatus,
     /// Source URLs.
@@ -181,11 +195,22 @@ pub struct MachineModel {
 }
 
 impl MachineModel {
-    /// The largest embroidery field (by area; the later one on a tie).
+    /// Whether the machine sews `hoop` in several positions.
+    #[must_use]
+    pub fn is_multi_position(&self, hoop: &HoopPreset) -> bool {
+        self.multi_position.contains(&hoop.name)
+    }
+
+    /// The hoops the machine sews in one position, smallest first.
+    pub fn single_hoops(&self) -> impl Iterator<Item = &'static HoopPreset> + '_ {
+        self.hoops.iter().filter(|h| !self.is_multi_position(h))
+    }
+
+    /// The largest field the machine sews at once (by area; the later one on
+    /// a tie). Multi-position hoops do not count.
     #[must_use]
     pub fn largest_hoop(&self) -> Option<&'static HoopPreset> {
-        self.hoops
-            .iter()
+        self.single_hoops()
             .max_by_key(|h| u64::from(h.width) * u64::from(h.height))
     }
 }

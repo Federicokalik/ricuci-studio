@@ -94,9 +94,10 @@ impl MachineProfile {
         model: &ricuci_formats::machine_models::MachineModel,
     ) -> Option<Self> {
         let preset = ricuci_formats::machines::preset_for_model(model)?;
+        // A multi-position hoop is not a field the machine sews at once: the
+        // profile keeps the single fields, and larger designs are split.
         let hoops = model
-            .hoops
-            .iter()
+            .single_hoops()
             .take(MAX_HOOPS)
             .map(|h| OwnedHoop {
                 width_mm: f64::from(h.width) / 10.0,
