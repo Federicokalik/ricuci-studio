@@ -319,3 +319,14 @@ fn escape_and_back_close_the_page() {
     second.run();
     assert_eq!(second.state().page(), Page::Editor);
 }
+
+#[test]
+fn about_shows_the_version_the_licence_and_the_source() {
+    let _guard = LOCK.lock().unwrap();
+    let mut harness = harness();
+    open_section(&mut harness, tr("settings.section_about"));
+    harness.get_by_label(&format!("Ricuci Studio {}", env!("CARGO_PKG_VERSION")));
+    harness.get_by_label(tr("settings.about_licence"));
+    harness.get_by_label(tr("settings.about_source"));
+    harness.get_by_label(tr("settings.about_notice"));
+}

@@ -1,5 +1,7 @@
 # Web demo of Ricuci Studio on GitHub Pages (ADR 0031, point 10): the bundle
-# of each release tag. Pages must be on, with "GitHub Actions" as the source.
+# of each release tag, with LICENSE, NOTICE and the licences of fonts and data;
+# the app links to its source in Settings, «Informazioni». Pages must be on,
+# with "GitHub Actions" as the source.
 name: Pages
 
 on:
@@ -30,6 +32,14 @@ jobs:
           tool: trunk
       - name: Web bundle
         run: cargo xtask wasm
+      - name: Licences next to the bundle
+        shell: bash
+        run: |
+          mkdir -p dist/licenses
+          cp LICENSE NOTICE dist/
+          cp crates/ricuci-app/assets/fonts/OFL-*.txt crates/ricuci-text/fonts/OFL-*.txt dist/licenses/
+          cp data/threads/inkstitch/LICENSE dist/licenses/inkstitch-LICENSE.txt
+          cp data/threads/kxstitch/COPYING dist/licenses/kxstitch-COPYING.txt
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
