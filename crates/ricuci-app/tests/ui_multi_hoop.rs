@@ -223,7 +223,7 @@ fn key_g_and_the_link_open_the_page() {
 
     harness.key_press(Key::Escape);
     harness.run();
-    assert!(harness.query_by_label(tr("page.multi_hoop")).is_none());
+    assert!(harness.query_by_label(tr("page.back")).is_none());
 
     open_from_link(&mut harness);
 }
@@ -393,7 +393,7 @@ fn send_buttons_set_the_split_and_open_send_and_work_sheet() {
     harness.get_by_label(&send_text(2)).click();
     harness.run();
     assert_eq!(harness.state().split, Some(expected.clone()));
-    assert!(harness.query_by_label(tr("page.multi_hoop")).is_none());
+    assert!(harness.query_by_label(tr("multi_hoop.order_title")).is_none());
     harness.get_by_label(tr("page.send"));
 
     // Esc on the send page goes back to the editor; the choice stays.
@@ -407,7 +407,7 @@ fn send_buttons_set_the_split_and_open_send_and_work_sheet() {
     harness.get_by_label(tr("multi_hoop.work_sheet")).click();
     harness.run();
     assert_eq!(harness.state().split, Some(expected));
-    assert!(harness.query_by_label(tr("page.multi_hoop")).is_none());
+    assert!(harness.query_by_label(tr("multi_hoop.order_title")).is_none());
     harness.get_by_label(tr("page.production"));
 }
 
@@ -492,7 +492,7 @@ fn the_fits_message_goes_back_to_the_design() {
         .get_by_label(tr("multi_hoop.fits_back_name"))
         .click();
     harness.run();
-    assert!(harness.query_by_label(tr("page.multi_hoop")).is_none());
+    assert!(harness.query_by_label(tr("page.back")).is_none());
 }
 
 /// Milliseconds of one frame: the interface and its tessellation.
