@@ -666,6 +666,12 @@ impl RicuciApp {
         self.files.save_svg(ctx, file_name, bytes);
     }
 
+    /// Saves a PDF sheet with the dialog (desktop) or as a download
+    /// (browser): «Esporta PDF» of the P8 pages.
+    pub fn save_pdf(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.files.save_pdf(ctx, file_name, bytes);
+    }
+
     /// Opens the folder dialog (desktop); the choice lands in
     /// [`Self::picked_folder`].
     pub fn pick_folder(&mut self, ctx: &egui::Context) {
