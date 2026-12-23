@@ -1856,9 +1856,14 @@ impl RicuciApp {
                     chosen_action = Some(Action::OpenSend);
                 }
                 if let Some(machine) = self.machines.current() {
+                    // The largest hoop the machine owns (P9: a model brings
+                    // all its hoops, smallest first).
                     let hoop = machine
                         .hoops
-                        .first()
+                        .iter()
+                        .max_by(|a, b| {
+                            (a.width_mm * a.height_mm).total_cmp(&(b.width_mm * b.height_mm))
+                        })
                         .map(|h| {
                             format!(
                                 "  {}\u{d7}{}",
@@ -1869,7 +1874,12 @@ impl RicuciApp {
                         .unwrap_or_default();
                     let brand = ricuci_formats::machines::preset(&machine.preset)
                         .map_or("", |preset| preset.brand);
-                    let label = format!("{brand} \u{b7} {}{hoop}", machine.name);
+                    // A model name already starts with its brand.
+                    let label = if brand.is_empty() || machine.name.starts_with(brand) {
+                        format!("{}{hoop}", machine.name)
+                    } else {
+                        format!("{brand} \u{b7} {}{hoop}", machine.name)
+                    };
                     if ui
                         .add_enabled(has_objects, theme::small_button(&label))
                         .accessible_name(tr("header.machine"))
