@@ -179,21 +179,118 @@ pub struct Lab {
 /// The CIELAB colour of `rgb` (`0xRRGGBB`, sRGB, D65).
 #[must_use]
 pub fn lab(rgb: u32) -> Lab {
-    // W0 skeleton (slice T): real conversion in the worker's slice.
-    let _ = rgb;
+    fn channel(v: u32) -> f64 {
+        static CHANNELS: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+        CHANNELS.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let c = i as f64 / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    // x^(12/5), using a fixed Newton iteration for the fifth root.
+                    let x = (c + 0.055) / 1.055;
+                    let mut r = 1.0;
+                    for _ in 0..24 {
+                        let r2 = r * r;
+                        r = (4.0 * r + x / (r2 * r2)) / 5.0;
+                    }
+                    let r2 = r * r;
+                    let r4 = r2 * r2;
+                    r4 * r4 * r4
+                }
+            })
+        })[v as usize]
+    }
+    fn f(t: f64) -> f64 {
+        if t <= 216.0 / 24389.0 {
+            (24389.0 / 27.0 * t + 16.0) / 116.0
+        } else {
+            let mut r = if t < 0.125 { 0.5 } else { 1.0 };
+            for _ in 0..10 {
+                r = (2.0 * r + t / (r * r)) / 3.0;
+            }
+            r
+        }
+    }
+    let r = channel((rgb >> 16) & 255);
+    let g = channel((rgb >> 8) & 255);
+    let b = channel(rgb & 255);
+    let x = f((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047);
+    let y = f(0.2126729 * r + 0.7151522 * g + 0.0721750 * b);
+    let z = f((0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883);
     Lab {
-        l: 0.0,
-        a: 0.0,
-        b: 0.0,
+        l: 116.0 * y - 16.0,
+        a: 500.0 * (x - y),
+        b: 200.0 * (y - z),
     }
 }
 
 /// CIEDE2000 colour difference between `x` and `y` (kL = kC = kH = 1).
 #[must_use]
 pub fn delta_e(x: Lab, y: Lab) -> f64 {
-    // W0 skeleton (slice T).
-    let _ = (x, y);
-    0.0
+    fn seventh(x: f64) -> f64 {
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        x4 * x2 * x
+    }
+    fn hue(b: f64, a: f64) -> f64 {
+        if a == 0.0 && b == 0.0 {
+            0.0
+        } else {
+            atan2_deg(b, a).rem_euclid(360.0)
+        }
+    }
+    let c1 = (x.a * x.a + x.b * x.b).sqrt();
+    let c2 = (y.a * y.a + y.b * y.b).sqrt();
+    let c = (c1 + c2) / 2.0;
+    let c7 = seventh(c);
+    let k = seventh(25.0);
+    let g = 0.5 * (1.0 - (c7 / (c7 + k)).sqrt());
+    let a1 = (1.0 + g) * x.a;
+    let a2 = (1.0 + g) * y.a;
+    let c1 = (a1 * a1 + x.b * x.b).sqrt();
+    let c2 = (a2 * a2 + y.b * y.b).sqrt();
+    let h1 = hue(x.b, a1);
+    let h2 = hue(y.b, a2);
+    let dh = if c1 * c2 == 0.0 {
+        0.0
+    } else if h2 - h1 > 180.0 {
+        h2 - h1 - 360.0
+    } else if h2 - h1 < -180.0 {
+        h2 - h1 + 360.0
+    } else {
+        h2 - h1
+    };
+    let dl = y.l - x.l;
+    let dc = c2 - c1;
+    let dh = 2.0 * (c1 * c2).sqrt() * sin_cos_deg(dh / 2.0).0;
+    let l = (x.l + y.l) / 2.0;
+    let c = (c1 + c2) / 2.0;
+    let h = if c1 * c2 == 0.0 {
+        h1 + h2
+    } else if (h1 - h2).abs() <= 180.0 {
+        (h1 + h2) / 2.0
+    } else if h1 + h2 < 360.0 {
+        (h1 + h2 + 360.0) / 2.0
+    } else {
+        (h1 + h2 - 360.0) / 2.0
+    };
+    let t = 1.0 - 0.17 * sin_cos_deg(h - 30.0).1
+        + 0.24 * sin_cos_deg(2.0 * h).1
+        + 0.32 * sin_cos_deg(3.0 * h + 6.0).1
+        - 0.20 * sin_cos_deg(4.0 * h - 63.0).1;
+    let lt = l - 50.0;
+    let sl = 1.0 + 0.015 * lt * lt / (20.0 + lt * lt).sqrt();
+    let sc = 1.0 + 0.045 * c;
+    let sh = 1.0 + 0.015 * c * t;
+    let q = (h - 275.0) / 25.0;
+    let rotation = 30.0 * exp_negative(q * q);
+    let c7 = seventh(c);
+    let rt = -2.0 * (c7 / (c7 + k)).sqrt() * sin_cos_deg(2.0 * rotation).0;
+    let l = dl / sl;
+    let c = dc / sc;
+    let h = dh / sh;
+    (l * l + c * c + h * h + rt * c * h).max(0.0).sqrt()
 }
 
 /// How close two threads are, for the interface.
@@ -243,18 +340,38 @@ pub struct Equivalent {
 /// first within each catalogue, catalogues in the given order.
 #[must_use]
 pub fn equivalents(rgb: u32, catalogs: &[&dyn CatalogView], per_catalog: usize) -> Vec<Equivalent> {
-    // W0 skeleton (slice T).
-    let _ = (rgb, catalogs, per_catalog);
-    Vec::new()
+    let source = lab(rgb);
+    let mut result = Vec::new();
+    for (catalog, view) in catalogs.iter().enumerate() {
+        let mut matches = Vec::new();
+        for entry in 0..view.len() {
+            if let Some(thread) = view.entry(entry) {
+                let delta = delta_e(source, lab(thread.rgb));
+                matches.push(Equivalent {
+                    catalog,
+                    entry,
+                    delta,
+                    quality: Match::of(delta),
+                });
+            }
+        }
+        matches.sort_by(|a, b| a.delta.total_cmp(&b.delta));
+        matches.truncate(per_catalog);
+        result.extend(matches);
+    }
+    result
 }
 
 /// The index and ΔE00 of the colour of `candidates` nearest to `rgb`; the
 /// first one on a tie. `None` when `candidates` is empty.
 #[must_use]
 pub fn nearest(rgb: u32, candidates: &[u32]) -> Option<(usize, f64)> {
-    // W0 skeleton (slice T).
-    let _ = (rgb, candidates);
-    None
+    let source = lab(rgb);
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(i, color)| (i, delta_e(source, lab(*color))))
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
 }
 
 /// Why a user catalogue cannot be read.
@@ -298,9 +415,64 @@ impl std::error::Error for ImportError {}
 ///
 /// [`ImportError`] for a file too large, not text, empty or malformed.
 pub fn parse_gpl(bytes: &[u8]) -> Result<UserCatalog, ImportError> {
-    // W0 skeleton (slice T).
-    let _ = bytes;
-    Err(ImportError::NotImplemented)
+    let text = checked_text(bytes)?;
+    let mut lines = text.lines().enumerate();
+    if lines
+        .next()
+        .map(|(_, l)| l.trim_start_matches('\u{feff}').trim())
+        != Some("GIMP Palette")
+    {
+        return Err(ImportError::BadLine(1));
+    }
+    let mut catalog = UserCatalog {
+        name: String::new(),
+        entries: Vec::new(),
+    };
+    for (i, line) in lines {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("Columns:") {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("Name:") {
+            catalog.name = bounded(name.trim());
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let r = parts
+            .next()
+            .and_then(|v| v.parse::<u8>().ok())
+            .ok_or(ImportError::BadLine(i + 1))?;
+        let g = parts
+            .next()
+            .and_then(|v| v.parse::<u8>().ok())
+            .ok_or(ImportError::BadLine(i + 1))?;
+        let b = parts
+            .next()
+            .and_then(|v| v.parse::<u8>().ok())
+            .ok_or(ImportError::BadLine(i + 1))?;
+        let rest = parts.collect::<Vec<_>>();
+        let (code, name) = if rest
+            .first()
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            (rest[0], rest[1..].join(" "))
+        } else {
+            ("", rest.join(" "))
+        };
+        catalog.entries.push(UserEntry {
+            code: bounded(code),
+            name: bounded(&name),
+            rgb: (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+        });
+        if catalog.entries.len() > MAX_USER_ENTRIES {
+            return Err(ImportError::TooManyEntries);
+        }
+    }
+    if catalog.entries.is_empty() {
+        Err(ImportError::Empty)
+    } else {
+        Ok(catalog)
+    }
 }
 
 /// A CSV catalogue: a header with `code`, `name` and either `hex`
@@ -311,7 +483,270 @@ pub fn parse_gpl(bytes: &[u8]) -> Result<UserCatalog, ImportError> {
 ///
 /// [`ImportError`] for a file too large, not text, empty or malformed.
 pub fn parse_csv(name: &str, bytes: &[u8]) -> Result<UserCatalog, ImportError> {
-    // W0 skeleton (slice T).
-    let _ = (name, bytes);
-    Err(ImportError::NotImplemented)
+    let text = checked_text(bytes)?;
+    let mut lines = text.lines().enumerate();
+    let (_, header) = lines.next().ok_or(ImportError::Empty)?;
+    let sep = if header.matches(';').count() > header.matches(',').count() {
+        ';'
+    } else {
+        ','
+    };
+    let fields = csv_fields(header, sep).ok_or(ImportError::BadLine(1))?;
+    let find = |s: &str| fields.iter().position(|v| v.trim().eq_ignore_ascii_case(s));
+    let code = find("code").ok_or(ImportError::BadLine(1))?;
+    let title = find("name").ok_or(ImportError::BadLine(1))?;
+    let hex = find("hex");
+    let rgb = (find("r"), find("g"), find("b"));
+    if hex.is_none() && (rgb.0.is_none() || rgb.1.is_none() || rgb.2.is_none()) {
+        return Err(ImportError::BadLine(1));
+    }
+    let mut catalog = UserCatalog {
+        name: bounded(name),
+        entries: Vec::new(),
+    };
+    for (i, line) in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = csv_fields(line, sep).ok_or(ImportError::BadLine(i + 1))?;
+        let get = |idx: usize| {
+            cols.get(idx)
+                .map(|v| v.trim())
+                .ok_or(ImportError::BadLine(i + 1))
+        };
+        let value = if let Some(idx) = hex {
+            let v = get(idx)?
+                .strip_prefix('#')
+                .ok_or(ImportError::BadLine(i + 1))?;
+            if v.len() != 6 {
+                return Err(ImportError::BadLine(i + 1));
+            }
+            u32::from_str_radix(v, 16).map_err(|_| ImportError::BadLine(i + 1))?
+        } else {
+            let (Some(r), Some(g), Some(b)) = rgb else {
+                return Err(ImportError::BadLine(1));
+            };
+            let c = |j| {
+                get(j)?
+                    .parse::<u8>()
+                    .map(u32::from)
+                    .map_err(|_| ImportError::BadLine(i + 1))
+            };
+            (c(r)? << 16) | (c(g)? << 8) | c(b)?
+        };
+        catalog.entries.push(UserEntry {
+            code: bounded(get(code)?),
+            name: bounded(get(title)?),
+            rgb: value,
+        });
+        if catalog.entries.len() > MAX_USER_ENTRIES {
+            return Err(ImportError::TooManyEntries);
+        }
+    }
+    if catalog.entries.is_empty() {
+        Err(ImportError::Empty)
+    } else {
+        Ok(catalog)
+    }
+}
+
+fn checked_text(bytes: &[u8]) -> Result<&str, ImportError> {
+    if bytes.len() > MAX_USER_FILE_BYTES {
+        return Err(ImportError::TooLarge);
+    }
+    std::str::from_utf8(bytes).map_err(|_| ImportError::NotText)
+}
+fn bounded(value: &str) -> String {
+    let mut end = value.len().min(MAX_USER_TEXT_BYTES);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+fn csv_fields(line: &str, sep: char) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut field = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            if quoted && chars.peek() == Some(&'"') {
+                field.push('"');
+                chars.next();
+            } else {
+                quoted = !quoted;
+            }
+        } else if c == sep && !quoted {
+            out.push(std::mem::take(&mut field));
+        } else {
+            field.push(c);
+        }
+    }
+    if quoted {
+        None
+    } else {
+        out.push(field);
+        Some(out)
+    }
+}
+// Argument reduction and a fixed Taylor series use only IEEE arithmetic.
+fn atan2_deg(y: f64, x: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    if x == 0.0 {
+        return if y > 0.0 {
+            90.0
+        } else if y < 0.0 {
+            -90.0
+        } else {
+            0.0
+        };
+    }
+    let z = (y / x).abs();
+    let (z, base, sign) = if z > 2.414213562373095 {
+        (1.0 / z, FRAC_PI_2, -1.0)
+    } else if z > 0.414213562373095 {
+        ((z - 1.0) / (z + 1.0), FRAC_PI_4, 1.0)
+    } else {
+        (z, 0.0, 1.0)
+    };
+    let zz = z * z;
+    let mut term = z;
+    let mut sum = z;
+    for n in 1..18 {
+        term *= -zz;
+        sum += term / f64::from(2 * n + 1);
+    }
+    let angle = base + sign * sum;
+    let angle = if x < 0.0 { PI - angle } else { angle };
+    (if y < 0.0 { -angle } else { angle }) * 180.0 / PI
+}
+fn exp_negative(x: f64) -> f64 {
+    if x > 50.0 {
+        return 0.0;
+    }
+    let v = -x / 64.0;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    for n in 1..=18 {
+        term *= v / f64::from(n);
+        sum += term;
+    }
+    for _ in 0..6 {
+        sum *= sum;
+    }
+    sum
+}
+
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
+const DEG_TO_RAD: f64 = PI / 180.0;
+const HALF_SQRT_3: f64 = 0.866_025_403_784_438_6;
+
+// Taylor coefficients ±1/n!, evaluated by the compiler with IEEE arithmetic.
+const S3: f64 = -1.0 / 6.0;
+const S5: f64 = 1.0 / 120.0;
+const S7: f64 = -1.0 / 5_040.0;
+const S9: f64 = 1.0 / 362_880.0;
+const S11: f64 = -1.0 / 39_916_800.0;
+const S13: f64 = 1.0 / 6_227_020_800.0;
+const S15: f64 = -1.0 / 1_307_674_368_000.0;
+const S17: f64 = 1.0 / 355_687_428_096_000.0;
+
+const C2: f64 = -1.0 / 2.0;
+const C4: f64 = 1.0 / 24.0;
+const C6: f64 = -1.0 / 720.0;
+const C8: f64 = 1.0 / 40_320.0;
+const C10: f64 = -1.0 / 3_628_800.0;
+const C12: f64 = 1.0 / 479_001_600.0;
+const C14: f64 = -1.0 / 87_178_291_200.0;
+const C16: f64 = 1.0 / 20_922_789_888_000.0;
+const C18: f64 = -1.0 / 6_402_373_705_728_000.0;
+
+/// Sine and cosine of an angle in degrees, the same bits on every platform.
+///
+/// Multiples of 90° are exact, and so are 30°, 45° and 60° and their mirrors
+/// in the other quadrants. Elsewhere the error is below `1e-15`. A non-finite
+/// angle gives `(NaN, NaN)`.
+#[must_use]
+fn sin_cos_deg(deg: f64) -> (f64, f64) {
+    if !deg.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let r = deg.rem_euclid(360.0);
+    let quadrant = (r / 90.0).floor();
+    // Exact by Sterbenz's lemma: r and 90·quadrant are within a factor of 2.
+    let a = r - 90.0 * quadrant;
+    let (s, c) = first_quadrant(a);
+    // `quadrant` is 0, 1, 2 or 3; 4 only if `r` rounds up to 360.
+    match quadrant as u8 {
+        1 => (c, -s),
+        2 => (-s, -c),
+        3 => (-c, s),
+        _ => (s, c),
+    }
+}
+
+/// `a` in degrees, `0 ≤ a < 90` (or exactly 90 after rounding).
+fn first_quadrant(a: f64) -> (f64, f64) {
+    if a == 0.0 {
+        return (0.0, 1.0);
+    }
+    if a == 30.0 {
+        return (0.5, HALF_SQRT_3);
+    }
+    if a == 45.0 {
+        return (FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+    }
+    if a == 60.0 {
+        return (HALF_SQRT_3, 0.5);
+    }
+    if a >= 90.0 {
+        return (1.0, 0.0);
+    }
+    if a > 45.0 {
+        // Exact by Sterbenz's lemma: 45 < a < 90.
+        let (s, c) = small(90.0 - a);
+        return (c, s);
+    }
+    small(a)
+}
+
+/// Taylor series for `0 < a ≤ 45` degrees, that is `x ≤ π/4` radians.
+fn small(a: f64) -> (f64, f64) {
+    let x = a * DEG_TO_RAD;
+    let x2 = x * x;
+    let sin = x
+        * (1.0
+            + x2 * (S3
+                + x2 * (S5
+                    + x2 * (S7 + x2 * (S9 + x2 * (S11 + x2 * (S13 + x2 * (S15 + x2 * S17))))))));
+    let cos = 1.0
+        + x2 * (C2
+            + x2 * (C4
+                + x2 * (C6
+                    + x2 * (C8 + x2 * (C10 + x2 * (C12 + x2 * (C14 + x2 * (C16 + x2 * C18))))))));
+    (sin, cos)
+}
+
+#[cfg(test)]
+mod deterministic_angle_tests {
+    use super::atan2_deg;
+
+    #[test]
+    fn axes_and_quadrants() {
+        for (y, x, expected) in [
+            (0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (1.0, 0.0, 90.0),
+            (-1.0, 0.0, -90.0),
+            (0.0, -1.0, 180.0),
+            (1.0, 1.0, 45.0),
+            (1.0, -1.0, 135.0),
+            (-1.0, -1.0, -135.0),
+            (-1.0, 1.0, -45.0),
+            (1.0, 1.7320508075688772, 30.0),
+        ] {
+            assert!((atan2_deg(y, x) - expected).abs() < 1e-12);
+        }
+    }
 }
