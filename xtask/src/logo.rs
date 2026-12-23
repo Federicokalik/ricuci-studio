@@ -3,9 +3,12 @@
 //! `cargo xtask logo`: the logo of the README in `docs/assets/`, for light and
 //! dark backgrounds (ADR 0031).
 //!
-//! The mark is the red cross stitch of the app icon (`web/favicon.svg`). The
-//! wordmark «Ricuci Studio» is set in Instrument Serif (OFL) by `ricuci-text`
-//! and written as paths, so GitHub shows it without the font.
+//! The mark is the icon of Ricuci, the converter of the same author: a rounded
+//! tile with a running thread and a cross stitch, here in the colours of
+//! Ricuci Studio (accent thread, paper cross, dark ink tile). It is also the
+//! favicon of the web build (`web/favicon.svg`). The wordmark «Ricuci Studio»
+//! is set in Instrument Serif (OFL) by `ricuci-text` and written as paths, so
+//! GitHub shows it without the font.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -18,6 +21,31 @@ const ACCENT: &str = "#E5482D";
 /// `ink` of the light and dark themes of the app.
 const INK_LIGHT: &str = "#17150F";
 const INK_DARK: &str = "#F1EEE6";
+/// Background of the dark theme: the tile of the mark.
+const TILE: &str = "#121210";
+
+/// The mark in a 1024-unit square, measured on the icon of Ricuci: the tile
+/// (corner radius 176), the thread (width 75, round ends) and the cross (two
+/// strokes of width 52).
+const MARK: &str = "<rect width=\"1024\" height=\"1024\" rx=\"176\" fill=\"{TILE}\"{EDGE}/>\
+<path d=\"M119 672C175 605 225 578 270 578C343 578 417 672 490 672C580 672 700 486 830 486C855 486 885 492 905 500\" \
+fill=\"none\" stroke=\"{ACCENT}\" stroke-width=\"75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\
+<g stroke=\"{PAPER}\" stroke-width=\"52\" stroke-linecap=\"round\">\
+<line x1=\"672\" y1=\"244\" x2=\"798\" y2=\"370\"/><line x1=\"798\" y1=\"244\" x2=\"672\" y2=\"370\"/></g>";
+
+/// The mark with its colours. On a dark page the tile gets a thin edge, or it
+/// would melt into the background.
+fn mark(edge: bool) -> String {
+    let edge = if edge {
+        " stroke=\"#3A3833\" stroke-width=\"24\""
+    } else {
+        ""
+    };
+    MARK.replace("{TILE}", TILE)
+        .replace("{EDGE}", edge)
+        .replace("{ACCENT}", ACCENT)
+        .replace("{PAPER}", INK_DARK)
+}
 
 /// Height of the drawing, in SVG units.
 const HEIGHT: f64 = 64.0;
@@ -40,6 +68,10 @@ pub fn run(root: &Path) -> Result<(), String> {
             .map_err(|err| format!("cannot write {}: {err}", file.display()))?;
         println!("logo: {}", file.display());
     }
+    let favicon = root.join("web").join("favicon.svg");
+    std::fs::write(&favicon, favicon_svg())
+        .map_err(|err| format!("cannot write {}: {err}", favicon.display()))?;
+    println!("logo: {}", favicon.display());
     Ok(())
 }
 
@@ -127,21 +159,28 @@ fn num(v: f64) -> String {
 }
 
 fn svg(path: &str, width: f64, ink: &str) -> String {
-    // The cross of the app icon (32 units) scaled to the height of the logo.
-    let k = HEIGHT / 32.0;
-    let (a, b) = (8.0 * k, 24.0 * k);
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" width=\"{w}\" height=\"{h}\" role=\"img\" aria-label=\"Ricuci Studio\">\n\
          <!-- SPDX-License-Identifier: AGPL-3.0-or-later. Made by `cargo xtask logo`; the wordmark is set in Instrument Serif (SIL OFL 1.1). -->\n\
-         <g stroke=\"{ACCENT}\" stroke-width=\"{sw}\" stroke-linecap=\"round\">\
-         <line x1=\"{a}\" y1=\"{a}\" x2=\"{b}\" y2=\"{b}\"/><line x1=\"{b}\" y1=\"{a}\" x2=\"{a}\" y2=\"{b}\"/></g>\n\
+         <g transform=\"scale({k})\">{mark}</g>\n\
          <path fill=\"{ink}\" fill-rule=\"nonzero\" d=\"{path}\"/>\n\
          </svg>\n",
         w = num(width),
         h = num(HEIGHT),
-        sw = num(4.0 * k),
-        a = num(a),
-        b = num(b),
+        k = HEIGHT / 1024.0,
+        mark = mark(ink == INK_DARK),
+    )
+}
+
+/// The mark alone, for the browser tab.
+fn favicon_svg() -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!-- SPDX-License-Identifier: AGPL-3.0-or-later. Made by `cargo xtask logo`. -->\n\
+         <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\" width=\"32\" height=\"32\">\n\
+         {mark}\n\
+         </svg>\n",
+        mark = mark(false),
     )
 }
 
@@ -163,5 +202,7 @@ mod tests {
         assert!(width > HEIGHT * 3.0, "{width}");
         let text = svg(&d, width, INK_LIGHT);
         assert!(!text.contains("<text"));
+        assert!(text.contains(ACCENT) && text.contains(TILE));
+        assert!(!favicon_svg().contains('{'));
     }
 }
