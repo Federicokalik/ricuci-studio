@@ -11,14 +11,22 @@
 //!   (`Invia.dc.html`), Production queue (`Coda.dc.html`) and Placement print
 //!   (`Stampa.dc.html`). The header keeps the document name and «Torna al
 //!   disegno» (also Esc).
+//! - P9 (ADR 0025–0028): Home, First start, Library, Batch conversion,
+//!   Version history and Settings.
 
 pub mod applique;
+pub mod convert;
+pub mod first_start;
+pub mod history;
+pub mod home;
 pub mod lettering;
+pub mod library;
 pub mod multi_hoop;
 pub mod print;
 pub mod production;
 pub mod queue;
 pub mod send;
+pub mod settings;
 
 use eframe::egui::{
     self, Align, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers, RichText, Stroke,
@@ -50,6 +58,18 @@ pub enum Page {
     Queue,
     /// Placement print (ADR 0024).
     Print,
+    /// Home: where the app starts (P9, ADR 0025, point 6).
+    Home,
+    /// First start (P9, ADR 0025, point 3).
+    FirstStart,
+    /// Library of threads and designs (P9, ADR 0026).
+    Library,
+    /// Batch conversion (P9, ADR 0027).
+    Convert,
+    /// Version history of the design (P9, ADR 0028).
+    History,
+    /// Settings (P9, ADR 0025, point 4).
+    Settings,
 }
 
 /// The header of a P8 page: «Torna al disegno», the document name, the page

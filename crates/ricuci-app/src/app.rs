@@ -321,6 +321,10 @@ pub struct RicuciApp {
     /// The folder the last folder dialog gave, for the page that asked
     /// ([`Self::pick_folder`]); the page takes it.
     pub picked_folder: Option<PathBuf>,
+    /// The user's settings (ADR 0025, point 4). In memory with the defaults
+    /// until [`Self::start_with_saved_settings`] reads the saved ones: the
+    /// interface tests never touch the data folder.
+    pub settings: crate::settings::SettingsStore,
 }
 
 impl RicuciApp {
@@ -418,6 +422,7 @@ impl RicuciApp {
             sender: crate::send::Sender::new(),
             split: None,
             picked_folder: None,
+            settings: crate::settings::SettingsStore::session(crate::settings::Settings::default()),
         };
         // The real app, which draws on wgpu; the interface tests start the
         // jobs themselves when they want them off the thread.
@@ -831,10 +836,68 @@ impl RicuciApp {
         &self.document_name
     }
 
+    /// Reads the saved settings, applies them and chooses the first page: the
+    /// first start when it was never done, otherwise the Home (ADR 0025,
+    /// points 3 and 6). A file or a measurement given at start keeps the
+    /// editor. Only the real app calls it.
+    pub fn start_with_saved_settings(&mut self, ctx: &egui::Context) {
+        let mut store = crate::settings::SettingsStore::default();
+        store.ensure_loaded();
+        self.settings = store;
+        self.apply_settings(ctx);
+        let opened = self.file_path.is_some()
+            || self.canvas.bench.is_some()
+            || !self.editor.document().objects.is_empty();
+        if self.page == Page::Editor && !opened {
+            self.page = if self.settings.current().first_start_done {
+                Page::Home
+            } else {
+                Page::FirstStart
+            };
+        }
+    }
+
+    /// Applies the settings to the interface: level, panels, theme, accent.
+    pub fn apply_settings(&mut self, ctx: &egui::Context) {
+        let settings = self.settings.current().clone();
+        self.set_mode(settings.mode);
+        self.editor.panels = settings.panels;
+        ctx.set_theme(match settings.theme {
+            crate::settings::ThemeChoice::System => egui::ThemePreference::System,
+            crate::settings::ThemeChoice::Light => egui::ThemePreference::Light,
+            crate::settings::ThemeChoice::Dark => egui::ThemePreference::Dark,
+        });
+        theme::set_accent(ctx, settings.accent);
+    }
+
+    /// Saves level, panels and theme when a toggle changed them. A refused
+    /// write keeps the change on screen and tries again at the next change.
+    fn sync_settings(&mut self, ctx: &egui::Context) {
+        let theme = match ctx.options(|o| o.theme_preference) {
+            egui::ThemePreference::System => crate::settings::ThemeChoice::System,
+            egui::ThemePreference::Light => crate::settings::ThemeChoice::Light,
+            egui::ThemePreference::Dark => crate::settings::ThemeChoice::Dark,
+        };
+        let current = self.settings.current();
+        if current.mode == self.editor.mode
+            && current.panels == self.editor.panels
+            && current.theme == theme
+        {
+            return;
+        }
+        let (mode, panels) = (self.editor.mode, self.editor.panels);
+        let _ = self.settings.update(|s| {
+            s.mode = mode;
+            s.panels = panels;
+            s.theme = theme;
+        });
+    }
+
     /// Draws the whole interface into `ui`. Tests call this through
     /// `egui_kittest`.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.sync_settings(&ctx);
         let palette = theme::palette_of(ui);
         self.theme_is_dark = ctx.theme() == egui::Theme::Dark;
         self.smooth_zoom = canvas::smooth_zoom(ui);
@@ -868,6 +931,12 @@ impl RicuciApp {
             Page::Send => pages::send::show(ui, self, &palette),
             Page::Queue => pages::queue::show(ui, self, &palette),
             Page::Print => pages::print::show(ui, self, &palette),
+            Page::Home => pages::home::show(ui, self, &palette),
+            Page::FirstStart => pages::first_start::show(ui, self, &palette),
+            Page::Library => pages::library::show(ui, self, &palette),
+            Page::Convert => pages::convert::show(ui, self, &palette),
+            Page::History => pages::history::show(ui, self, &palette),
+            Page::Settings => pages::settings::show(ui, self, &palette),
         }
         if let Some(page) = self.editor.take_page_request() {
             self.page = page;
@@ -1794,6 +1863,12 @@ impl RicuciApp {
             }
             if consume_plain(i, Key::P) {
                 actions_to_run.push(Action::OpenApplique);
+            }
+            if consume_plain(i, Key::L) {
+                actions_to_run.push(Action::OpenLibrary);
+            }
+            if i.consume_key(cmd, Key::Comma) {
+                actions_to_run.push(Action::OpenSettings);
             }
             if consume_plain(i, Key::G) {
                 actions_to_run.push(Action::OpenMultiHoop);

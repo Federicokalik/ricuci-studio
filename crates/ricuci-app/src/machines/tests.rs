@@ -369,3 +369,21 @@ fn unknown_fields_of_a_read_machine_survive_a_save() {
     assert!(after[1].get("laser").is_none(), "only on its own machine");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn every_checked_model_makes_a_valid_machine() {
+    for model in ricuci_formats::machine_models::MACHINE_MODELS {
+        let machine = MachineProfile::from_model(1, model);
+        assert!(machine.is_some(), "{}", model.id);
+        let machine = machine.unwrap();
+        assert_eq!(storage::validate(&machine), Ok(()), "{}", model.id);
+        assert_eq!(
+            machine.hoops.len(),
+            model.hoops.len().min(MAX_HOOPS),
+            "{}",
+            model.id
+        );
+        let mut store = MachineStore::session(Vec::new());
+        assert_eq!(store.upsert(machine), Ok(()), "{}", model.id);
+    }
+}

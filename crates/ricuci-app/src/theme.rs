@@ -113,12 +113,36 @@ pub const DARK: Palette = Palette {
     glass: Color32::from_rgba_unmultiplied_const(28, 27, 24, 184),
 };
 
-/// The palette of `theme`.
+/// The accent colour chosen in the settings, `0xRRGGBB`; 0 is the one of
+/// Ricuci (ADR 0025, point 4).
+static ACCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The palette of `theme`, with the accent colour of the settings.
 #[must_use]
 pub fn palette(theme: egui::Theme) -> Palette {
-    match theme {
-        egui::Theme::Light => LIGHT,
-        egui::Theme::Dark => DARK,
+    let (mut p, sel_alpha) = match theme {
+        egui::Theme::Light => (LIGHT, 26),
+        egui::Theme::Dark => (DARK, 41),
+    };
+    let accent = ACCENT.load(std::sync::atomic::Ordering::Relaxed);
+    if accent != 0 {
+        let [_, r, g, b] = accent.to_be_bytes();
+        p.acc = Color32::from_rgb(r, g, b);
+        p.sel = Color32::from_rgba_unmultiplied(r, g, b, sel_alpha);
+    }
+    p
+}
+
+/// Uses `rgb` (`0xRRGGBB`) as the accent colour and installs the style
+/// again; the accent of Ricuci when `rgb` is it.
+pub fn set_accent(ctx: &egui::Context, rgb: u32) {
+    let value = if rgb == crate::settings::ACCENTS[0] {
+        0
+    } else {
+        rgb & 0x00FF_FFFF
+    };
+    if ACCENT.swap(value, std::sync::atomic::Ordering::Relaxed) != value {
+        install(ctx);
     }
 }
 

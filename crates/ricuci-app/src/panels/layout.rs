@@ -125,6 +125,12 @@ pub fn page_link_name(page: Page) -> &'static str {
         Page::Send => tr("page.send"),
         Page::Queue => tr("page.queue"),
         Page::Print => tr("page.print"),
+        Page::Home => tr("page.home"),
+        Page::FirstStart => tr("page.first_start"),
+        Page::Library => tr("page.library"),
+        Page::Convert => tr("page.convert"),
+        Page::History => tr("page.history"),
+        Page::Settings => tr("page.settings"),
     }
 }
 
@@ -140,6 +146,12 @@ pub fn page_link_tooltip(page: Page) -> String {
         Page::Send => tr("page.send").to_owned(),
         Page::Queue => tr("page.queue").to_owned(),
         Page::Print => tr("page.print").to_owned(),
+        Page::Home => tr("page.home").to_owned(),
+        Page::FirstStart => tr("page.first_start").to_owned(),
+        Page::Library => tr("page.library").to_owned(),
+        Page::Convert => tr("page.convert").to_owned(),
+        Page::History => tr("page.history").to_owned(),
+        Page::Settings => tr("page.settings").to_owned(),
     }
 }
 
@@ -149,7 +161,16 @@ fn page_icon(page: Page) -> &'static data::Icon {
         Page::Applique => &data::LINK_APPLIQUE,
         Page::MultiHoop => &data::LINK_MULTI_HOOP,
         // No bar link: the header, the check card and the palette open them.
-        Page::Production | Page::Send | Page::Queue | Page::Print => &data::LINK_TEXT,
+        Page::Production
+        | Page::Send
+        | Page::Queue
+        | Page::Print
+        | Page::Home
+        | Page::FirstStart
+        | Page::Library
+        | Page::Convert
+        | Page::History
+        | Page::Settings => &data::LINK_TEXT,
     }
 }
 
