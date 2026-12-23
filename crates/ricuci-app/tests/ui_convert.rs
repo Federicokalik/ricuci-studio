@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Interface tests of «Converti in blocco» (P9, ADR 0027): files chosen and
-//! removed, destinations, jobs on the interface thread, the report with its
-//! five outcomes, writing into a folder and the «Sostituisci» window.
+//! Interface tests of «Converti in blocco» (P9, ADR 0027) and of the
+//! corrections of the second security review: jobs on the interface thread,
+//! report with its five outcomes, folder writes with confirmation, skip mode,
+//! streaming to a chosen folder, reset that cancels jobs, and folder choices
+//! that belong to the page.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -13,8 +15,10 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use ricuci_app::files::PickedFile;
 use ricuci_app::i18n::{tr, tr_args};
+use ricuci_app::jobs::Key;
 use ricuci_app::machines::{MachineProfile, MachineStore, OwnedHoop};
 use ricuci_app::pages::Page;
+use ricuci_app::pages::convert::answer_next_folder;
 use ricuci_app::{RicuciApp, StartOptions};
 use ricuci_formats::{Command, Format, MachineDesign, Record, Thread, WriteOptions, write};
 
@@ -23,7 +27,7 @@ fn harness() -> Harness<'static, RicuciApp> {
     let app = RicuciApp::new(&bootstrap, StartOptions::default(), None);
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1440.0, 900.0))
-        .with_max_steps(80)
+        .with_max_steps(120)
         .with_step_dt(1.0 / 60.0)
         .with_context_setup(RicuciApp::install)
         .build_ui_state(|ui, app: &mut RicuciApp| app.show(ui), app);
@@ -100,6 +104,40 @@ fn temp_folder(tag: &str) -> PathBuf {
     dir
 }
 
+/// Chooses `dir` as output folder through the page: the answer is ready before
+/// the click, so no dialog opens.
+fn choose_output_folder(harness: &mut Harness<'static, RicuciApp>, dir: &std::path::Path) {
+    answer_next_folder(&harness.ctx, dir.to_path_buf());
+    let label = if harness
+        .query_by_label(tr("convert.change_folder"))
+        .is_some()
+    {
+        tr("convert.change_folder")
+    } else {
+        tr("convert.choose_folder")
+    };
+    harness.get_by_label(label).click();
+    harness.run();
+}
+
+fn step_for(
+    harness: &mut Harness<'static, RicuciApp>,
+    mut done: impl FnMut(&Harness<'static, RicuciApp>) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        harness.step();
+        if done(harness) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not reached"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn files_and_destinations_are_chosen() {
     let mut harness = harness();
@@ -110,6 +148,12 @@ fn files_and_destinations_are_chosen() {
     harness.get_by_label(tr("convert.mode_formats"));
     harness.get_by_label("Grande");
     harness.get_by_label("Piccola");
+    // The misleading «Controlla prima di scrivere» option is gone (m5).
+    assert!(
+        harness
+            .query_by_label("Controlla prima di scrivere")
+            .is_none()
+    );
     let owned = harness.get_by_label(tr("convert.opt_owned"));
     assert!(owned.accesskit_node().is_disabled(), "empty drawer: off");
     assert_eq!(
@@ -117,11 +161,9 @@ fn files_and_destinations_are_chosen() {
         Some(egui::accesskit::Toggled::False)
     );
 
-    // With no files the start button is off.
     let start0 = tr_args("convert.start", &[("files", "0")]);
     assert!(harness.get_by_label(&start0).accesskit_node().is_disabled());
 
-    // Files chosen by the dialog land in the page.
     harness.state_mut().picked_files = Some(vec![
         picked("Primo.dst", embroidery(60, 40)),
         picked("Secondo.dst", embroidery(60, 40)),
@@ -131,14 +173,12 @@ fn files_and_destinations_are_chosen() {
     harness.get_by_label("Secondo.dst");
     harness.get_by_label(&tr_args("convert.queue_count", &[("count", "2")]));
 
-    // «Togli» on one row removes only that file.
     let remove = tr_args("convert.remove_named", &[("name", "Secondo.dst")]);
     harness.get_by_label(&remove).click();
     harness.run();
     assert!(harness.query_by_label("Secondo.dst").is_none());
     harness.get_by_label("Primo.dst");
 
-    // A machine and a format can both be chosen; the start button wakes up.
     harness.get_by_label("Grande").click();
     harness.run();
     let start1 = tr_args("convert.start", &[("files", "1")]);
@@ -151,7 +191,6 @@ fn files_and_destinations_are_chosen() {
     harness.run();
     harness.get_by_label(tr("convert.formats_hint"));
 
-    // «Togli tutti» empties the list.
     harness.get_by_label(tr("convert.remove_all")).click();
     harness.run();
     harness.get_by_label(tr("convert.no_files"));
@@ -159,8 +198,8 @@ fn files_and_destinations_are_chosen() {
 }
 
 #[test]
-fn five_outcomes_report_write_and_replace() {
-    let dir = temp_folder("main");
+fn five_outcomes_report_and_write_folder() {
+    let out = temp_folder("main-out");
     let mut harness = harness();
     harness.state_mut().picked_files = Some(vec![
         picked("piccolo.dst", embroidery(60, 40)),
@@ -171,19 +210,16 @@ fn five_outcomes_report_write_and_replace() {
     ]);
     harness.run();
 
-    // Two machines: Grande 130×180, Piccola 100×100.
     harness.get_by_label("Grande").click();
     harness.run();
     harness.get_by_label("Piccola").click();
     harness.run();
 
-    // Jobs on the interface thread (the test runner is not started).
     assert!(!harness.state().jobs.is_started());
     let start = tr_args("convert.start", &[("files", "5")]);
     harness.get_by_label(&start).click();
     harness.run();
 
-    // Five outcomes, one each.
     let filter = |label_key: &'static str, count: &str| {
         tr_args(
             "convert.filter_outcome",
@@ -196,37 +232,15 @@ fn five_outcomes_report_write_and_replace() {
     harness.get_by_label(&filter("convert.outcome_partly", "1"));
     harness.get_by_label(&filter("convert.outcome_unreadable", "1"));
     harness.get_by_label(&filter("convert.outcome_split", "1"));
-    assert_eq!(
-        harness
-            .query_all_by_label(tr("convert.outcome_done"))
-            .count(),
-        1
-    );
-    assert_eq!(
-        harness
-            .query_all_by_label(tr("convert.outcome_changed"))
-            .count(),
-        1
-    );
-    assert_eq!(
-        harness
-            .query_all_by_label(tr("convert.outcome_partly"))
-            .count(),
-        1
-    );
-    assert_eq!(
-        harness
-            .query_all_by_label(tr("convert.outcome_unreadable"))
-            .count(),
-        1
-    );
-    assert_eq!(
-        harness
-            .query_all_by_label(tr("convert.outcome_split"))
-            .count(),
-        1
-    );
-    // The notes say what changed and why.
+    for (key, count) in [
+        ("convert.outcome_done", 1),
+        ("convert.outcome_changed", 1),
+        ("convert.outcome_partly", 1),
+        ("convert.outcome_unreadable", 1),
+        ("convert.outcome_split", 1),
+    ] {
+        assert_eq!(harness.query_all_by_label(tr(key)).count(), count, "{key}");
+    }
     assert!(
         harness
             .query_all_by_label_contains("ridotto al 90% per Piccola")
@@ -245,8 +259,14 @@ fn five_outcomes_report_write_and_replace() {
             .count()
             >= 1
     );
+    // The new note of the owned threads is shown by the report.
+    assert!(
+        harness
+            .query_all_by_label_contains("fili posseduti")
+            .count()
+            == 0
+    );
 
-    // A filter hides the other rows, and «Tutti» brings them back.
     harness
         .get_by_label(&filter("convert.outcome_unreadable", "1"))
         .click();
@@ -259,10 +279,19 @@ fn five_outcomes_report_write_and_replace() {
     harness.run();
     harness.get_by_label("piccolo.dst");
 
-    // Write into the folder chosen by the dialog.
-    harness.get_by_label(tr("convert.write_folder"));
-    harness.state_mut().picked_folder = Some(dir.clone());
+    // «Scrivi» without a folder asks for it, and the choice alone writes
+    // nothing (m4).
+    answer_next_folder(&harness.ctx, out.clone());
+    harness.get_by_label(tr("convert.write_folder")).click();
     harness.run();
+    harness.get_by_label(tr("convert.change_folder"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    harness.run();
+    assert!(std::fs::read_dir(&out).unwrap().next().is_none());
+    harness.get_by_label(tr("convert.write_folder")).click();
+    step_for(&mut harness, |h| {
+        h.query_all_by_label_contains("file scritti in").count() >= 1
+    });
     for name in [
         "piccolo_Grande.pes",
         "piccolo_Piccola.pes",
@@ -270,25 +299,63 @@ fn five_outcomes_report_write_and_replace() {
         "medio_Piccola.pes",
         "grande_Grande.pes",
     ] {
-        assert!(dir.join(name).is_file(), "{name} written");
+        assert!(out.join(name).is_file(), "{name} written");
     }
-    assert!(!dir.join("grande_Piccola.pes").exists());
-    let csv = std::fs::read_to_string(dir.join("rapporto.csv")).unwrap();
+    assert!(!out.join("grande_Piccola.pes").exists());
+    let csv = std::fs::read_to_string(out.join("rapporto.csv")).unwrap();
     assert!(csv.starts_with('\u{feff}'));
     assert_eq!(csv.lines().filter(|l| !l.trim().is_empty()).count(), 6);
+    // The report says what was written.
+    assert!(csv.contains("piccolo_Grande.pes (scritto)"), "{csv}");
     let messages = tr_args(
         "convert.written_in_many",
-        &[("count", "5"), ("folder", &dir.display().to_string())],
+        &[("count", "5"), ("folder", &out.display().to_string())],
     );
-    assert!(harness.query_all_by_label(&messages).count() >= 1);
+    assert!(
+        harness.query_all_by_label(&messages).count() >= 1,
+        "{messages}"
+    );
+    let _ = std::fs::remove_dir_all(&out);
+}
 
-    // Run again and try to write into the same folder: the window asks.
-    harness.get_by_label(tr("convert.start_again")).click();
+fn two_files_ready_to_write(out: &std::path::Path) -> Harness<'static, RicuciApp> {
+    std::fs::write(out.join("uno_Grande.pes"), b"vecchio").unwrap();
+    let mut harness = harness();
+    harness.state_mut().picked_files = Some(vec![
+        picked("uno.dst", embroidery(60, 40)),
+        picked("due.dst", embroidery(60, 40)),
+    ]);
     harness.run();
-    harness.state_mut().picked_folder = Some(dir.clone());
+    harness.get_by_label("Grande").click();
     harness.run();
+    let start = tr_args("convert.start", &[("files", "2")]);
+    harness.get_by_label(&start).click();
+    harness.run();
+    choose_output_folder(&mut harness, out);
+    harness
+}
+
+#[test]
+fn replace_window_cancel_keeps_the_existing_files() {
+    let out = temp_folder("replace-cancel-out");
+    let mut harness = two_files_ready_to_write(&out);
+    harness.get_by_label(tr("convert.write_folder")).click();
+    step_for(&mut harness, |h| {
+        h.query_by_label(tr("convert.replace_title")).is_some()
+    });
     harness.get_by_label(tr("convert.replace_title"));
-    harness.get_by_label(tr("convert.replace"));
+    assert!(
+        harness
+            .query_all_by_label_contains("uno_Grande.pes")
+            .count()
+            >= 1,
+        "the window names the file"
+    );
+    // Nothing was touched before the confirmation.
+    assert_eq!(
+        std::fs::read(out.join("uno_Grande.pes")).unwrap(),
+        b"vecchio"
+    );
     harness.get_by_label(tr("convert.cancel")).click();
     harness.run();
     assert!(
@@ -296,28 +363,220 @@ fn five_outcomes_report_write_and_replace() {
             .query_by_label(tr("convert.replace_title"))
             .is_none()
     );
-    // Nothing was replaced without permission: the files are still there.
-    assert!(dir.join("piccolo_Grande.pes").is_file());
+    assert_eq!(
+        std::fs::read(out.join("uno_Grande.pes")).unwrap(),
+        b"vecchio"
+    );
+    assert!(!out.join("due_Grande.pes").exists());
+    step_for(&mut harness, |_| {
+        let csv = std::fs::read_to_string(out.join("rapporto.csv")).unwrap_or_default();
+        csv.contains("uno_Grande.pes (saltato: esisteva)")
+            && csv.contains("due_Grande.pes (non scritto: annullato)")
+    });
+    let _ = std::fs::remove_dir_all(&out);
+}
 
-    // Choosing «Sostituisci» writes them again.
-    harness.state_mut().picked_folder = Some(dir.clone());
-    harness.run();
-    harness.get_by_label(tr("convert.replace_title"));
+#[test]
+fn replace_window_confirms_only_names_it_showed() {
+    let out = temp_folder("replace-out");
+    let mut harness = two_files_ready_to_write(&out);
+    harness.get_by_label(tr("convert.write_folder")).click();
+    step_for(&mut harness, |h| {
+        h.query_by_label(tr("convert.replace_title")).is_some()
+    });
+    // A file with the other name appears before the confirmation: it was not
+    // in the window and must not be replaced (m2, m6).
+    std::fs::write(out.join("due_Grande.pes"), b"comparso").unwrap();
     harness.get_by_label(tr("convert.replace")).click();
+    step_for(&mut harness, |h| {
+        h.query_by_label(tr("convert.replace_title")).is_none()
+            && out.join("rapporto.csv").is_file()
+    });
     harness.run();
-    assert!(
-        harness
-            .query_by_label(tr("convert.replace_title"))
-            .is_none()
+    assert_ne!(
+        std::fs::read(out.join("uno_Grande.pes")).unwrap(),
+        b"vecchio"
     );
     assert_eq!(
-        std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .count(),
-        6
+        std::fs::read(out.join("due_Grande.pes")).unwrap(),
+        b"comparso"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let csv = std::fs::read_to_string(out.join("rapporto.csv")).unwrap();
+    assert!(csv.contains("uno_Grande.pes (scritto)"), "{csv}");
+    assert!(csv.contains("due_Grande.pes (saltato: esisteva)"), "{csv}");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn skip_mode_writes_a_new_report_and_marks_the_skipped_files() {
+    let out = temp_folder("skip-out");
+    std::fs::write(out.join("uno_Grande.pes"), b"vecchio").unwrap();
+    std::fs::write(out.join("rapporto.csv"), "vecchio rapporto").unwrap();
+    let mut harness = harness();
+    harness.state_mut().picked_files = Some(vec![
+        picked("uno.dst", embroidery(60, 40)),
+        picked("due.dst", embroidery(60, 40)),
+    ]);
+    harness.run();
+    harness.get_by_label("Grande").click();
+    harness.run();
+    harness.get_by_label(tr("convert.opt_skip")).click();
+    harness.run();
+    let start = tr_args("convert.start", &[("files", "2")]);
+    harness.get_by_label(&start).click();
+    harness.run();
+    choose_output_folder(&mut harness, &out);
+    harness.get_by_label(tr("convert.write_folder")).click();
+    // The report exists: the window asks to replace it.
+    step_for(&mut harness, |h| {
+        h.query_by_label(tr("convert.replace_title")).is_some()
+    });
+    let message = tr_args(
+        "convert.written_in_one",
+        &[("folder", &out.display().to_string())],
+    );
+    harness.get_by_label(tr("convert.replace")).click();
+    step_for(&mut harness, |h| {
+        let csv = std::fs::read_to_string(out.join("rapporto.csv")).unwrap_or_default();
+        !csv.contains("vecchio rapporto")
+            && csv.contains("due_Grande.pes (scritto)")
+            && h.query_all_by_label(&message).count() >= 1
+    });
+    assert_eq!(
+        std::fs::read(out.join("uno_Grande.pes")).unwrap(),
+        b"vecchio"
+    );
+    assert!(out.join("due_Grande.pes").is_file());
+    let csv = std::fs::read_to_string(out.join("rapporto.csv")).unwrap();
+    assert!(csv.contains("uno_Grande.pes (saltato: esisteva)"), "{csv}");
+    assert!(csv.contains("due_Grande.pes (scritto)"), "{csv}");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_chosen_folder_streams_writes_and_does_not_write_before_start() {
+    let out = temp_folder("stream-out");
+    let mut harness = harness();
+    harness.state_mut().picked_files = Some(vec![
+        picked("uno.dst", embroidery(60, 40)),
+        picked("due.dst", embroidery(60, 40)),
+    ]);
+    harness.run();
+    // A folder chosen before the conversion is only a destination (m4): no
+    // file is written until the conversion starts.
+    choose_output_folder(&mut harness, &out);
+    assert!(std::fs::read_dir(&out).unwrap().next().is_none());
+    harness.get_by_label("Grande").click();
+    harness.run();
+    let start = tr_args("convert.start", &[("files", "2")]);
+    harness.get_by_label(&start).click();
+    step_for(&mut harness, |h| {
+        h.query_by_label(tr("convert.start_again")).is_some() && out.join("rapporto.csv").is_file()
+    });
+    assert!(out.join("uno_Grande.pes").is_file());
+    assert!(out.join("due_Grande.pes").is_file());
+    let csv = std::fs::read_to_string(out.join("rapporto.csv")).unwrap();
+    assert!(csv.contains("uno_Grande.pes (scritto)"), "{csv}");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_folder_chosen_by_another_page_is_ignored() {
+    let other = temp_folder("other-out");
+    let mut harness = harness();
+    harness.state_mut().picked_files = Some(vec![picked("uno.dst", embroidery(60, 40))]);
+    harness.run();
+    harness.get_by_label("Grande").click();
+    harness.run();
+    let start = tr_args("convert.start", &[("files", "1")]);
+    harness.get_by_label(&start).click();
+    harness.run();
+    // No request of this page: the folder belongs to another page (m4).
+    harness.state_mut().picked_folder = Some(other.clone());
+    harness.run();
+    assert!(std::fs::read_dir(&other).unwrap().next().is_none());
+    assert!(harness.state().picked_folder.is_some());
+    // Asking for a folder does not take the one of the other page.
+    let mine = temp_folder("mine-out");
+    choose_output_folder(&mut harness, &mine);
+    harness.get_by_label(&mine.display().to_string());
+    assert!(harness.state().picked_folder.is_none());
+    let _ = std::fs::remove_dir_all(&mine);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn resetting_the_page_cancels_the_jobs_in_flight() {
+    let mut harness = harness();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().jobs.start_without_worker(&ctx);
+    harness.state_mut().picked_files = Some(
+        (0..10)
+            .map(|i| picked(&format!("vecchio-{i}.dst"), embroidery(60, 40)))
+            .collect(),
+    );
+    harness.run();
+    harness.get_by_label("Grande").click();
+    harness.run();
+    let start = tr_args("convert.start", &[("files", "10")]);
+    harness.get_by_label(&start).click();
+    harness.step();
+    harness.step();
+    // Adding files resets the conversion: the old jobs are cancelled and
+    // their answers discarded (m3); the list goes back to the queue.
+    harness.state_mut().picked_files = Some(vec![picked("nuovo.dst", embroidery(60, 40))]);
+    harness.run();
+    for index in 0..10_u64 {
+        assert!(
+            !harness.state_mut().jobs.is_busy(Key::File(index)),
+            "old job {index} still busy"
+        );
+    }
+    harness.get_by_label("nuovo.dst");
+    harness.get_by_label("vecchio-0.dst");
+    assert_eq!(
+        harness
+            .query_all_by_label(tr("convert.outcome_done"))
+            .count(),
+        0
+    );
+    // The old answers never come back as a report.
+    for _ in 0..4 {
+        harness.step();
+    }
+    assert_eq!(
+        harness
+            .query_all_by_label(tr("convert.outcome_done"))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn leaving_the_page_cancels_the_jobs() {
+    let mut harness = harness();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().jobs.start_without_worker(&ctx);
+    harness.state_mut().picked_files = Some(
+        (0..5)
+            .map(|i| picked(&format!("vai-{i}.dst"), embroidery(60, 40)))
+            .collect(),
+    );
+    harness.run();
+    harness.get_by_label("Grande").click();
+    harness.run();
+    let start = tr_args("convert.start", &[("files", "5")]);
+    harness.get_by_label(&start).click();
+    harness.step();
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(harness.state().page() != Page::Convert);
+    for index in 0..5_u64 {
+        assert!(
+            !harness.state_mut().jobs.is_busy(Key::File(index)),
+            "job {index} still busy after leaving"
+        );
+    }
 }
 
 #[test]
@@ -335,7 +594,6 @@ fn cancel_keeps_the_files_already_done() {
     harness.run();
     let start = tr_args("convert.start", &[("files", "10")]);
     harness.get_by_label(&start).click();
-    // Frames until at least one file is done.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         harness.step();
@@ -409,4 +667,91 @@ fn a_hundred_files_keep_the_frames_short() {
     if release {
         assert!(worst_ms < 16.0, "{worst_ms:.1} ms");
     }
+}
+
+fn click_start_again(harness: &mut Harness<'static, RicuciApp>) {
+    harness.get_by_label(tr("convert.start_again")).click();
+    harness.step();
+    step_for(harness, |h| {
+        h.query_by_label(tr("convert.start_again")).is_some()
+    });
+}
+
+#[test]
+fn a_chosen_folder_asks_once_and_reports_the_unreadable_files() {
+    let out = temp_folder("stream-replace-out");
+    for name in ["uno_Grande.pes", "due_Grande.pes"] {
+        std::fs::write(out.join(name), b"vecchio").unwrap();
+    }
+    let mut harness = harness();
+    harness.state_mut().picked_files = Some(vec![
+        picked("uno.dst", embroidery(60, 40)),
+        picked("rotto.pes", b"non un ricamo".to_vec()),
+        picked("due.dst", embroidery(60, 40)),
+    ]);
+    harness.run();
+    choose_output_folder(&mut harness, &out);
+    harness.get_by_label("Grande").click();
+    harness.run();
+    let start = tr_args("convert.start", &[("files", "3")]);
+    harness.get_by_label(&start).click();
+    step_for(&mut harness, |h| {
+        h.query_by_label(tr("convert.replace_title")).is_some()
+    });
+    // One window for both files, then the report.
+    harness.get_by_label("uno_Grande.pes\ndue_Grande.pes");
+    harness.get_by_label(tr("convert.replace")).click();
+    step_for(&mut harness, |h| {
+        assert!(h.query_by_label_contains("rapporto.csv").is_none());
+        out.join("rapporto.csv").is_file()
+    });
+    for name in ["uno_Grande.pes", "due_Grande.pes"] {
+        assert_ne!(std::fs::read(out.join(name)).unwrap(), b"vecchio", "{name}");
+    }
+    let csv = std::fs::read_to_string(out.join("rapporto.csv")).unwrap();
+    assert!(csv.contains("rotto.pes"), "{csv}");
+    assert!(csv.contains(tr("convert.outcome_unreadable")), "{csv}");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_second_conversion_reads_the_files_again_and_says_what_changed() {
+    let source = temp_folder("again-in");
+    let names = ["fermo.dst", "cambiato.dst", "sparito.dst"];
+    let mut files = Vec::new();
+    for name in names {
+        let path = source.join(name);
+        std::fs::write(&path, embroidery(60, 40)).unwrap();
+        let mut file = picked(name, embroidery(60, 40));
+        file.path = Some(path);
+        files.push(file);
+    }
+    // Like the files of the browser: no path to read again.
+    files.push(picked("senza-percorso.dst", embroidery(60, 40)));
+    let mut harness = harness();
+    harness.state_mut().picked_files = Some(files);
+    harness.run();
+    harness.get_by_label("Grande").click();
+    harness.run();
+    harness
+        .get_by_label(&tr_args("convert.start", &[("files", "4")]))
+        .click();
+    harness.run();
+    let count =
+        |h: &Harness<'static, RicuciApp>, key: &'static str| h.query_all_by_label(tr(key)).count();
+    assert_eq!(count(&harness, "convert.outcome_done"), 4);
+
+    std::fs::write(source.join("cambiato.dst"), embroidery(80, 40)).unwrap();
+    std::fs::remove_file(source.join("sparito.dst")).unwrap();
+    click_start_again(&mut harness);
+    assert_eq!(count(&harness, "convert.outcome_done"), 3);
+    assert_eq!(count(&harness, "convert.outcome_unreadable"), 1);
+    for key in ["convert.note_disk_changed", "convert.note_disk_unreadable"] {
+        assert_eq!(
+            harness.query_all_by_label_contains(tr(key)).count(),
+            1,
+            "{key}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&source);
 }
