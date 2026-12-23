@@ -6,12 +6,19 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Builds the release of an existing tag with this version of the workflow.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release, for example v0.0.9-alpha
+        required: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   native:
@@ -32,6 +39,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
       - name: Linux libraries for eframe
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
@@ -43,11 +52,13 @@ jobs:
       - name: Archive
         shell: bash
         run: |
-          dir="ricuci-studio-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          dir="ricuci-studio-${TAG}-${{ matrix.name }}"
           mkdir -p "$dir/licenses"
           cp "target/release/${{ matrix.exe }}" "$dir/"
           cp LICENSE NOTICE README.md README.it.md "$dir/"
-          cp crates/ricuci-app/assets/fonts/OFL-*.txt crates/ricuci-text/fonts/OFL-*.txt "$dir/licenses/"
+          # One cp per folder: both hold the licence of IBM Plex Mono.
+          cp crates/ricuci-app/assets/fonts/OFL-*.txt "$dir/licenses/"
+          cp crates/ricuci-text/fonts/OFL-*.txt "$dir/licenses/"
           cp data/threads/inkstitch/LICENSE "$dir/licenses/inkstitch-LICENSE.txt"
           cp data/threads/kxstitch/COPYING "$dir/licenses/kxstitch-COPYING.txt"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -68,6 +79,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
       - name: Toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -79,11 +92,13 @@ jobs:
       - name: Archive
         shell: bash
         run: |
-          dir="ricuci-studio-${GITHUB_REF_NAME}-web"
+          dir="ricuci-studio-${TAG}-web"
           mkdir -p "$dir/licenses"
           cp -r dist/. "$dir/"
           cp LICENSE NOTICE "$dir/"
-          cp crates/ricuci-app/assets/fonts/OFL-*.txt crates/ricuci-text/fonts/OFL-*.txt "$dir/licenses/"
+          # One cp per folder: both hold the licence of IBM Plex Mono.
+          cp crates/ricuci-app/assets/fonts/OFL-*.txt "$dir/licenses/"
+          cp crates/ricuci-text/fonts/OFL-*.txt "$dir/licenses/"
           cp data/threads/inkstitch/LICENSE "$dir/licenses/inkstitch-LICENSE.txt"
           cp data/threads/kxstitch/COPYING "$dir/licenses/kxstitch-COPYING.txt"
           zip -qr "$dir.zip" "$dir"
@@ -101,6 +116,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v8
         with:
           path: assets
@@ -110,12 +127,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          notes="docs/releases/${TAG}.md"
           if [ ! -f "$notes" ]; then
             echo "missing release notes: $notes"
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" assets/* \
+          gh release create "$TAG" assets/* \
+            --verify-tag \
             --prerelease \
-            --title "Ricuci Studio ${GITHUB_REF_NAME#v}" \
+            --title "Ricuci Studio ${TAG#v}" \
             --notes-file "$notes"

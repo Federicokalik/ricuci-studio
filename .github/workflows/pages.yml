@@ -1,13 +1,20 @@
 # Web demo of Ricuci Studio on GitHub Pages (ADR 0031, point 10): the bundle
 # of each release tag, with LICENSE, NOTICE and the licences of fonts and data;
 # the app links to its source in Settings, «Informazioni». Pages must be on,
-# with "GitHub Actions" as the source.
+# with "GitHub Actions" as the source. The environment `github-pages` deploys
+# only from main: the workflow runs after a successful Release (in the context
+# of main) and builds the code of its tag.
 name: Pages
 
 on:
-  push:
-    tags: ['v*']
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to publish, for example v0.0.9-alpha
+        required: true
 
 permissions:
   contents: read
@@ -18,12 +25,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
       - name: Toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -37,7 +48,9 @@ jobs:
         run: |
           mkdir -p dist/licenses
           cp LICENSE NOTICE dist/
-          cp crates/ricuci-app/assets/fonts/OFL-*.txt crates/ricuci-text/fonts/OFL-*.txt dist/licenses/
+          # One cp per folder: both hold the licence of IBM Plex Mono.
+          cp crates/ricuci-app/assets/fonts/OFL-*.txt dist/licenses/
+          cp crates/ricuci-text/fonts/OFL-*.txt dist/licenses/
           cp data/threads/inkstitch/LICENSE dist/licenses/inkstitch-LICENSE.txt
           cp data/threads/kxstitch/COPYING dist/licenses/kxstitch-COPYING.txt
       - uses: actions/configure-pages@v6
