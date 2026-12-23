@@ -109,6 +109,13 @@ pub enum Note {
         /// Replaced colours.
         count: usize,
     },
+    /// The design fits the hoop of `target` only turned by 90°: the file is
+    /// written as it is, the user turns it on the machine (as the hoop check
+    /// of ADR 0023 says).
+    FitsTurned {
+        /// Index of the target.
+        target: usize,
+    },
     /// The design does not fit the hoops of `target`, even scaled.
     TooLarge {
         /// Index of the target.
