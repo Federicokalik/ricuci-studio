@@ -70,6 +70,9 @@ pub enum SvgWarning {
     PaintSimplified(usize),
     /// Elements that lost their markers, for example the tips of arrows.
     MarkersSkipped(usize),
+    /// Shapes with more nodes than an object holds
+    /// ([`crate::MAX_OBJECT_NODES`]), simplified within a small tolerance.
+    ShapeSimplified(usize),
 }
 
 /// The result of an import.
@@ -267,6 +270,7 @@ struct Importer<'a> {
     skipped: usize,
     extra: usize,
     simplified: usize,
+    fitted: usize,
     origin: Vec2,
 }
 
@@ -284,6 +288,7 @@ impl<'a> Importer<'a> {
             warnings: Vec::new(),
             work: IMPORT_WORK,
             skipped: 0,
+            fitted: 0,
             extra: 0,
             simplified: 0,
             origin,
@@ -665,6 +670,34 @@ impl<'a> Importer<'a> {
             self.extra += 1;
             return;
         }
+        // An object holds at most MAX_OBJECT_NODES nodes per shape: larger
+        // shapes are simplified within a growing tolerance (review of P9).
+        let tolerance = self.options.tolerance_mm;
+        let mut simplified = false;
+        let mut fit = |shape: Shape| -> Option<Shape> {
+            let (shape, changed) = fit_nodes(shape, tolerance)?;
+            simplified |= changed;
+            Some(shape)
+        };
+        let Some(shape) = fit(shape) else {
+            self.skipped += 1;
+            return;
+        };
+        let mut fitted = Vec::with_capacity(contours.len());
+        for contour in contours {
+            let Some(shape) = fit(contour.shape) else {
+                self.skipped += 1;
+                return;
+            };
+            fitted.push(Contour {
+                shape,
+                role: contour.role,
+            });
+        }
+        let contours = fitted;
+        if simplified {
+            self.fitted += 1;
+        }
         let id = self.objects.len() as u64 + 1;
         let object = Object {
             id: ObjectId(id),
@@ -737,6 +770,9 @@ impl<'a> Importer<'a> {
         }
         if self.skipped > 0 {
             self.warnings.push(SvgWarning::ShapeSkipped(self.skipped));
+        }
+        if self.fitted > 0 {
+            self.warnings.push(SvgWarning::ShapeSimplified(self.fitted));
         }
         if self.extra > 0 {
             self.warnings.push(SvgWarning::TooManyElements(self.extra));
@@ -982,6 +1018,120 @@ fn count_outline(
         count += 1;
     }
     Ok((count <= MAX_SHAPE_VERTICES).then_some(count))
+}
+
+/// `shape` with at most [`crate::MAX_OBJECT_NODES`] nodes, and whether it
+/// changed: its outline simplified with Ramer–Douglas–Peucker (squared
+/// distances only, exact arithmetic) within a tolerance that starts at
+/// `tolerance` and doubles, up to eight times. `None` when it does not fit.
+fn fit_nodes(shape: Shape, tolerance: f64) -> Option<(Shape, bool)> {
+    if shape.nodes.len() <= crate::MAX_OBJECT_NODES {
+        return Some((shape, false));
+    }
+    let mut points = shape.outline(tolerance)?;
+    if shape.closed && points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let min = if shape.closed {
+        Shape::MIN_CLOSED_NODES
+    } else {
+        Shape::MIN_OPEN_NODES
+    };
+    let mut tol = tolerance.max(0.01);
+    for _ in 0..8 {
+        let kept = simplify(&points, shape.closed, tol);
+        if kept.len() <= crate::MAX_OBJECT_NODES && kept.len() >= min {
+            let nodes = kept
+                .into_iter()
+                .map(|p| Node::new(p, NodeKind::Corner))
+                .collect();
+            return Some((
+                Shape {
+                    nodes,
+                    closed: shape.closed,
+                },
+                true,
+            ));
+        }
+        tol *= 2.0;
+    }
+    None
+}
+
+/// Ramer–Douglas–Peucker on `points` (a ring when `closed`), iterative.
+fn simplify(points: &[Vec2], closed: bool, tolerance: f64) -> Vec<Vec2> {
+    let n = points.len();
+    if n < 3 {
+        return points.to_vec();
+    }
+    let limit = tolerance * tolerance;
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    // A ring splits at the point farthest from the first one.
+    if closed {
+        let far = (1..n)
+            .max_by(|&a, &b| {
+                (points[a] - points[0])
+                    .length_squared()
+                    .total_cmp(&(points[b] - points[0]).length_squared())
+            })
+            .unwrap_or(n - 1);
+        keep[far] = true;
+        let mut stack = vec![(0, far), (far, n)];
+        while let Some((a, b)) = stack.pop() {
+            split(points, a, b, limit, &mut keep, &mut stack);
+        }
+    } else {
+        keep[n - 1] = true;
+        let mut stack = vec![(0, n - 1)];
+        while let Some((a, b)) = stack.pop() {
+            split(points, a, b, limit, &mut keep, &mut stack);
+        }
+    }
+    points
+        .iter()
+        .zip(&keep)
+        .filter_map(|(p, k)| k.then_some(*p))
+        .collect()
+}
+
+/// One step of [`simplify`] between `a` and `b` (`b == len` closes the
+/// ring on the first point).
+fn split(
+    points: &[Vec2],
+    a: usize,
+    b: usize,
+    limit: f64,
+    keep: &mut [bool],
+    stack: &mut Vec<(usize, usize)>,
+) {
+    if b <= a + 1 {
+        return;
+    }
+    let start = points[a];
+    let end = points[b % points.len()];
+    let d = end - start;
+    let len2 = d.length_squared();
+    let mut best = (0.0, a);
+    for (i, p) in points.iter().enumerate().take(b).skip(a + 1) {
+        let v = *p - start;
+        // Squared distance from the segment line, times len2.
+        let dist = if len2 > 0.0 {
+            let cross = d.x * v.y - d.y * v.x;
+            cross * cross
+        } else {
+            v.length_squared()
+        };
+        if dist > best.0 {
+            best = (dist, i);
+        }
+    }
+    let threshold = if len2 > 0.0 { limit * len2 } else { limit };
+    if best.0 > threshold {
+        keep[best.1] = true;
+        stack.push((a, best.1));
+        stack.push((best.1, b));
+    }
 }
 
 #[cfg(test)]

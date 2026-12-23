@@ -1445,6 +1445,7 @@ too_many_elements = "Elementi oltre il limite saltati: {n}."
 shape_skipped = "Forme saltate perché troppo complesse o vuote: {n}."
 paint_simplified = "Sfumature e motivi ricamati con un solo colore: {n}."
 markers_skipped = "Punte e decorazioni delle linee (marker) non ricamate: {n} elementi."
+shape_simplified = "Forme con troppi nodi semplificate entro pochi centesimi di millimetro: {n}."
 
 [library]
 # Library of threads and designs (P9, ADR 0026), mockup Libreria.dc.html.

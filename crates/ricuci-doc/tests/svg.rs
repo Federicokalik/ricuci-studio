@@ -682,3 +682,35 @@ fn style_sheets_are_bounded() {
     let import = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
     assert_eq!(colour(&import, 4999), 0x0001_0203);
 }
+
+#[test]
+fn a_shape_with_more_nodes_than_an_object_is_simplified() {
+    use std::fmt::Write as _;
+    let n = 6000;
+    let mut points = String::new();
+    for i in 0..n {
+        let (s, c) = ricuci_geom::sin_cos_deg(360.0 * f64::from(i) / f64::from(n));
+        let (s12, _) = ricuci_geom::sin_cos_deg(12.0 * 360.0 * f64::from(i) / f64::from(n));
+        let r = 40.0 + 6.0 * s12;
+        let _ = write!(points, "{:.3},{:.3} ", 60.0 + r * c, 60.0 + r * s);
+    }
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="120mm" height="120mm" viewBox="0 0 120 120"><polygon points="{points}" fill="#e5482d"/></svg>"##
+    );
+    let imported = ricuci_doc::svg::import(svg.as_bytes(), &ricuci_doc::svg::SvgOptions::default())
+        .expect("the shape imports");
+    assert_eq!(imported.objects.len(), 1);
+    assert!(
+        imported
+            .warnings
+            .contains(&ricuci_doc::svg::SvgWarning::ShapeSimplified(1))
+    );
+    let ricuci_doc::ObjectBody::Shape { shape, .. } = &imported.objects[0].body else {
+        panic!("a shape");
+    };
+    assert!(shape.nodes.len() <= ricuci_doc::MAX_OBJECT_NODES);
+    // The curve is oversampled: within 0.05 mm far fewer nodes are enough.
+    assert!(shape.nodes.len() >= 100, "{}", shape.nodes.len());
+    let (w, h) = imported.size_mm;
+    assert!((w - 92.0).abs() < 1.0 && (h - 92.0).abs() < 1.5, "{w} {h}");
+}
