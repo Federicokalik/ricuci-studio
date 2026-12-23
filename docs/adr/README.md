@@ -51,3 +51,4 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0028](0028-cronologia-delle-versioni.md) | Cronologia delle versioni | Accettato |
 | [0029](0029-lavoro-fuori-dal-thread.md) | Lavoro fuori dal thread dell'interfaccia | Accettato |
 | [0030](0030-import-svg-e-forme-grandi.md) | Import SVG e forme di migliaia di vertici | Accettato |
+| [0031](0031-pubblicazione-dal-repository-interno.md) | Pubblicazione dal repository interno | Accettato |
