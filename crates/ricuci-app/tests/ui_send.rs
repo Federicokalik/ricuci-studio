@@ -187,7 +187,9 @@ fn add_machine_through_panel(
 fn wait_for_label(harness: &mut Harness<'static, RicuciApp>, label: &str) {
     let start = Instant::now();
     loop {
-        harness.run();
+        // While the sender works the page keeps animating its progress, so
+        // `run()` would not settle; step one frame at a time instead.
+        harness.step();
         if harness.query_by_label(label).is_some() {
             return;
         }
