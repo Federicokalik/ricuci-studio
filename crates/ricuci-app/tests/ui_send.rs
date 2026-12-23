@@ -184,6 +184,27 @@ fn add_machine_through_panel(
     harness.run();
 }
 
+/// Clicks the button `label` once it is enabled: the page may still be
+/// working out the files right after a send.
+fn click_when_enabled(harness: &mut Harness<'static, RicuciApp>, label: &str) {
+    let start = Instant::now();
+    loop {
+        harness.step();
+        if harness
+            .query_by_label(label)
+            .is_some_and(|node| !node.accesskit_node().is_disabled())
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "button «{label}» stayed disabled"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.get_by_label(label).click();
+}
+
 fn wait_for_label(harness: &mut Harness<'static, RicuciApp>, label: &str) {
     let start = Instant::now();
     loop {
@@ -193,10 +214,15 @@ fn wait_for_label(harness: &mut Harness<'static, RicuciApp>, label: &str) {
         if harness.query_by_label(label).is_some() {
             return;
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "label «{label}» did not appear"
-        );
+        if start.elapsed() >= Duration::from_secs(20) {
+            // What the page shows, for a failure on another system (CI).
+            let seen: Vec<String> = harness
+                .query_all_by_label_contains("")
+                .filter_map(|node| node.accesskit_node().label())
+                .map(|label| label.to_string())
+                .collect();
+            panic!("label «{label}» did not appear; on the page: {seen:?}");
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -432,7 +458,7 @@ fn sending_to_a_folder_writes_a_pes_and_asks_before_replacing() {
     harness.get_by_label(&dest_label);
     let send_label = tr("send.action_folder");
     harness.get_by_label(send_label);
-    harness.get_by_label(send_label).click();
+    click_when_enabled(&mut harness, send_label);
     wait_for_label(&mut harness, tr("send.done_folder"));
 
     let name = files::proposed_file_name(harness.state().document_name(), Format::Pes);
@@ -443,7 +469,7 @@ fn sending_to_a_folder_writes_a_pes_and_asks_before_replacing() {
 
     // Put something else under the same name: the next send asks first.
     std::fs::write(&path, b"vecchio").unwrap();
-    harness.get_by_label(send_label).click();
+    click_when_enabled(&mut harness, send_label);
     wait_for_label(&mut harness, tr("send.exists_title"));
     harness.get_by_label(tr("send.replace"));
     harness.get_by_label(tr("send.cancel"));
@@ -456,7 +482,7 @@ fn sending_to_a_folder_writes_a_pes_and_asks_before_replacing() {
 
     // Annulla leaves the existing file alone and closes the window.
     std::fs::write(&path, b"ancora").unwrap();
-    harness.get_by_label(send_label).click();
+    click_when_enabled(&mut harness, send_label);
     wait_for_label(&mut harness, tr("send.exists_title"));
     harness.get_by_label(tr("send.cancel")).click();
     harness.run();

@@ -59,7 +59,8 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then sum="shasum -a 256"; else sum="sha256sum"; fi
           grep " ${asset}\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | $sum -c -
           case "$asset" in
-            *.zip) unzip -q "$asset" ;;
+            # The Windows runner has 7-Zip but no unzip.
+            *.zip) 7z x -y "$asset" > /dev/null ;;
             *) tar -xzf "$asset" ;;
           esac
           echo "$dir" >> "$GITHUB_PATH"
