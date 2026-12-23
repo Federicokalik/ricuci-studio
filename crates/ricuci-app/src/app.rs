@@ -1086,6 +1086,8 @@ impl RicuciApp {
         store.ensure_loaded();
         self.settings = store;
         self.versions = crate::versions::VersionStore::platform();
+        // The browser answers asynchronously: each answer asks for a frame.
+        self.versions.set_context(ctx);
         self.library = crate::library::Library::platform(&self.settings.current().library_folders);
         self.apply_settings(ctx);
         let opened = self.file_path.is_some()
