@@ -17,7 +17,7 @@ fn hoop(width_mm: u32, height_mm: u32) -> Hoop {
     }
 }
 
-/// The outline of a `width` × `height` mm box centred on the origin, in 2 mm
+/// The outline of a `width` Ã— `height` mm box centred on the origin, in 2 mm
 /// stitches, in two colours.
 fn outline(width: i32, height: i32) -> MachineDesign {
     let (x, y) = (width * 5, height * 5);
@@ -56,7 +56,7 @@ fn file(format: Format, design: &MachineDesign) -> Vec<u8> {
         .bytes
 }
 
-/// A Brother machine with the 100 × 100 and 130 × 180 fields.
+/// A Brother machine with the 100 Ã— 100 and 130 Ã— 180 fields.
 fn brother() -> Target {
     Target::Machine {
         name: "Brother Laboratorio".into(),
@@ -91,7 +91,7 @@ fn inputs() -> Vec<(String, Vec<u8>, Outcome)> {
             ),
             _ => (
                 format!("rotto-{i}.pes"),
-                format!("non è un ricamo {i}").into_bytes(),
+                format!("non Ã¨ un ricamo {i}").into_bytes(),
                 Outcome::Unreadable,
             ),
         })
@@ -99,7 +99,6 @@ fn inputs() -> Vec<(String, Vec<u8>, Outcome)> {
 }
 
 #[test]
-#[ignore = "P9 T"]
 fn a_hundred_files_give_a_hundred_reports() {
     let targets = [brother()];
     let options = Options::default();
@@ -170,7 +169,6 @@ fn a_hundred_files_give_a_hundred_reports() {
 }
 
 #[test]
-#[ignore = "P9 T"]
 fn a_format_target_is_written_when_the_machine_refuses() {
     let design = file(Format::Pes, &outline(300, 300));
     let targets = [brother(), Target::Format(Format::Dst)];
@@ -180,4 +178,57 @@ fn a_format_target_is_written_when_the_machine_refuses() {
     assert_eq!(report.outputs[0].target, 1);
     assert_eq!(report.outputs[0].format, Format::Dst);
     assert_eq!(report.outputs[0].scale_percent, 100);
+}
+
+#[test]
+fn filler_thread_is_informative_and_writer_changes_are_reported() {
+    let source = file(Format::Dst, &outline(60, 40));
+    let report = convert(
+        &source,
+        "input.dst",
+        &[Target::Format(Format::Pes)],
+        &Options::default(),
+    );
+    assert_eq!(report.outcome, Outcome::Done);
+    assert!(report.notes.contains(&Note::Warning {
+        target: 0,
+        code: ricuci_formats::WarningCode::FillerThread
+    }));
+    let mut design = outline(20, 20);
+    design
+        .records
+        .insert(1, Record::new(-100.0, -100.0, Command::Trim));
+    let report = ricuci_formats::batch::convert_design(
+        &design,
+        None,
+        "x",
+        &[Target::Format(Format::Zhs)],
+        &Options::default(),
+    );
+    assert_eq!(report.outcome, Outcome::Changed);
+    assert!(report.notes.iter().any(|n| matches!(
+        n,
+        Note::Warning {
+            code: ricuci_formats::WarningCode::TrimDropped,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn turned_hoop_owned_colours_and_no_colors() {
+    let design = outline(170, 120);
+    let targets = [brother(), Target::Format(Format::Dst)];
+    let options = Options {
+        owned_threads: Some(vec![0x00ff0000]),
+        ..Options::default()
+    };
+    let report = ricuci_formats::batch::convert_design(&design, None, "x", &targets, &options);
+    assert!(report.notes.contains(&Note::FitsTurned { target: 0 }));
+    assert!(report.notes.contains(&Note::ColorsReplaced {
+        target: 0,
+        count: 2
+    }));
+    assert!(report.notes.contains(&Note::NoColors { target: 1 }));
+    assert_eq!(report.outcome, Outcome::Changed);
 }

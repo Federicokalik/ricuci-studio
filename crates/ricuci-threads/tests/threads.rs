@@ -34,7 +34,6 @@ fn lab_of((l, a, b): (f64, f64, f64)) -> Lab {
 }
 
 #[test]
-#[ignore = "P9 T"]
 fn ciede2000_matches_the_published_pairs() {
     for (x, y, expected) in SHARMA {
         let d = delta_e(lab_of(x), lab_of(y));
@@ -52,7 +51,6 @@ fn ciede2000_matches_the_published_pairs() {
 }
 
 #[test]
-#[ignore = "P9 T"]
 fn srgb_white_and_black_are_the_ends_of_lightness() {
     let white = lab(0x00FF_FFFF);
     assert!(
@@ -81,7 +79,6 @@ fn the_quality_of_a_match_has_three_steps() {
 }
 
 #[test]
-#[ignore = "P9 T"]
 fn the_nearest_owned_thread_wins_and_ties_keep_the_first() {
     let owned = [0x0000_00FF, 0x00FF_0000, 0x00FE_0000, 0x00FF_0000];
     let (i, d) = nearest(0x00FF_0000, &owned).unwrap();
@@ -91,7 +88,6 @@ fn the_nearest_owned_thread_wins_and_ties_keep_the_first() {
 }
 
 #[test]
-#[ignore = "P9 T"]
 fn equivalents_are_sorted_within_each_catalogue() {
     let one = UserCatalog {
         name: "Il mio cassetto".into(),
@@ -128,7 +124,6 @@ fn equivalents_are_sorted_within_each_catalogue() {
 }
 
 #[test]
-#[ignore = "P9 T"]
 fn user_catalogues_are_read_as_untrusted_data() {
     let gpl = "GIMP Palette\nName: Il mio cassetto\nColumns: 4\n#\n229  72  45\t1147 Rosso Ricuci\n 18  18  16\tNero\n";
     let catalog = parse_gpl(gpl.as_bytes()).unwrap();
@@ -176,4 +171,43 @@ fn the_shipped_catalogues_are_complete_and_cited() {
             );
         }
     }
+}
+
+#[test]
+fn imported_columns_and_long_text_are_bounded() {
+    let long = "\u{e9}".repeat(150);
+    for separator in [",", ";"] {
+        let csv = format!(
+            "name{separator}b{separator}code{separator}r{separator}g\n{long}{separator}3{separator}42{separator}1{separator}2\n"
+        );
+        let result = parse_csv(&long, csv.as_bytes()).unwrap();
+        assert_eq!(result.entries[0].rgb, 0x010203);
+        assert_eq!(result.entries[0].name.len(), 200);
+        assert_eq!(result.name.len(), 200);
+    }
+    let palette = format!("GIMP Palette\nColumns: odd\nName: {long}\n  1   2 3   123 {long}\n");
+    let result = parse_gpl(palette.as_bytes()).unwrap();
+    assert_eq!(result.entries[0].code, "123");
+    assert_eq!(result.entries[0].name.len(), 200);
+}
+
+#[test]
+fn large_catalogue_lookup_measurement() {
+    let catalogs: Vec<UserCatalog> = (0..50)
+        .map(|catalog| UserCatalog {
+            name: format!("bench-{catalog}"),
+            entries: (0..500)
+                .map(|i| UserEntry {
+                    code: String::new(),
+                    name: String::new(),
+                    rgb: ((catalog * 500 + i) * 317) & 0x00ff_ffff,
+                })
+                .collect(),
+        })
+        .collect();
+    let views: Vec<&dyn CatalogView> = catalogs.iter().map(|c| c as &dyn CatalogView).collect();
+    let start = std::time::Instant::now();
+    let found = equivalents(0x456789, &views, 1);
+    eprintln!("50 x 500 catalogue lookup: {:?}", start.elapsed());
+    assert_eq!(found.len(), 50);
 }
