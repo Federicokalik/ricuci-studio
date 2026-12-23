@@ -31,7 +31,6 @@ fn harness() -> Harness<'static, RicuciApp> {
 }
 
 #[test]
-#[ignore = "P9 U1"]
 fn the_first_start_leads_to_the_hoop_of_the_machine() {
     let model = MACHINE_MODELS
         .iter()
@@ -75,7 +74,6 @@ fn the_first_start_leads_to_the_hoop_of_the_machine() {
 }
 
 #[test]
-#[ignore = "P9 U1"]
 fn skipping_the_first_start_opens_the_home_once() {
     let mut harness = harness();
     harness.get_by_label(tr("first_start.skip")).click();
@@ -84,4 +82,104 @@ fn skipping_the_first_start_opens_the_home_once() {
     assert_eq!(app.page(), Page::Home);
     assert!(app.settings.current().first_start_done);
     assert!(app.machines.machines().is_empty());
+}
+
+#[test]
+fn back_returns_to_the_previous_step() {
+    let mut harness = harness();
+    harness.get_by_label(tr("first_start.title_machine"));
+    harness.get_by_label(tr("first_start.next")).click();
+    harness.run();
+    harness.get_by_label(tr("first_start.title_level"));
+    harness.get_by_label(tr("first_start.back")).click();
+    harness.run();
+    harness.get_by_label(tr("first_start.title_machine"));
+    assert!(
+        harness
+            .query_by_label(tr("first_start.title_level"))
+            .is_none()
+    );
+}
+
+#[test]
+fn without_a_model_the_default_hoop_opens() {
+    let mut harness = harness();
+    harness.get_by_label(tr("first_start.no_machine")).click();
+    harness.run();
+    harness.get_by_label(tr("first_start.title_level"));
+    for _ in 0..3 {
+        harness.get_by_label(tr("first_start.next")).click();
+        harness.run();
+    }
+    harness.get_by_label(tr("first_start.finish")).click();
+    harness.run();
+
+    let app = harness.state();
+    assert_eq!(app.page(), Page::Editor);
+    assert!(app.settings.current().first_start_done);
+    assert!(app.machines.machines().is_empty());
+    let default = ricuci_doc::Document::new().hoop;
+    let hoop = &app.editor().document().hoop;
+    assert_eq!(hoop.width_mm, default.width_mm);
+    assert_eq!(hoop.height_mm, default.height_mm);
+}
+
+#[test]
+fn the_chosen_accent_applies_after_the_end() {
+    let mut harness = harness();
+    harness.get_by_label(tr("first_start.next")).click();
+    harness.run();
+    harness.get_by_label(tr("first_start.next")).click();
+    harness.run();
+    harness.get_by_label(tr("first_start.title_look"));
+    let accent = ricuci_app::settings::ACCENTS[2];
+    harness.get_by_label(tr("first_start.accent_green")).click();
+    harness.run();
+    for _ in 0..2 {
+        harness.get_by_label(tr("first_start.next")).click();
+        harness.run();
+    }
+    harness.get_by_label(tr("first_start.finish")).click();
+    harness.run();
+
+    let app = harness.state();
+    assert_eq!(app.page(), Page::Editor);
+    assert_eq!(app.settings.current().accent, accent);
+}
+
+#[test]
+fn skipping_keeps_the_other_settings() {
+    let mut harness = harness();
+    for _ in 0..2 {
+        harness.get_by_label(tr("first_start.next")).click();
+        harness.run();
+    }
+    harness.get_by_label(tr("first_start.accent_green")).click();
+    harness.run();
+    harness.get_by_label(tr("first_start.skip")).click();
+    harness.run();
+
+    let app = harness.state();
+    assert_eq!(app.page(), Page::Home);
+    assert!(app.settings.current().first_start_done);
+    assert_eq!(app.settings.current().accent, Settings::default().accent);
+}
+
+#[test]
+fn a_search_without_results_shows_a_message() {
+    let mut harness = harness();
+    let model = MACHINE_MODELS
+        .iter()
+        .find(|m| m.id == "brother-pe800")
+        .expect("the PE800 is among the checked models");
+    harness.get_by_label(model.brand).click();
+    harness.run();
+    harness.get_by_label(tr("first_start.search")).focus();
+    harness.run();
+    harness
+        .get_by_label(tr("first_start.search"))
+        .type_text("modello-che-non-esiste");
+    harness.run();
+    harness.get_by_label(tr("first_start.no_results"));
+    assert!(harness.query_by_label(model.label).is_none());
 }
