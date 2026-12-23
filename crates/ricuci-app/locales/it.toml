@@ -1444,6 +1444,7 @@ image_skipped = "Immagini saltate: {n}. Ricuci ricama solo forme e linee."
 too_many_elements = "Elementi oltre il limite saltati: {n}."
 shape_skipped = "Forme saltate perché troppo complesse o vuote: {n}."
 paint_simplified = "Sfumature e motivi ricamati con un solo colore: {n}."
+markers_skipped = "Punte e decorazioni delle linee (marker) non ricamate: {n} elementi."
 
 [library]
 # Library of threads and designs (P9, ADR 0026), mockup Libreria.dc.html.

@@ -2427,6 +2427,7 @@ fn svg_warning_text(warning: &ricuci_doc::svg::SvgWarning) -> String {
         SvgWarning::TooManyElements(n) => tr_args("svg.too_many_elements", &[("n", &count(n))]),
         SvgWarning::ShapeSkipped(n) => tr_args("svg.shape_skipped", &[("n", &count(n))]),
         SvgWarning::PaintSimplified(n) => tr_args("svg.paint_simplified", &[("n", &count(n))]),
+        SvgWarning::MarkersSkipped(n) => tr_args("svg.markers_skipped", &[("n", &count(n))]),
         _ => tr("error.other").to_owned(),
     }
 }
