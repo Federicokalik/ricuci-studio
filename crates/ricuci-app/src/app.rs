@@ -330,6 +330,9 @@ pub struct RicuciApp {
     /// until [`Self::start_with_saved_settings`] reads the saved ones: the
     /// interface tests never touch the data folder.
     pub settings: crate::settings::SettingsStore,
+    /// An SVG import running on its thread (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    svg_import: Option<PendingSvg>,
     /// The version history (ADR 0028). In memory until
     /// [`Self::start_with_saved_settings`].
     pub versions: crate::versions::VersionStore,
@@ -438,6 +441,8 @@ impl RicuciApp {
             picked_folder: None,
             picked_files: None,
             settings: crate::settings::SettingsStore::session(crate::settings::Settings::default()),
+            #[cfg(not(target_arch = "wasm32"))]
+            svg_import: None,
             versions: crate::versions::VersionStore::session(),
             version_clock: (0.0, 0),
             library: crate::library::Library::session(),
@@ -500,7 +505,70 @@ impl RicuciApp {
             palette: self.library.owned_colors(),
             ..ricuci_doc::svg::SvgOptions::default()
         };
-        match document::open_with(file_name, bytes, &svg) {
+        // An SVG import runs on its own thread with a large stack (ADR 0029,
+        // review P9): the interface keeps drawing.
+        #[cfg(not(target_arch = "wasm32"))]
+        if document::looks_like_svg(file_name, bytes) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let name = file_name.to_owned();
+            let data = bytes.to_vec();
+            let options = svg.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ricuci-svg".into())
+                .stack_size(16 << 20)
+                .spawn(move || {
+                    let _ = tx.send(document::open_with(&name, &data, &options));
+                });
+            if spawned.is_ok() {
+                self.svg_import = Some(PendingSvg {
+                    name: file_name.to_owned(),
+                    path,
+                    rx,
+                });
+                let text = tr_args("message.importing_svg", &[("file", file_name)]);
+                self.message = Some(MessageState::new(text, false, Vec::new()));
+                return Ok(());
+            }
+        }
+        let result = document::open_with(file_name, bytes, &svg);
+        self.finish_open(file_name, result, path)
+    }
+
+    /// Takes the result of an SVG import running on its thread.
+    fn poll_svg_import(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(pending) = self.svg_import.as_ref() else {
+                return;
+            };
+            match pending.rx.try_recv() {
+                Ok(result) => {
+                    if let Some(pending) = self.svg_import.take() {
+                        let _ = self.finish_open(&pending.name, result, pending.path);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(pending) = self.svg_import.take() {
+                        self.show_open_failed(&pending.name, tr("error.other"));
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+
+    /// Shows an opened file, or why it did not open.
+    fn finish_open(
+        &mut self,
+        file_name: &str,
+        result: Result<document::Opened, OpenError>,
+        path: Option<PathBuf>,
+    ) -> Result<(), OpenError> {
+        match result {
             Ok(opened) => {
                 let file = opened.file_name.clone();
                 let native = opened.format.is_none() && !opened.imported;
@@ -1143,6 +1211,7 @@ impl RicuciApp {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.sync_settings(&ctx);
+        self.poll_svg_import(&ctx);
         self.autosave(&ctx);
         self.library.poll(&ctx);
         let palette = theme::palette_of(ui);
@@ -2418,6 +2487,18 @@ fn file_error_text(err: FileError) -> &'static str {
         FileError::DiskRead => tr("error.disk_read"),
         FileError::DiskWrite => tr("error.disk_write"),
     }
+}
+
+/// An SVG import running on its thread (desktop).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PendingSvg {
+    /// File name.
+    name: String,
+    /// Path on the desktop.
+    path: Option<PathBuf>,
+    /// The result of [`document::open_with`].
+    rx: std::sync::mpsc::Receiver<Result<document::Opened, OpenError>>,
 }
 
 /// A new document id (ADR 0028, point 1): the SHA-256 of the time, the

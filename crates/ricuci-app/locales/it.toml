@@ -88,6 +88,7 @@ filter_native = "Ricuci (*.ric)"
 [message]
 opened = "Aperto {file}: {stitches}, {colors}."
 imported_svg = "Importato il disegno {file}: {stitches}, {colors}. Controlla tipi di punto e colori."
+importing_svg = "Importo il disegno {file}\u2026"
 saved = "Salvato {file}."
 open_failed = "Non riesco ad aprire {file}: {reason}"
 no_path_in_browser = "nel browser si apre un file con «Apri»"

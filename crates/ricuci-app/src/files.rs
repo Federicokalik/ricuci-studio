@@ -88,6 +88,14 @@ pub enum FileFailure {
 /// Most files one «Scegli i file» gives (P9, batch conversion).
 pub const MAX_PICKED_FILES: usize = 500;
 
+/// Most bytes one «Scegli i file» reads in all: the files after it come back
+/// as [`FileError::TooLarge`] without being read.
+pub const MAX_PICKED_BYTES: u64 = if cfg!(target_arch = "wasm32") {
+    512 * 1024 * 1024
+} else {
+    1024 * 1024 * 1024
+};
+
 /// A file chosen with [`Files::pick_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickedFile {
@@ -332,17 +340,32 @@ impl Files {
                 };
                 let event = match dialog.pick_files() {
                     None => FileEvent::Cancelled,
-                    Some(paths) => FileEvent::FilesPicked(
-                        paths
-                            .into_iter()
-                            .take(MAX_PICKED_FILES)
-                            .map(|path| PickedFile {
-                                name: file_name_of_path(&path),
-                                bytes: read_path(&path),
-                                path: Some(path),
-                            })
-                            .collect(),
-                    ),
+                    Some(paths) => {
+                        let mut total: u64 = 0;
+                        FileEvent::FilesPicked(
+                            paths
+                                .into_iter()
+                                .take(MAX_PICKED_FILES)
+                                .map(|path| {
+                                    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+                                    let bytes = if total.saturating_add(size) > MAX_PICKED_BYTES {
+                                        Err(FileError::TooLarge)
+                                    } else {
+                                        let read = read_path(&path);
+                                        if let Ok(bytes) = &read {
+                                            total = total.saturating_add(bytes.len() as u64);
+                                        }
+                                        read
+                                    };
+                                    PickedFile {
+                                        name: file_name_of_path(&path),
+                                        bytes,
+                                        path: Some(path),
+                                    }
+                                })
+                                .collect(),
+                        )
+                    }
                 };
                 busy.store(false, Ordering::Release);
                 send(&tx, &ctx, event);
@@ -358,11 +381,16 @@ impl Files {
                 None => FileEvent::Cancelled,
                 Some(handles) => {
                     let mut files = Vec::new();
+                    let mut total: f64 = 0.0;
                     for handle in handles.into_iter().take(MAX_PICKED_FILES) {
                         let name = handle.file_name();
-                        let bytes = if handle.inner().size() > MAX_READ_LEN as f64 {
+                        let size = handle.inner().size();
+                        let bytes = if size > MAX_READ_LEN as f64
+                            || total + size > MAX_PICKED_BYTES as f64
+                        {
                             Err(FileError::TooLarge)
                         } else {
+                            total += size;
                             let bytes = handle.read().await;
                             if bytes.len() > MAX_READ_LEN {
                                 Err(FileError::TooLarge)
