@@ -393,7 +393,11 @@ fn send_buttons_set_the_split_and_open_send_and_work_sheet() {
     harness.get_by_label(&send_text(2)).click();
     harness.run();
     assert_eq!(harness.state().split, Some(expected.clone()));
-    assert!(harness.query_by_label(tr("multi_hoop.order_title")).is_none());
+    assert!(
+        harness
+            .query_by_label(tr("multi_hoop.order_title"))
+            .is_none()
+    );
     harness.get_by_label(tr("page.send"));
 
     // Esc on the send page goes back to the editor; the choice stays.
@@ -407,7 +411,11 @@ fn send_buttons_set_the_split_and_open_send_and_work_sheet() {
     harness.get_by_label(tr("multi_hoop.work_sheet")).click();
     harness.run();
     assert_eq!(harness.state().split, Some(expected));
-    assert!(harness.query_by_label(tr("multi_hoop.order_title")).is_none());
+    assert!(
+        harness
+            .query_by_label(tr("multi_hoop.order_title"))
+            .is_none()
+    );
     harness.get_by_label(tr("page.production"));
 }
 
