@@ -519,6 +519,8 @@ fn written_ids(command: &Command, out: &mut Vec<ObjectId>) {
         | Command::SetSettings { .. }
         | Command::SetProduction { .. }
         | Command::SetNextId(_) => {}
+        // A restored version rewrites every object.
+        Command::Restore { document } => out.extend(document.objects.iter().map(|o| o.id)),
     }
 }
 

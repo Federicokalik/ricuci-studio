@@ -2248,6 +2248,8 @@ impl<'a> Builder<'a> {
                 settings: doc.settings,
                 production: doc.production.clone(),
                 next_id: 1,
+                // A part is not a document of the user: no version history.
+                id: None,
             },
             objects: Vec::new(),
             records: 0,

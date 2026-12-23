@@ -795,6 +795,7 @@ pub fn undo_step_text(kind: CommandKind) -> &'static str {
         CommandKind::Fix => tr("undo.fix"),
         CommandKind::FixAll => tr("undo.fix_all"),
         CommandKind::Text => tr("undo.text"),
+        CommandKind::Restore => tr("undo.restore"),
         CommandKind::Edit => tr("undo.edit"),
     }
 }

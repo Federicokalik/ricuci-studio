@@ -986,6 +986,7 @@ production = "Dati di produzione"
 fix = "Correzione"
 fix_all = "Correggi tutto"
 text = "Modifica testo"
+restore = "Ripristina versione"
 edit = "Modifica"
 
 [warning]

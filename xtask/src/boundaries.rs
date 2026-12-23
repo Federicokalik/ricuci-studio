@@ -4,8 +4,9 @@
 //!
 //! - No core crate depends on a UI crate (egui, eframe, wgpu, winit and their
 //!   family), directly or through other crates.
-//! - `ricuci-geom` has no dependencies; `ricuci-stitch` depends only on
-//!   `ricuci-geom`. This covers normal, build and dev dependencies.
+//! - `ricuci-geom` and `ricuci-threads` have no dependencies; `ricuci-stitch`
+//!   depends only on `ricuci-geom`. This covers normal, build and dev
+//!   dependencies.
 //! - No core crate depends on `ricuci-app` or `xtask`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,20 +15,26 @@ use std::path::Path;
 use cargo_metadata::{CargoOpt, DependencyKind, MetadataCommand};
 
 /// The crates without UI and without platform I/O.
-pub const CORE: [&str; 6] = [
+pub const CORE: [&str; 8] = [
     "ricuci-geom",
     "ricuci-stitch",
     "ricuci-text",
     "ricuci-formats",
     "ricuci-doc",
     "ricuci-print",
+    "ricuci-threads",
+    "ricuci-jobs",
 ];
 
 /// Name prefixes of the UI crates a core crate must not reach.
 const UI_PREFIXES: [&str; 4] = ["egui", "eframe", "wgpu", "winit"];
 
 /// Allowed dependencies of the crates that use only `std`.
-const STD_ONLY: [(&str, &[&str]); 2] = [("ricuci-geom", &[]), ("ricuci-stitch", &["ricuci-geom"])];
+const STD_ONLY: [(&str, &[&str]); 3] = [
+    ("ricuci-geom", &[]),
+    ("ricuci-stitch", &["ricuci-geom"]),
+    ("ricuci-threads", &[]),
+];
 
 /// Crates that no core crate may depend on.
 const ABOVE_CORE: [&str; 2] = ["ricuci-app", "xtask"];

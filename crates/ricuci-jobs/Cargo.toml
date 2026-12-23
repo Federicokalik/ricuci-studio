@@ -1,0 +1,17 @@
+[package]
+name = "ricuci-jobs"
+description = "Work of Ricuci Studio that runs off the interface thread: the jobs, their encoding and one entry point shared by desktop threads and the browser worker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Core crate (ADR 0029, point 6). New dependencies only through the
+# coordinator (ADR 0009).
+[dependencies]
+ricuci-doc.workspace = true
+ricuci-formats.workspace = true
+
+[lints]
+workspace = true
