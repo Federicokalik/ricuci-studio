@@ -313,6 +313,9 @@ pub struct RicuciApp {
     /// The division chosen on «Dividi su più telai» (ADR 0022): «Invia» and
     /// the work sheet use its parts; `None` sends the design whole.
     pub split: Option<ricuci_doc::split::SplitOptions>,
+    /// The folder the last folder dialog gave, for the page that asked
+    /// ([`Self::pick_folder`]); the page takes it.
+    pub picked_folder: Option<PathBuf>,
 }
 
 impl RicuciApp {
@@ -408,6 +411,7 @@ impl RicuciApp {
             queue: crate::queue::QueueStore::default(),
             sender: crate::send::Sender::new(),
             split: None,
+            picked_folder: None,
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
@@ -660,6 +664,12 @@ impl RicuciApp {
     /// Saves the cut shape of an appliqué (the page «Appliqué guidato»).
     pub(crate) fn save_cut_svg(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
         self.files.save_svg(ctx, file_name, bytes);
+    }
+
+    /// Opens the folder dialog (desktop); the choice lands in
+    /// [`Self::picked_folder`].
+    pub fn pick_folder(&mut self, ctx: &egui::Context) {
+        self.files.pick_folder(ctx);
     }
 
     /// Shows `text` at the bottom of the window, as an error when `error`
@@ -1162,6 +1172,7 @@ impl RicuciApp {
                         self.resolve_pending(pending, ctx);
                     }
                 }
+                FileEvent::FolderPicked(path) => self.picked_folder = Some(path),
                 FileEvent::Cancelled => {
                     self.open_expected = false;
                     self.save_then = None;

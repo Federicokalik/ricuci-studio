@@ -173,6 +173,8 @@ pub enum FileEvent {
     Cancelled,
     /// Opening or saving failed.
     Failed(FileFailure),
+    /// A folder was chosen (desktop; P8, the destination of «Invia»).
+    FolderPicked(PathBuf),
 }
 
 /// The file service owned by the application.
@@ -281,6 +283,37 @@ impl Files {
             (tr("applique.export_filter"), "svg"),
             |error| FileFailure::SaveCut { error },
         );
+    }
+
+    /// Asks for a folder on the desktop (P8: the destination of «Invia»);
+    /// the answer comes back as [`FileEvent::FolderPicked`]. Nothing happens
+    /// while another dialog is open, nor in the browser.
+    pub fn pick_folder(&self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.begin() {
+                return;
+            }
+            let tx = self.tx.clone();
+            let busy = Arc::clone(&self.busy);
+            let parent = self.parent.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let dialog = rfd::FileDialog::new();
+                let dialog = match &parent {
+                    Some(attach) => attach(dialog),
+                    None => dialog,
+                };
+                let event = match dialog.pick_folder() {
+                    None => FileEvent::Cancelled,
+                    Some(path) => FileEvent::FolderPicked(path),
+                };
+                busy.store(false, Ordering::Release);
+                send(&tx, &ctx, event);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
     }
 
     /// Saves a PDF work sheet or placement print (P8, ADR 0024): asks for a
