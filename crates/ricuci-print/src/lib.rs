@@ -358,8 +358,6 @@ pub enum PrintError {
     NonFinite,
     /// More than [`MAX_PAGES`] pages.
     TooManyPages,
-    /// Placeholder of the P8 contracts (W0); removed at the end of the phase.
-    NotImplemented,
 }
 
 impl std::fmt::Display for PrintError {
@@ -368,7 +366,6 @@ impl std::fmt::Display for PrintError {
             Self::Font(role) => write!(f, "the {role:?} font cannot be read"),
             Self::NonFinite => f.write_str("a coordinate is not a finite number"),
             Self::TooManyPages => write!(f, "more than {MAX_PAGES} pages"),
-            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }

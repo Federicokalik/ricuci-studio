@@ -343,8 +343,6 @@ pub enum SplitError {
     /// The division needs more work than the budget (ADR 0018), or a part
     /// passes the limits of a document.
     TooLarge,
-    /// Placeholder of the P8 contracts (W0); removed at the end of the phase.
-    NotImplemented,
 }
 
 impl std::fmt::Display for SplitError {
@@ -354,7 +352,6 @@ impl std::fmt::Display for SplitError {
             Self::InvalidOptions(name) => write!(f, "invalid division option `{name}`"),
             Self::TooManyParts => write!(f, "the division needs more than {MAX_PARTS} parts"),
             Self::TooLarge => f.write_str("the division needs too much work"),
-            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }

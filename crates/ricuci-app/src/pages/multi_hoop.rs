@@ -289,7 +289,7 @@ impl Failure {
         match error {
             SplitError::TooManyParts => Self::TooMany,
             SplitError::TooLarge => Self::TooLarge,
-            SplitError::InvalidOptions(_) | SplitError::NotImplemented | _ => Self::Invalid,
+            SplitError::InvalidOptions(_) | _ => Self::Invalid,
         }
     }
 

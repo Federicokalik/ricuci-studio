@@ -350,8 +350,6 @@ pub enum StitchError {
     /// parameters would give more than [`MAX_STITCHES`] stitches, or a stitch
     /// beyond that coordinate.
     TooLarge,
-    /// Placeholder of the P8 contracts (W0); removed at the end of the phase.
-    NotImplemented,
 }
 
 impl fmt::Display for StitchError {
@@ -362,7 +360,6 @@ impl fmt::Display for StitchError {
             Self::NonFinite => f.write_str("the shape has a non-finite coordinate"),
             Self::OpenRegion => f.write_str("the region's contour is not closed"),
             Self::TooLarge => f.write_str("the shape would give too many stitches"),
-            Self::NotImplemented => f.write_str("not implemented yet"),
         }
     }
 }
