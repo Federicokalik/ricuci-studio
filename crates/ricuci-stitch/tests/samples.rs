@@ -14,6 +14,9 @@ use common::samples::{SAMPLES, sample};
 
 #[test]
 fn reader_matches_the_measures() {
+    if !common::pec::private_samples() {
+        return;
+    }
     for s in SAMPLES {
         let design = read_sample(s.file);
         let m = metrics(&design.points);
@@ -34,6 +37,9 @@ fn reader_matches_the_measures() {
 
 #[test]
 fn every_sample_starts_with_a_jump_to_the_entry() {
+    if !common::pec::private_samples() {
+        return;
+    }
     for s in SAMPLES {
         let points = read_sample(s.file).points;
         assert_eq!(
@@ -47,6 +53,9 @@ fn every_sample_starts_with_a_jump_to_the_entry() {
 
 #[test]
 fn row_spacing_on_the_samples() {
+    if !common::pec::private_samples() {
+        return;
+    }
     let rect = 600.0;
     for (prefix, angle, area, expected) in [
         ("10", 45.0, rect, 0.222),
@@ -68,6 +77,9 @@ fn row_spacing_on_the_samples() {
 
 #[test]
 fn row_pitch_of_sample_12() {
+    if !common::pec::private_samples() {
+        return;
+    }
     let points = read_sample(sample("12").file).points;
     assert_eq!(row_pitch(&points, 90.0), 4.0);
 }

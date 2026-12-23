@@ -22,6 +22,16 @@ pub fn samples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/pe11")
 }
 
+/// Whether the private samples are here. They are not in the public
+/// repository (ADR 0031, point 9): the tests that need them skip, with a note.
+pub fn private_samples() -> bool {
+    let here = samples_dir().is_dir();
+    if !here {
+        eprintln!("samples/pe11 is missing (private, ADR 0031): this check is skipped");
+    }
+    here
+}
+
 /// Reads `samples/pe11/<name>`; panics with the file name on error.
 pub fn read_sample(name: &str) -> Design {
     let path = samples_dir().join(name);

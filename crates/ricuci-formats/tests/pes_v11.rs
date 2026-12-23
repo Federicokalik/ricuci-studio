@@ -95,6 +95,10 @@ fn shape(t: &Thread) -> (u32, String, Option<String>, Option<String>) {
 
 #[test]
 fn threads_come_from_the_v11_palette() {
+    if !common::private_samples() {
+        common::note_skipped_samples();
+        return;
+    }
     let mut failures = Vec::new();
     for (name, expected) in EXPECTED {
         let design = read(Format::Pes, &sample(name)).expect(name);
@@ -141,6 +145,10 @@ fn threads_come_from_the_v11_palette() {
 
 #[test]
 fn design_texts_come_from_the_header() {
+    if !common::private_samples() {
+        common::note_skipped_samples();
+        return;
+    }
     let meta = read(Format::Pes, &sample("01-meta.pes")).expect("01-meta");
     assert_eq!(
         meta.info,

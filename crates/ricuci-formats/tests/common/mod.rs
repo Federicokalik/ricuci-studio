@@ -145,12 +145,22 @@ impl Corpus {
         std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
     }
 
-    /// Every read golden.
+    /// Every read golden whose source file is here.
     pub fn read_goldens(&self) -> Vec<Golden> {
-        golden::files_under(&self.golden_root.join("read"))
+        let samples = private_samples();
+        let goldens: Vec<Golden> = golden::files_under(&self.golden_root.join("read"))
             .iter()
             .map(|p| Golden::load(p))
-            .collect()
+            .collect();
+        let total = goldens.len();
+        let kept: Vec<Golden> = goldens
+            .into_iter()
+            .filter(|g| samples || !g.value("source").starts_with("pe11/"))
+            .collect();
+        if kept.len() < total {
+            note_skipped_samples();
+        }
+        kept
     }
 
     /// Every write golden (the `.txt` next to each written file).
@@ -160,6 +170,23 @@ impl Corpus {
             .map(|p| Golden::load(p))
             .collect()
     }
+}
+
+/// Whether the private samples of `samples/pe11/` are here. They are not in
+/// the public repository (ADR 0031, point 9): the tests that need them skip.
+pub fn private_samples() -> bool {
+    golden::workspace_root()
+        .join("samples")
+        .join("pe11")
+        .is_dir()
+}
+
+/// Says once per test binary that the private samples are skipped.
+pub fn note_skipped_samples() {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    NOTED.call_once(|| {
+        eprintln!("samples/pe11 is missing (private, ADR 0031): its checks are skipped");
+    });
 }
 
 /// Every machine file of the public corpus and every file the oracle wrote,
@@ -180,6 +207,10 @@ pub fn corpus_files() -> Vec<(String, Format, Vec<u8>)> {
     ];
     let mut out = Vec::new();
     for (prefix, dir) in dirs {
+        if prefix == "pe11" && !private_samples() {
+            note_skipped_samples();
+            continue;
+        }
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()))
             .flatten()
