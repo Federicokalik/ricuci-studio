@@ -26,12 +26,12 @@ fn radius(s: &StitchPoint) -> f64 {
 }
 
 #[test]
-#[ignore = "P9 E"]
 fn a_fill_of_twenty_thousand_vertices_has_stitches() {
     let region = circle(60.0, 20_000);
     let start = Instant::now();
     let stitches = fill(&region, &FillParams::default()).expect("within the work budget");
     let elapsed = start.elapsed();
+    eprintln!("circle 20000: {elapsed:?}");
     assert!(!stitches.is_empty());
     for s in &stitches {
         assert!(radius(s) <= 60.5, "{s:?} outside the circle");
@@ -45,7 +45,6 @@ fn a_fill_of_twenty_thousand_vertices_has_stitches() {
 }
 
 #[test]
-#[ignore = "P9 E"]
 fn a_fill_of_eight_thousand_vertices_with_a_hole_has_stitches() {
     let mut region = circle(60.0, 8_000);
     region.holes.push(circle(20.0, 4_000).outer);
@@ -55,4 +54,20 @@ fn a_fill_of_eight_thousand_vertices_with_a_hole_has_stitches() {
         let d = radius(s);
         assert!((19.5..=60.5).contains(&d), "{s:?}");
     }
+}
+
+#[test]
+fn fifty_thousand_vertices_finish_within_the_budget() {
+    let region = circle(60.0, 50_000);
+    let start = Instant::now();
+    let result = fill(&region, &FillParams::default());
+    let elapsed = start.elapsed();
+    eprintln!(
+        "circle 50000: {elapsed:?}, {:?}",
+        result.as_ref().map(Vec::len)
+    );
+    if !cfg!(debug_assertions) {
+        assert!(elapsed.as_millis() < 1_000, "{elapsed:?}");
+    }
+    assert!(result.is_ok() || matches!(result, Err(ricuci_stitch::StitchError::TooLarge)));
 }
