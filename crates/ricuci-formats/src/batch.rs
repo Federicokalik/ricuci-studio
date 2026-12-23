@@ -177,18 +177,24 @@ pub struct FileReport {
 }
 
 /// Convert the machine file `bytes` named `name` for every target.
+/// `FillerThread` is informational: missing source colours do not make a conversion changed.
 #[must_use]
 pub fn convert(bytes: &[u8], name: &str, targets: &[Target], options: &Options) -> FileReport {
-    // W0 skeleton (slice T).
-    let _ = (bytes, targets, options);
-    FileReport {
-        name: name.to_owned(),
-        from: None,
-        size: None,
-        stitches: 0,
-        outcome: Outcome::Unreadable,
-        notes: Vec::new(),
-        outputs: Vec::new(),
+    let from = crate::detect(bytes).or_else(|| Format::from_name(name));
+    let result = from.map_or(Err(ReadError::BadSignature), |format| {
+        crate::read(format, bytes)
+    });
+    match result {
+        Ok(design) => convert_design(&design, from, name, targets, options),
+        Err(error) => FileReport {
+            name: name.to_owned(),
+            from,
+            size: None,
+            stitches: 0,
+            outcome: Outcome::Unreadable,
+            notes: vec![Note::Read(error)],
+            outputs: Vec::new(),
+        },
     }
 }
 
@@ -201,17 +207,143 @@ pub fn convert_design(
     targets: &[Target],
     options: &Options,
 ) -> FileReport {
-    // W0 skeleton (slice T).
-    let _ = (design, targets, options);
-    FileReport {
+    let extents = design.extents();
+    let mut report = FileReport {
         name: name.to_owned(),
         from,
-        size: None,
-        stitches: 0,
-        outcome: Outcome::Unreadable,
+        size: Some((
+            extents.width().max(0.0).ceil() as u32,
+            extents.height().max(0.0).ceil() as u32,
+        )),
+        stitches: design
+            .records
+            .iter()
+            .filter(|r| r.command == crate::Command::Stitch)
+            .count(),
+        outcome: Outcome::Done,
         notes: Vec::new(),
         outputs: Vec::new(),
+    };
+    let mut changed = false;
+    let mut too_large = false;
+    for (index, target) in targets.iter().enumerate() {
+        let format = target.format();
+        let mut current = design.clone();
+        let mut scale = 100_u8;
+        let mut chosen = None;
+        if let Target::Machine { hoops, .. } = target {
+            let fitting = hoops
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| {
+                    (extents.width() <= f64::from(h.width)
+                        && extents.height() <= f64::from(h.height))
+                        || (extents.width() <= f64::from(h.height)
+                            && extents.height() <= f64::from(h.width))
+                })
+                .min_by_key(|(_, h)| u64::from(h.width) * u64::from(h.height));
+            if let Some((_, hoop)) = fitting {
+                if extents.width() > f64::from(hoop.width)
+                    || extents.height() > f64::from(hoop.height)
+                {
+                    report.notes.push(Note::FitsTurned { target: index });
+                }
+                chosen = Some(hoop.clone());
+            } else if options.fit
+                && let Some(hoop) = hoops
+                    .iter()
+                    .max_by_key(|h| u64::from(h.width) * u64::from(h.height))
+            {
+                let percent = (f64::from(hoop.width) * 100.0 / extents.width())
+                    .min(f64::from(hoop.height) * 100.0 / extents.height())
+                    .floor()
+                    .clamp(0.0, 100.0) as u8;
+                if percent >= MIN_FIT_PERCENT {
+                    let cx = (extents.min_x + extents.max_x) / 2.0;
+                    let cy = (extents.min_y + extents.max_y) / 2.0;
+                    for record in &mut current.records {
+                        record.x = (cx + (record.x - cx) * f64::from(percent) / 100.0).round();
+                        record.y = (cy + (record.y - cy) * f64::from(percent) / 100.0).round();
+                    }
+                    scale = percent;
+                    chosen = Some(hoop.clone());
+                    report.notes.push(Note::Scaled {
+                        target: index,
+                        percent,
+                    });
+                    changed = true;
+                }
+            }
+            if chosen.is_none() {
+                report.notes.push(Note::TooLarge { target: index });
+                too_large = true;
+                continue;
+            }
+        }
+        if let Some(owned) = &options.owned_threads {
+            let mut count = 0;
+            for thread in &mut current.threads {
+                if let Some((nearest, _)) = ricuci_threads::nearest(thread.rgb, owned) {
+                    let rgb = owned[nearest];
+                    if rgb != thread.rgb {
+                        *thread = crate::Thread::rgb(rgb);
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                report.notes.push(Note::ColorsReplaced {
+                    target: index,
+                    count,
+                });
+                changed = true;
+            }
+        }
+        let write_options = crate::WriteOptions {
+            label: options.label.clone(),
+            hoop: chosen.clone(),
+            ..Default::default()
+        };
+        if matches!(format, Format::Dst | Format::Exp) {
+            report.notes.push(Note::NoColors { target: index });
+        }
+        match crate::write(format, &current, &write_options) {
+            Ok(written) => {
+                for warning in written.warnings {
+                    report.notes.push(Note::Warning {
+                        target: index,
+                        code: warning.code,
+                    });
+                    if warning.code != WarningCode::FillerThread {
+                        changed = true;
+                    }
+                }
+                report.outputs.push(Output {
+                    target: index,
+                    format,
+                    hoop: chosen,
+                    scale_percent: scale,
+                    bytes: written.bytes,
+                });
+            }
+            Err(error) => report.notes.push(Note::Write {
+                target: index,
+                error,
+            }),
+        }
     }
+    report.outcome = if report.outputs.len() == targets.len() {
+        if changed {
+            Outcome::Changed
+        } else {
+            Outcome::Done
+        }
+    } else if report.outputs.is_empty() && too_large {
+        Outcome::NeedsSplit
+    } else {
+        Outcome::PartlySkipped
+    };
+    report
 }
 
 /// The compatibility used by [`convert`] for a machine target, exposed for
@@ -223,7 +355,22 @@ pub fn best_hoop(
     format: Format,
     hoops: &[Hoop],
 ) -> Option<(usize, Compatibility)> {
-    // W0 skeleton (slice T).
-    let _ = (design, format, hoops);
-    None
+    let extents = design.extents();
+    let (index, hoop) = hoops
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| {
+            (extents.width() <= f64::from(h.width) && extents.height() <= f64::from(h.height))
+                || (extents.width() <= f64::from(h.height)
+                    && extents.height() <= f64::from(h.width))
+        })
+        .min_by_key(|(_, h)| u64::from(h.width) * u64::from(h.height))?;
+    let options = crate::WriteOptions {
+        hoop: Some(hoop.clone()),
+        ..Default::default()
+    };
+    Some((
+        index,
+        crate::compat::compatibility(design, format, Some(hoop), &options),
+    ))
 }

@@ -94,10 +94,10 @@ fn every_model_is_usable() {
 }
 
 #[test]
-#[ignore = "P9 K"]
 fn the_converter_models_are_all_there() {
-    // The 109 models of the converter, checked again, plus the new ones.
-    assert!(MACHINE_MODELS.len() >= 109, "{}", MACHINE_MODELS.len());
+    // The models of the converter, checked again (duplicates merged), plus
+    // the new ones of 2024–2026.
+    assert!(MACHINE_MODELS.len() >= 150, "{}", MACHINE_MODELS.len());
     let brands: BTreeSet<_> = MACHINE_MODELS.iter().map(|m| m.brand).collect();
     for brand in [
         "Baby Lock",

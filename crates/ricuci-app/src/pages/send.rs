@@ -142,6 +142,9 @@ impl DraftDestination {
         match destination {
             PreferredDestination::Usb => Self::Usb,
             PreferredDestination::Folder(_) => Self::Folder,
+            // The desktop has no download: such a machine sends to the key,
+            // as `default_connection` already does.
+            PreferredDestination::Download if !cfg!(target_arch = "wasm32") => Self::Usb,
             PreferredDestination::Download => Self::Download,
         }
     }
@@ -2581,6 +2584,10 @@ fn draft_contents(
                         tr("machines.dest_download_option"),
                     ),
                 ] {
+                    // Only the browser downloads (ADR 0023, point 6).
+                    if dest == DraftDestination::Download && !cfg!(target_arch = "wasm32") {
+                        continue;
+                    }
                     let selected = draft.destination == dest;
                     let response = ui
                         .add(theme::small_button(visible).selected(selected))
