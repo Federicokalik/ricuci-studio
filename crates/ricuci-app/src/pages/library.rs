@@ -22,9 +22,7 @@ use eframe::egui::{
     RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
     WidgetInfo,
 };
-use ricuci_doc::MachineDesign;
-use ricuci_formats::compat::compatibility;
-use ricuci_formats::{Hoop, READABLE, TrimMode, WriteOptions};
+use ricuci_formats::READABLE;
 use ricuci_threads::{CATALOGS, CatalogView, ImportError, Match, equivalents};
 
 use crate::app::RicuciApp;
@@ -33,8 +31,8 @@ use crate::fonts;
 use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::library::{
-    CatalogRef, DesignEntry, DesignFormat, Library, LibraryError, MAX_SCAN_FILES, OwnedThread,
-    ThreadFilter, ThreadHit,
+    CatalogRef, DesignEntry, DesignFormat, Library, LibraryError, OwnedThread, ThreadFilter,
+    ThreadHit, fits_hoop_mm,
 };
 use crate::machines::MachineProfile;
 use crate::pages::Page;
@@ -96,22 +94,6 @@ struct EquivCache {
     rows: Arc<Vec<EquivRow>>,
 }
 
-/// One row of «Sulle tue macchine».
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MachineFitRow {
-    name: String,
-    fits: bool,
-}
-
-/// The cached compatibility of the selected design.
-#[derive(Clone, Debug)]
-struct FitsCache {
-    design_revision: u64,
-    design_id: String,
-    machines_key: String,
-    rows: Arc<Vec<MachineFitRow>>,
-}
-
 /// Persistent state of the page between frames.
 #[derive(Clone)]
 struct State {
@@ -130,9 +112,6 @@ struct State {
     selected_design: Option<String>,
     textures: HashMap<String, TextureHandle>,
     textures_revision: u64,
-    fits: Option<FitsCache>,
-    fits_all: HashMap<String, bool>,
-    fits_all_key: String,
     #[cfg(target_arch = "wasm32")]
     pending_open: Option<(String, String)>,
 }
@@ -155,9 +134,6 @@ impl State {
             selected_design: None,
             textures: HashMap::new(),
             textures_revision: 0,
-            fits: None,
-            fits_all: HashMap::new(),
-            fits_all_key: String::new(),
             #[cfg(target_arch = "wasm32")]
             pending_open: None,
         }
@@ -283,79 +259,11 @@ fn folder_label(folder: &str) -> String {
     }
 }
 
-fn machines_signature(machines: &[MachineProfile]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    for machine in machines {
-        let _ = write!(out, "{}|{:?}|", machine.id, machine.format);
-        for hoop in &machine.hoops {
-            let _ = writeln!(out, "{}x{};", hoop.width_mm, hoop.height_mm);
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn tenths(mm: f64) -> u32 {
-    let value = if mm.is_finite() { mm.max(0.0) } else { 0.0 };
-    (value * 10.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
-}
-
-fn machine_fits(design: &MachineDesign, machine: &MachineProfile) -> bool {
-    if machine.hoops.is_empty() {
-        return false;
-    }
-    for owned in &machine.hoops {
-        let hoop = Hoop {
-            width: tenths(owned.width_mm),
-            height: tenths(owned.height_mm),
-            name: (!owned.name.trim().is_empty()).then(|| owned.name.clone()),
-        };
-        let options = WriteOptions {
-            label: None,
-            date: None,
-            hoop: Some(hoop.clone()),
-            trims: TrimMode::default(),
-        };
-        if compatibility(design, machine.format, Some(&hoop), &options).can_send() {
-            return true;
-        }
-    }
-    false
-}
-
-fn compute_machine_fits(
-    library: &Library,
-    design_id: &str,
-    machines: &[MachineProfile],
-) -> Arc<Vec<MachineFitRow>> {
-    let design = library.design_machine(design_id);
-    let rows = machines
+fn machine_fits_size(size_mm: [f64; 2], machine: &MachineProfile) -> bool {
+    machine
+        .hoops
         .iter()
-        .map(|machine| MachineFitRow {
-            name: machine.name.clone(),
-            fits: design
-                .as_ref()
-                .is_some_and(|design| machine_fits(design, machine)),
-        })
-        .collect();
-    Arc::new(rows)
-}
-
-fn design_fits_any(
-    library: &Library,
-    id: &str,
-    machines: &[MachineProfile],
-    cache: &mut HashMap<String, bool>,
-) -> bool {
-    if let Some(value) = cache.get(id) {
-        return *value;
-    }
-    let fits = library
-        .design_machine(id)
-        .is_some_and(|design| machines.iter().any(|m| machine_fits(&design, m)));
-    cache.insert(id.to_owned(), fits);
-    fits
+        .any(|hoop| fits_hoop_mm(size_mm, hoop.width_mm, hoop.height_mm))
 }
 
 fn compute_equivalents(library: &Library, hit: ThreadHit) -> Vec<EquivRow> {
@@ -692,7 +600,6 @@ fn add_folder(app: &mut RicuciApp, path: &Path, state: &mut State) {
             let folders = app.settings.current().library_folders.clone();
             app.library.set_folders(&folders);
             state.design_folder = None;
-            state.fits_all.clear();
         }
         Err(_) => app.show_notice(tr("library.error_folder").to_owned(), true),
     }
@@ -706,6 +613,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         .data(|data| data.get_temp::<State>(id))
         .unwrap_or_else(State::fresh);
     app.machines.ensure_loaded();
+    let machines = app.machines.machines().to_vec();
+    app.library.set_machines(&machines);
     if let Some(result) = app.library.take_import_result() {
         state.import_message = Some(import_message(app, result));
     }
@@ -869,10 +778,7 @@ fn apply_action(action: Action, app: &mut RicuciApp, state: &mut State, ctx: &eg
             state.selected_thread = None;
         }
         Action::PickFolder => app.pick_folder(ctx),
-        Action::Rescan => {
-            state.fits_all.clear();
-            app.library.rescan();
-        }
+        Action::Rescan => app.library.rescan(),
         Action::PickDesigns => app.library.pick_design_files(ctx),
         Action::SelectDesign(id) => state.selected_design = Some(id),
         Action::RemoveDesign(id) => {
@@ -887,10 +793,14 @@ fn apply_action(action: Action, app: &mut RicuciApp, state: &mut State, ctx: &eg
             let Some(entry) = app.library.design(&id).cloned() else {
                 return;
             };
+            let _ = &entry;
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let path = entry.path.clone().unwrap_or_else(|| entry.id.clone());
-                app.open_path(ctx, Path::new(&path));
+                if let Some(path) = app.library.design_path(&id) {
+                    app.open_path(ctx, &path);
+                } else {
+                    app.show_notice(tr("library.open_failed").to_owned(), true);
+                }
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -1586,12 +1496,6 @@ fn designs_view(
 ) {
     let library = &app.library;
     let machines = app.machines.machines();
-    let machines_key = machines_signature(machines);
-    if state.fits_all_key != machines_key {
-        state.fits_all_key = machines_key.clone();
-        state.fits_all.clear();
-        state.fits = None;
-    }
     egui::Panel::top("library_designs_toolbar")
         .frame(toolbar_frame(palette))
         .show(ui, |ui| {
@@ -1702,14 +1606,7 @@ fn designs_view(
                             ),
                         );
                     } else if library.scan_progress().truncated {
-                        widgets::muted_text(
-                            ui,
-                            palette,
-                            &tr_args(
-                                "library.scan_truncated",
-                                &[("limit", &format::count(MAX_SCAN_FILES))],
-                            ),
-                        );
+                        widgets::muted_text(ui, palette, tr("library.scan_truncated"));
                     }
                     ui.add_space(6.0);
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1766,7 +1663,6 @@ fn designs_view(
     let fits_only = state.fits_only;
     let mut shown: Vec<usize> = Vec::new();
     let mut total = 0usize;
-    let mut fits_cache = std::mem::take(&mut state.fits_all);
     for (index, entry) in library.designs().iter().enumerate() {
         if let Some(folder) = &folder_filter
             && &entry.folder != folder
@@ -1784,7 +1680,7 @@ fn designs_view(
         {
             continue;
         }
-        if fits_only && !design_fits_any(library, &entry.id, machines, &mut fits_cache) {
+        if fits_only && !entry.fits_machines {
             continue;
         }
         total += 1;
@@ -1792,7 +1688,6 @@ fn designs_view(
             shown.push(index);
         }
     }
-    state.fits_all = fits_cache;
     if let Some(selected) = &state.selected_design
         && library.design(selected).is_none()
     {
@@ -1862,41 +1757,22 @@ fn designs_view(
                     });
                     ui.add_space(12.0);
                     section_caption(ui, palette, tr("library.detail_machines"));
-                    let design_revision = library.design_revision();
-                    let cache_ok = state.fits.as_ref().is_some_and(|cache| {
-                        cache.design_revision == design_revision
-                            && cache.design_id == entry.id
-                            && cache.machines_key == machines_key
-                    });
-                    if !cache_ok {
-                        let rows = compute_machine_fits(library, &entry.id, machines);
-                        state.fits = Some(FitsCache {
-                            design_revision,
-                            design_id: entry.id.clone(),
-                            machines_key: machines_key.clone(),
-                            rows,
-                        });
-                    }
-                    let rows = state
-                        .fits
-                        .as_ref()
-                        .map(|cache| Arc::clone(&cache.rows))
-                        .unwrap_or_default();
                     if machines.is_empty() {
                         widgets::muted_text(ui, palette, tr("library.detail_no_machines"));
                     }
-                    for row in rows.iter() {
+                    for machine in machines {
+                        let fits = machine_fits_size(entry.size_mm, machine);
                         let (rect, row_response) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 24.0),
                             Sense::hover(),
                         );
-                        let color = if row.fits { palette.ok } else { palette.warn };
+                        let color = if fits { palette.ok } else { palette.warn };
                         ui.painter().circle_filled(
                             Pos2::new(rect.left() + 5.0, rect.center().y),
                             4.0,
                             color,
                         );
-                        let note = if row.fits {
+                        let note = if fits {
                             tr("library.machine_fits")
                         } else {
                             tr("library.machine_reduce")
@@ -1905,7 +1781,7 @@ fn designs_view(
                         clip.text(
                             Pos2::new(rect.left() + 16.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            &row.name,
+                            &machine.name,
                             FontId::new(12.5, FontFamily::Proportional),
                             palette.ink,
                         );
@@ -1916,7 +1792,7 @@ fn designs_view(
                             fonts::mono_medium(10.5),
                             palette.ink2,
                         );
-                        let accessible = format!("{} · {}", row.name, note);
+                        let accessible = format!("{} · {}", machine.name, note);
                         row_response
                             .widget_info(|| WidgetInfo::labeled(Role::Label, true, &accessible));
                         let _ = row_response.accessible_name(accessible);
@@ -1990,7 +1866,9 @@ fn designs_view(
                             };
                             let label = design_item_label(entry);
                             let selected = selected_id.as_deref() == Some(entry.id.as_str());
-                            if design_card(ui, palette, state, entry, selected, &label).clicked() {
+                            if design_card(ui, palette, state, library, entry, selected, &label)
+                                .clicked()
+                            {
                                 actions.push(Action::SelectDesign(entry.id.clone()));
                             }
                         }
@@ -1999,10 +1877,12 @@ fn designs_view(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn design_card(
     ui: &mut Ui,
     palette: &Palette,
     state: &mut State,
+    library: &Library,
     entry: &DesignEntry,
     selected: bool,
     accessible: &str,
@@ -2032,7 +1912,7 @@ fn design_card(
     painter.rect_filled(thumb_rect, CornerRadius::same(9), palette.bg2);
     let texture = if let Some(texture) = state.textures.get(&entry.id) {
         Some(texture.clone())
-    } else if let Some(thumb) = &entry.thumbnail {
+    } else if let Some(thumb) = library.design_thumbnail(&entry.id) {
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [usize::from(thumb.width), usize::from(thumb.height)],
             &thumb.rgba,

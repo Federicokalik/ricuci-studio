@@ -3,6 +3,7 @@
 //! Designs of the Library: what a file is, how it is summarised and how the
 //! saved index is read and written as untrusted data (ADR 0026).
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use ricuci_doc::stats::{ThreadUse, stats};
@@ -97,6 +98,9 @@ pub struct DesignEntry {
     pub file_bytes: u64,
     /// Last modification, nanoseconds since the Unix epoch.
     pub modified: u64,
+    /// The design fits at least one hoop of the user's machines, measured
+    /// when the scan ran (security review 1, m6).
+    pub fits_machines: bool,
     /// Small preview.
     pub thumbnail: Option<Thumbnail>,
 }
@@ -185,6 +189,117 @@ fn summarize(design: &MachineDesign) -> Summary {
     }
 }
 
+/// Whether a design of `size_mm` fits a hoop of `width_mm` × `height_mm`,
+/// as it is or turned by 90°.
+#[must_use]
+pub fn fits_hoop_mm(size_mm: [f64; 2], width_mm: f64, height_mm: f64) -> bool {
+    if !size_mm[0].is_finite()
+        || !size_mm[1].is_finite()
+        || !width_mm.is_finite()
+        || !height_mm.is_finite()
+        || width_mm <= 0.0
+        || height_mm <= 0.0
+    {
+        return false;
+    }
+    let [w, h] = size_mm;
+    let epsilon = 1e-6;
+    (w <= width_mm + epsilon && h <= height_mm + epsilon)
+        || (w <= height_mm + epsilon && h <= width_mm + epsilon)
+}
+
+/// Whether a design fits at least one of the hoops.
+pub(super) fn fits_any_hoop(size_mm: [f64; 2], hoops: &[(f64, f64)]) -> bool {
+    hoops
+        .iter()
+        .any(|&(width, height)| fits_hoop_mm(size_mm, width, height))
+}
+
+/// Whether `path` is strictly below one of the configured `folders`,
+/// comparing whole components and refusing `..` (security review 1, m4).
+#[must_use]
+pub(super) fn path_under_folders(path: &str, folders: &[String]) -> bool {
+    let path = Path::new(path);
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return false;
+    }
+    folders.iter().any(|folder| {
+        let folder = folder.trim();
+        if folder.is_empty() {
+            return false;
+        }
+        let root = Path::new(folder);
+        path != root && path.starts_with(root)
+    })
+}
+
+/// A unique id for a design added in the browser: SHA-256 of its bytes, the
+/// time and a counter (security review 1, M2).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(super) fn unique_browser_id(bytes: &[u8], time_ms: f64, counter: u64) -> String {
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.update(time_ms.to_bits().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(66);
+    out.push_str("b-");
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The largest legacy `b-N` id among the entries and the kept values.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn max_legacy_id(entries: &[DesignEntry], kept: &[Value]) -> u64 {
+    fn from_id(id: &str) -> Option<u64> {
+        let rest = id.strip_prefix("b-")?;
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.parse().ok()
+    }
+    fn visit(value: &Value, max: &mut u64) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(id)) = map.get("id")
+                    && let Some(n) = from_id(id)
+                {
+                    *max = (*max).max(n);
+                }
+                for value in map.values() {
+                    visit(value, max);
+                }
+            }
+            Value::Array(list) => {
+                for value in list {
+                    visit(value, max);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut max = 0u64;
+    for entry in entries {
+        if let Some(n) = from_id(&entry.id) {
+            max = max.max(n);
+        }
+    }
+    for value in kept {
+        visit(value, &mut max);
+    }
+    max
+}
+
 /// File name of the thumbnail of `id`.
 pub(super) fn thumb_file_name(id: &str) -> String {
     let digest = Sha256::digest(id.as_bytes());
@@ -197,14 +312,16 @@ pub(super) fn thumb_file_name(id: &str) -> String {
     out
 }
 
-fn valid_thumb_name(name: &str) -> bool {
-    let Some(hex) = name.strip_suffix(".rgba") else {
-        return false;
-    };
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+/// Reads a thumbnail file of [`THUMB_SIDE`] square RGBA pixels.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn read_thumb_file(path: &Path) -> Option<Thumbnail> {
+    let expected = (THUMB_SIDE * THUMB_SIDE * 4) as u64;
+    let rgba = super::fs::read_regular_bounded(path, expected)?;
+    (rgba.len() as u64 == expected).then_some(Thumbnail {
+        width: THUMB_SIDE as u16,
+        height: THUMB_SIDE as u16,
+        rgba,
+    })
 }
 
 /// Builds an entry from the file bytes, writing its thumbnail in `thumb_dir`.
@@ -237,6 +354,7 @@ pub(super) fn entry_from_bytes(
         colors: summary.colors,
         file_bytes,
         modified,
+        fits_machines: false,
         thumbnail: Some(summary.thumbnail),
     })
 }
@@ -420,52 +538,26 @@ fn parse_text(value: &Value, allow_empty: bool) -> Option<String> {
     Some(text.to_owned())
 }
 
-fn parse_thumbnail(object: &Map<String, Value>, thumbs_dir: Option<&Path>) -> Option<Thumbnail> {
-    let file = object.get("thumb")?.as_str()?;
-    if !valid_thumb_name(file) {
-        return None;
-    }
-    let width = u16::try_from(object.get("thumb_w")?.as_u64()?).ok()?;
-    let height = u16::try_from(object.get("thumb_h")?.as_u64()?).ok()?;
-    if width == 0 || height == 0 || width > 128 || height > 128 {
-        return None;
-    }
-    let expected = usize::from(width) * usize::from(height) * 4;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let dir = thumbs_dir?;
-        let path = dir.join(file);
-        let metadata = std::fs::metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.len() != expected as u64 {
-            return None;
-        }
-        let bytes = crate::files::read_path(&path).ok()?;
-        if bytes.len() != expected {
-            return None;
-        }
-        Some(Thumbnail {
-            width,
-            height,
-            rgba: bytes,
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (thumbs_dir, expected);
-        None
-    }
-}
-
-fn parse_entry(value: &Value, thumbs_dir: Option<&Path>) -> Option<DesignEntry> {
+fn parse_entry(value: &Value, folders: Option<&[String]>) -> Option<DesignEntry> {
     let object = value.as_object()?;
     let id = parse_text(object.get("id")?, false)?;
     let name = parse_text(object.get("name")?, true)?;
     let file_name = parse_text(object.get("file_name")?, false)?;
     let folder = parse_text(object.get("folder")?, true)?;
-    let path = object
+    let stored_path = object
         .get("path")
         .and_then(Value::as_str)
         .and_then(|p| (p.len() <= MAX_TEXT_BYTES).then(|| p.to_owned()));
+    let path = match folders {
+        Some(folders) => {
+            let stored = stored_path.as_deref()?;
+            if stored != id || !path_under_folders(stored, folders) {
+                return None;
+            }
+            Some(stored.to_owned())
+        }
+        None => None,
+    };
     let format = object
         .get("format")
         .and_then(Value::as_str)
@@ -492,7 +584,10 @@ fn parse_entry(value: &Value, thumbs_dir: Option<&Path>) -> Option<DesignEntry> 
         return None;
     }
     let modified = object.get("modified")?.as_u64()?;
-    let thumbnail = parse_thumbnail(object, thumbs_dir);
+    let fits_machines = object
+        .get("fits_machines")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Some(DesignEntry {
         id,
         name,
@@ -505,12 +600,16 @@ fn parse_entry(value: &Value, thumbs_dir: Option<&Path>) -> Option<DesignEntry> 
         colors,
         file_bytes,
         modified,
-        thumbnail,
+        fits_machines,
+        thumbnail: None,
     })
 }
 
 /// Reads the saved index; `None` when the text is not an index at all.
-pub(super) fn decode_index(text: &str, thumbs_dir: Option<&Path>) -> Option<IndexData> {
+/// On the desktop `folders` are the configured folders: an entry whose path
+/// is not below one of them stays in `kept`. Thumbnails are not read here:
+/// they are loaded on first view or by the scan thread.
+pub(super) fn decode_index(text: &str, folders: Option<&[String]>) -> Option<IndexData> {
     let Value::Object(mut map) = serde_json::from_str::<Value>(text).ok()? else {
         return None;
     };
@@ -525,10 +624,10 @@ pub(super) fn decode_index(text: &str, thumbs_dir: Option<&Path>) -> Option<Inde
         kept: Vec::new(),
         extra: map,
     };
+    let mut seen: HashSet<String> = HashSet::new();
     for value in entries_values {
-        let parsed = parse_entry(&value, thumbs_dir).filter(|entry| {
-            data.entries.len() < super::MAX_SCAN_FILES
-                && !data.entries.iter().any(|e| e.id == entry.id)
+        let parsed = parse_entry(&value, folders).filter(|entry| {
+            data.entries.len() < super::MAX_SCAN_FILES && seen.insert(entry.id.clone())
         });
         match parsed {
             Some(entry) => data.entries.push(entry),
@@ -573,6 +672,7 @@ pub(super) fn encode_index(
         o.insert("colors".into(), Value::Array(colors));
         o.insert("file_bytes".into(), entry.file_bytes.into());
         o.insert("modified".into(), entry.modified.into());
+        o.insert("fits_machines".into(), entry.fits_machines.into());
         if with_thumb_files && let Some(thumb) = &entry.thumbnail {
             o.insert("thumb".into(), thumb_file_name(&entry.id).into());
             o.insert("thumb_w".into(), u64::from(thumb.width).into());

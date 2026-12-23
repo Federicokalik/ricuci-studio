@@ -24,21 +24,28 @@
 mod browser;
 mod design;
 #[cfg(not(target_arch = "wasm32"))]
+mod fs;
+#[cfg(not(target_arch = "wasm32"))]
 mod scan;
 mod threads;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+#[cfg(any(target_arch = "wasm32", test))]
+use std::collections::HashSet;
+#[cfg(any(target_arch = "wasm32", test))]
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read as _;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_arch = "wasm32", test))]
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::TryRecvError;
 
 #[cfg(target_arch = "wasm32")]
-use std::collections::{HashMap, HashSet};
-#[cfg(target_arch = "wasm32")]
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 
 use ricuci_doc::MachineDesign;
 use ricuci_threads::{EntryRef, ImportError, MAX_USER_FILE_BYTES, UserCatalog};
@@ -50,7 +57,7 @@ use crate::stored::{Content, Names, Place};
 #[cfg(not(target_arch = "wasm32"))]
 use design::IndexData;
 
-pub use design::{DesignEntry, DesignFormat, MAX_DESIGN_BYTES, Thumbnail};
+pub use design::{DesignEntry, DesignFormat, MAX_DESIGN_BYTES, Thumbnail, fits_hoop_mm};
 pub use threads::{
     CatalogInfo, CatalogRef, MAX_DRAWER_THREADS, MAX_QUANTITY, MAX_SHOPPING_MANUAL,
     MAX_SHOPPING_TEXT_BYTES, MAX_USER_CATALOGS, OwnedThread, SearchResult, ShoppingEntry,
@@ -61,6 +68,92 @@ pub use threads::{
 pub const MAX_SCAN_DEPTH: usize = 8;
 /// Most design files considered in one scan.
 pub const MAX_SCAN_FILES: usize = 20_000;
+/// Most folders visited in one scan.
+pub const MAX_SCAN_FOLDERS: usize = 50_000;
+/// Most entries read in one folder.
+pub const MAX_SCAN_ENTRIES_PER_FOLDER: usize = 20_000;
+/// Most files a browser «Aggiungi file» accepts at once.
+pub const MAX_BROWSER_PICK_FILES: usize = 500;
+/// Most bytes a browser «Aggiungi file» accepts at once.
+pub const MAX_BROWSER_PICK_BYTES: u64 = 512 * 1024 * 1024;
+/// Most bytes kept in the browser's design byte cache.
+pub const MAX_BROWSER_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Most designs kept in the browser's design byte cache.
+pub const MAX_BROWSER_CACHE_ENTRIES: usize = 64;
+
+/// Whether a selection of `len` more bytes still fits the browser pick budget.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn pick_budget_allows(count: usize, total: u64, len: u64) -> bool {
+    count < MAX_BROWSER_PICK_FILES
+        && len <= MAX_DESIGN_BYTES
+        && total
+            .checked_add(len)
+            .is_some_and(|next| next <= MAX_BROWSER_PICK_BYTES)
+}
+
+/// A byte-bounded LRU cache for the browser copies of the designs.
+#[cfg(any(target_arch = "wasm32", test))]
+struct ByteCache {
+    max_bytes: usize,
+    max_entries: usize,
+    total: usize,
+    entries: HashMap<String, Arc<[u8]>>,
+    order: VecDeque<String>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl ByteCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            max_bytes,
+            max_entries,
+            total: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn get(&mut self, id: &str) -> Option<Vec<u8>> {
+        let bytes = self.entries.get(id)?.clone();
+        self.order.retain(|key| key != id);
+        self.order.push_back(id.to_owned());
+        Some(bytes.to_vec())
+    }
+
+    fn insert(&mut self, id: String, bytes: Arc<[u8]>) {
+        self.remove(&id);
+        if bytes.len() > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.total.saturating_add(bytes.len()) > self.max_bytes
+                || self.entries.len() >= self.max_entries)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.total = self.total.saturating_sub(old.len());
+            }
+        }
+        self.total = self.total.saturating_add(bytes.len());
+        self.entries.insert(id.clone(), bytes);
+        self.order.push_back(id);
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        let removed = self.entries.remove(id);
+        if let Some(old) = &removed {
+            self.total = self.total.saturating_sub(old.len());
+            self.order.retain(|key| key != id);
+        }
+        removed.is_some()
+    }
+}
 
 /// Why the Library could not change.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,19 +200,58 @@ const INDEX_NAMES: Names = Names {
     max_bytes: design::MAX_INDEX_BYTES,
 };
 
+#[cfg(any(target_arch = "wasm32", test))]
+type PendingAdded = Vec<(String, Arc<[u8]>, Option<Thumbnail>)>;
+
+/// Whether the browser index can be written now (security review 1, M2):
+/// only after the initial load answered, and not while another save runs.
+#[cfg(any(target_arch = "wasm32", test))]
+fn web_can_save(loaded: bool, unreadable: bool, saving: bool, has_work: bool) -> bool {
+    loaded && !unreadable && !saving && has_work
+}
+
+/// Joins the designs chosen while the initial load was still running after
+/// the loaded ones, dropping a pending choice whose id is already taken.
+#[cfg(any(target_arch = "wasm32", test))]
+fn merge_pending_designs(
+    mut loaded: Vec<DesignEntry>,
+    current: Vec<DesignEntry>,
+    pending_ids: &HashSet<String>,
+    pending_added: &mut PendingAdded,
+) -> Vec<DesignEntry> {
+    let pending: Vec<DesignEntry> = current
+        .into_iter()
+        .filter(|entry| pending_ids.contains(&entry.id))
+        .collect();
+    for entry in pending {
+        if loaded.iter().any(|existing| existing.id == entry.id) {
+            pending_added.retain(|(id, _, _)| id != &entry.id);
+        } else {
+            loaded.push(entry);
+        }
+    }
+    loaded
+}
+
 #[cfg(target_arch = "wasm32")]
 struct WebState {
     tx: Sender<browser::BrowserEvent>,
     rx: Receiver<browser::BrowserEvent>,
     waker: browser::Waker,
     load_requested: bool,
+    loaded: bool,
     requested_bytes: HashSet<String>,
-    bytes: HashMap<String, Vec<u8>>,
+    requested_thumbs: RefCell<HashSet<String>>,
+    bytes: RefCell<ByteCache>,
     picked_rx: Option<Receiver<browser::PickedDesign>>,
     next_id: u64,
-    thumbs: HashMap<String, Thumbnail>,
+    thumbs: RefCell<HashMap<String, Option<Thumbnail>>>,
     saving: bool,
     unreadable: bool,
+    pending_added: PendingAdded,
+    pending_removed: Vec<String>,
+    inflight: Option<(PendingAdded, Vec<String>)>,
+    meta_dirty: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -127,7 +259,8 @@ impl std::fmt::Debug for WebState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebState")
             .field("load_requested", &self.load_requested)
-            .field("bytes", &self.bytes.len())
+            .field("loaded", &self.loaded)
+            .field("bytes", &self.bytes.borrow().entries.len())
             .field("saving", &self.saving)
             .finish_non_exhaustive()
     }
@@ -142,13 +275,22 @@ impl Default for WebState {
             rx,
             waker: browser::Waker::default(),
             load_requested: false,
+            loaded: false,
             requested_bytes: HashSet::new(),
-            bytes: HashMap::new(),
+            requested_thumbs: RefCell::new(HashSet::new()),
+            bytes: RefCell::new(ByteCache::new(
+                MAX_BROWSER_CACHE_BYTES,
+                MAX_BROWSER_CACHE_ENTRIES,
+            )),
             picked_rx: None,
             next_id: 1,
-            thumbs: HashMap::new(),
+            thumbs: RefCell::new(HashMap::new()),
             saving: false,
             unreadable: false,
+            pending_added: Vec::new(),
+            pending_removed: Vec::new(),
+            inflight: None,
+            meta_dirty: false,
         }
     }
 }
@@ -165,6 +307,9 @@ pub struct Library {
     designs: Vec<DesignEntry>,
     designs_kept: Vec<Value>,
     designs_extra: Map<String, Value>,
+    thumb_cache: RefCell<HashMap<String, Option<Thumbnail>>>,
+    machines_hoops: Vec<(f64, f64)>,
+    machines_signature: String,
     #[cfg(not(target_arch = "wasm32"))]
     designs_unreadable: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -213,6 +358,9 @@ impl Library {
             designs: Vec::new(),
             designs_kept: Vec::new(),
             designs_extra: Map::new(),
+            thumb_cache: RefCell::new(HashMap::new()),
+            machines_hoops: Vec::new(),
+            machines_signature: String::new(),
             #[cfg(not(target_arch = "wasm32"))]
             designs_unreadable: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -254,7 +402,8 @@ impl Library {
     #[must_use]
     pub fn in_folder(data_folder: &Path, folders: &[String]) -> Self {
         let lib_folder = data_folder.join("libreria");
-        let (designs, designs_kept, designs_extra, designs_unreadable) = load_index(&lib_folder);
+        let (designs, designs_kept, designs_extra, designs_unreadable) =
+            load_index(&lib_folder, folders);
         let mut library = Self {
             revision: 0,
             catalogs_revision: 0,
@@ -265,6 +414,9 @@ impl Library {
             designs,
             designs_kept,
             designs_extra,
+            thumb_cache: RefCell::new(HashMap::new()),
+            machines_hoops: Vec::new(),
+            machines_signature: String::new(),
             designs_unreadable,
             scan: None,
             scan_counters: scan::Counters::default(),
@@ -708,19 +860,113 @@ impl Library {
         self.designs.iter().find(|entry| entry.id == id)
     }
 
-    /// The bytes of a design (desktop reads the user's file; the browser
-    /// answers from the copies already read).
-    #[must_use]
-    pub fn design_bytes(&self, id: &str) -> Option<Vec<u8>> {
-        let entry = self.design(id)?;
+    /// Tells the Library the hoops of the user's machines: the scan computes
+    /// «entra nelle mie macchine» from the design measurements, off the
+    /// interface thread, and saves it in the index (security review 1, m6).
+    pub fn set_machines(&mut self, machines: &[crate::machines::MachineProfile]) {
+        let signature = machines_signature(machines);
+        if signature == self.machines_signature {
+            return;
+        }
+        self.machines_signature = signature;
+        self.machines_hoops = machines
+            .iter()
+            .flat_map(|machine| {
+                machine
+                    .hoops
+                    .iter()
+                    .map(|hoop| (hoop.width_mm, hoop.height_mm))
+            })
+            .collect();
+        let hoops = self.machines_hoops.clone();
+        for entry in &mut self.designs {
+            entry.fits_machines = design::fits_any_hoop(entry.size_mm, &hoops);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let path = entry.path.as_deref().unwrap_or(&entry.id);
-            read_bounded(Path::new(path))
+            if self.folders.is_empty() {
+                self.save_index();
+                self.designs_changed();
+            } else if self.scan.is_some() {
+                self.rescan_after = true;
+            } else {
+                self.start_scan();
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.web.bytes.get(&entry.id).cloned()
+            self.designs_changed();
+            self.web.meta_dirty = true;
+            self.flush_web();
+        }
+    }
+
+    /// The verified path of a desktop design: `path` must equal `id` and
+    /// stay below one of the configured folders (security review 1, m4).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn design_path(&self, id: &str) -> Option<PathBuf> {
+        let entry = self.design(id)?;
+        let path = entry.path.as_deref()?;
+        if path != id || path != entry.id || !design::path_under_folders(path, &self.folders) {
+            return None;
+        }
+        Some(PathBuf::from(path))
+    }
+
+    /// The bytes of a design (desktop reads the user's file; the browser
+    /// answers from the copies already read, keeping the cache bounded).
+    #[must_use]
+    pub fn design_bytes(&self, id: &str) -> Option<Vec<u8>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self.design_path(id)?;
+            fs::read_regular_bounded(&path, MAX_DESIGN_BYTES)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let entry = self.design(id)?;
+            self.web.bytes.borrow_mut().get(&entry.id)
+        }
+    }
+
+    /// The preview of a design, read from its file on first view or taken
+    /// from the scan (security review 1, m5).
+    #[must_use]
+    pub fn design_thumbnail(&self, id: &str) -> Option<Thumbnail> {
+        let entry = self.design(id)?;
+        if let Some(thumb) = &entry.thumbnail {
+            return Some(thumb.clone());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            {
+                let cache = self.thumb_cache.borrow();
+                if let Some(cached) = cache.get(id) {
+                    return cached.clone();
+                }
+            }
+            let loaded = self.lib_folder.as_ref().and_then(|lib| {
+                let path = lib.join("thumbs").join(design::thumb_file_name(id));
+                design::read_thumb_file(&path)
+            });
+            self.thumb_cache
+                .borrow_mut()
+                .insert(id.to_owned(), loaded.clone());
+            loaded
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            {
+                let cache = self.web.thumbs.borrow();
+                if let Some(cached) = cache.get(id) {
+                    return cached.clone();
+                }
+            }
+            if self.web.requested_thumbs.borrow_mut().insert(id.to_owned()) {
+                browser::read_thumb(id.to_owned(), self.web.tx.clone(), self.web.waker.clone());
+            }
+            None
         }
     }
 
@@ -733,7 +979,9 @@ impl Library {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            if self.web.bytes.contains_key(id) || !self.web.requested_bytes.insert(id.to_owned()) {
+            if self.web.bytes.borrow().contains(id)
+                || !self.web.requested_bytes.insert(id.to_owned())
+            {
                 return;
             }
             self.web.waker.set(ctx);
@@ -779,6 +1027,7 @@ impl Library {
         let entry = self.designs[index].clone();
         let _ = &entry;
         self.designs.remove(index);
+        self.thumb_cache.borrow_mut().remove(id);
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(lib) = &self.lib_folder {
@@ -790,11 +1039,16 @@ impl Library {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.web.bytes.remove(id);
-            self.web.thumbs.remove(id);
-            self.save_web_index(Vec::new(), vec![id.to_owned()]);
+            self.web.bytes.borrow_mut().remove(id);
+            self.web.thumbs.borrow_mut().remove(id);
+            self.web
+                .pending_added
+                .retain(|(key, _, _)| key.as_str() != id);
+            self.web.pending_removed.push(id.to_owned());
         }
         self.designs_changed();
+        #[cfg(target_arch = "wasm32")]
+        self.flush_web();
         Ok(())
     }
 
@@ -812,9 +1066,13 @@ impl Library {
         let previous = self.designs.clone();
         let folders = self.folders.clone();
         let lib_dir = self.lib_folder.clone();
-        if let Some((rx, counters)) =
-            scan::start(folders, previous, lib_dir, self.scan_waker.clone())
-        {
+        if let Some((rx, counters)) = scan::start(
+            folders,
+            previous,
+            lib_dir,
+            self.machines_hoops.clone(),
+            self.scan_waker.clone(),
+        ) {
             self.scan = Some(ScanJob { rx });
             self.scan_counters = counters;
         }
@@ -824,6 +1082,7 @@ impl Library {
     fn apply_scan(&mut self, outcome: scan::ScanOutcome) {
         self.designs = outcome.entries;
         self.designs_kept.truncate(design::MAX_KEPT);
+        self.thumb_cache.borrow_mut().clear();
         self.save_index();
         self.designs_changed();
     }
@@ -853,39 +1112,46 @@ impl Library {
     #[cfg(target_arch = "wasm32")]
     fn poll_web(&mut self, ctx: &eframe::egui::Context) {
         self.web.waker.set(ctx);
-        if !self.web.load_requested && self.web.picked_rx.is_none() {
-            // The load starts once on the first frame; saving waits for it.
+        if !self.web.load_requested {
             self.web.load_requested = true;
             browser::load(self.web.tx.clone(), self.web.waker.clone());
         }
         let events: Vec<_> = self.web.rx.try_iter().collect();
+        let mut failed_save = false;
         for event in events {
             match event {
-                browser::BrowserEvent::Loaded(result) => match result {
-                    browser::LoadResult::Data(data) => {
-                        self.web.unreadable = false;
-                        self.designs = data.entries;
-                        self.designs_kept = data.kept;
-                        self.designs_extra = data.extra;
-                        for entry in &self.designs {
-                            if let Some(thumb) = &entry.thumbnail {
-                                self.web.thumbs.insert(entry.id.clone(), thumb.clone());
-                            }
-                        }
-                        self.designs_changed();
-                    }
-                    browser::LoadResult::Empty => self.web.unreadable = false,
-                    browser::LoadResult::Failed => self.web.unreadable = true,
-                },
-                browser::BrowserEvent::Saved(_ok) => {
+                browser::BrowserEvent::Loaded(result) => self.finish_web_load(result),
+                browser::BrowserEvent::Saved(ok) => {
                     self.web.saving = false;
+                    let inflight = self.web.inflight.take();
+                    if ok {
+                        self.flush_web();
+                    } else if let Some((added, removed)) = inflight {
+                        let mut merged_added = added;
+                        merged_added.extend(std::mem::take(&mut self.web.pending_added));
+                        self.web.pending_added = merged_added;
+                        let mut merged_removed = removed;
+                        merged_removed.extend(std::mem::take(&mut self.web.pending_removed));
+                        self.web.pending_removed = merged_removed;
+                        failed_save = true;
+                    }
                 }
                 browser::BrowserEvent::Bytes { id, bytes } => {
                     self.web.requested_bytes.remove(&id);
                     if let Some(bytes) = bytes {
-                        self.web.bytes.insert(id, bytes);
+                        self.web.bytes.borrow_mut().insert(id, Arc::from(bytes));
                         self.designs_changed();
                     }
+                }
+                browser::BrowserEvent::Thumb { id, thumb } => {
+                    self.web
+                        .thumbs
+                        .borrow_mut()
+                        .insert(id.clone(), thumb.clone());
+                    if let Some(entry) = self.designs.iter_mut().find(|entry| entry.id == id) {
+                        entry.thumbnail = thumb;
+                    }
+                    self.designs_changed();
                 }
             }
         }
@@ -902,13 +1168,22 @@ impl Library {
                 }
             }
         }
-        let mut added = Vec::new();
+        let mut added_any = false;
         for item in picked {
             let Some(bytes) = item.bytes else {
                 continue;
             };
-            let id = format!("b-{}", self.web.next_id);
-            self.web.next_id = self.web.next_id.saturating_add(1);
+            let bytes: Arc<[u8]> = Arc::from(bytes);
+            let mut id = String::new();
+            for _ in 0..16 {
+                id = design::unique_browser_id(&bytes, web_now_ms(), self.web.next_id);
+                self.web.next_id = self.web.next_id.saturating_add(1);
+                if !self.designs.iter().any(|entry| entry.id == id)
+                    && !self.web.pending_added.iter().any(|(key, _, _)| key == &id)
+                {
+                    break;
+                }
+            }
             let Some(mut entry) = design::entry_from_bytes(
                 &id,
                 &item.name,
@@ -921,27 +1196,95 @@ impl Library {
             ) else {
                 continue;
             };
+            entry.fits_machines = design::fits_any_hoop(entry.size_mm, &self.machines_hoops);
             if let Some(thumb) = &entry.thumbnail {
-                self.web.thumbs.insert(id.clone(), thumb.clone());
+                self.web
+                    .thumbs
+                    .borrow_mut()
+                    .insert(id.clone(), Some(thumb.clone()));
             }
-            self.web.bytes.insert(id.clone(), bytes.clone());
-            entry.thumbnail = self.web.thumbs.get(&id).cloned();
-            added.push((id, bytes, entry.thumbnail.clone()));
+            self.web
+                .bytes
+                .borrow_mut()
+                .insert(id.clone(), Arc::clone(&bytes));
+            self.web
+                .pending_added
+                .push((id, bytes, entry.thumbnail.clone()));
             self.designs.push(entry);
+            added_any = true;
         }
-        if !added.is_empty() {
+        if added_any {
             self.designs_changed();
-            self.save_web_index(added, Vec::new());
+        }
+        if !failed_save {
+            self.flush_web();
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn save_web_index(
-        &mut self,
-        added: Vec<(String, Vec<u8>, Option<Thumbnail>)>,
-        removed: Vec<String>,
-    ) {
-        if self.web.unreadable {
+    fn finish_web_load(&mut self, result: browser::LoadResult) {
+        self.web.loaded = true;
+        match result {
+            browser::LoadResult::Data(data) => {
+                self.web.unreadable = false;
+                let pending_ids: HashSet<String> = self
+                    .web
+                    .pending_added
+                    .iter()
+                    .map(|(id, _, _)| id.clone())
+                    .collect();
+                let current = std::mem::take(&mut self.designs);
+                self.web.next_id = self
+                    .web
+                    .next_id
+                    .max(design::max_legacy_id(&data.entries, &data.kept).saturating_add(1));
+                self.designs = merge_pending_designs(
+                    data.entries,
+                    current,
+                    &pending_ids,
+                    &mut self.web.pending_added,
+                );
+                self.designs_kept = data.kept;
+                self.designs_extra = data.extra;
+                let hoops = self.machines_hoops.clone();
+                let mut fits_changed = false;
+                for entry in &mut self.designs {
+                    let fits = design::fits_any_hoop(entry.size_mm, &hoops);
+                    if entry.fits_machines != fits {
+                        entry.fits_machines = fits;
+                        fits_changed = true;
+                    }
+                }
+                if fits_changed {
+                    self.web.meta_dirty = true;
+                }
+                self.designs_changed();
+            }
+            browser::LoadResult::Empty => {
+                self.web.unreadable = false;
+                self.web.next_id = self.web.next_id.max(
+                    design::max_legacy_id(&self.designs, &self.designs_kept).saturating_add(1),
+                );
+            }
+            browser::LoadResult::Failed => {
+                self.web.unreadable = true;
+                return;
+            }
+        }
+        self.flush_web();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn flush_web(&mut self) {
+        let has_work = !self.web.pending_added.is_empty()
+            || !self.web.pending_removed.is_empty()
+            || self.web.meta_dirty;
+        if !web_can_save(
+            self.web.loaded,
+            self.web.unreadable,
+            self.web.saving,
+            has_work,
+        ) {
             return;
         }
         let Some(text) = design::encode_index(
@@ -952,7 +1295,11 @@ impl Library {
         ) else {
             return;
         };
+        let added = std::mem::take(&mut self.web.pending_added);
+        let removed = std::mem::take(&mut self.web.pending_removed);
+        self.web.meta_dirty = false;
         self.web.saving = true;
+        self.web.inflight = Some((added.clone(), removed.clone()));
         browser::save(
             text,
             added,
@@ -963,25 +1310,47 @@ impl Library {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn web_now_ms() -> f64 {
+    js_sys::Date::now()
+}
+
+fn machines_signature(machines: &[crate::machines::MachineProfile]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for machine in machines {
+        for hoop in &machine.hoops {
+            let _ = writeln!(
+                out,
+                "{:016x}x{:016x};",
+                hoop.width_mm.to_bits(),
+                hoop.height_mm.to_bits()
+            );
+        }
+        out.push('|');
+    }
+    out
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-fn load_index(lib_folder: &Path) -> (Vec<DesignEntry>, Vec<Value>, Map<String, Value>, bool) {
+fn load_index(
+    lib_folder: &Path,
+    folders: &[String],
+) -> (Vec<DesignEntry>, Vec<Value>, Map<String, Value>, bool) {
     let place = Place::Folder(lib_folder.to_path_buf());
     match place.read(INDEX_NAMES) {
         Content::Nothing => (Vec::new(), Vec::new(), Map::new(), false),
-        Content::Text(text) => {
-            let thumbs = lib_folder.join("thumbs");
-            match design::decode_index(&text, Some(&thumbs)) {
-                Some(IndexData {
-                    entries,
-                    kept,
-                    extra,
-                }) => (entries, kept, extra, false),
-                None => {
-                    let unreadable = !place.set_aside(INDEX_NAMES);
-                    (Vec::new(), Vec::new(), Map::new(), unreadable)
-                }
+        Content::Text(text) => match design::decode_index(&text, Some(folders)) {
+            Some(IndexData {
+                entries,
+                kept,
+                extra,
+            }) => (entries, kept, extra, false),
+            None => {
+                let unreadable = !place.set_aside(INDEX_NAMES);
+                (Vec::new(), Vec::new(), Map::new(), unreadable)
             }
-        }
+        },
         Content::Unreadable => {
             let unreadable = !place.set_aside(INDEX_NAMES);
             (Vec::new(), Vec::new(), Map::new(), unreadable)
@@ -990,24 +1359,10 @@ fn load_index(lib_folder: &Path) -> (Vec<DesignEntry>, Vec<Value>, Map<String, V
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_bounded(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_DESIGN_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_DESIGN_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    ((bytes.len() as u64) <= MAX_DESIGN_BYTES).then_some(bytes)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn read_import_file(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = fs::open_regular_nofollow(path)?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
+    if fs::metadata_skipped(&metadata) || !metadata.is_file() {
         return None;
     }
     if metadata.len() > MAX_USER_FILE_BYTES as u64 {

@@ -54,6 +54,13 @@ pub(super) enum BrowserEvent {
         /// Its bytes, or `None` when missing or not readable.
         bytes: Option<Vec<u8>>,
     },
+    /// The preview of a design, read on first view.
+    Thumb {
+        /// The design asked for.
+        id: String,
+        /// Its preview, or `None` when missing or unreadable.
+        thumb: Option<Thumbnail>,
+    },
 }
 
 /// Asks for a frame when an answer arrives.
@@ -95,7 +102,7 @@ pub(super) fn load(tx: Sender<BrowserEvent>, waker: Waker) {
 /// Saves the index text and the operations on the copies, all or nothing.
 pub(super) fn save(
     text: String,
-    added: Vec<(String, Vec<u8>, Option<Thumbnail>)>,
+    added: Vec<(String, Arc<[u8]>, Option<Thumbnail>)>,
     removed: Vec<String>,
     tx: Sender<BrowserEvent>,
     waker: Waker,
@@ -116,7 +123,18 @@ pub(super) fn read_bytes(id: String, tx: Sender<BrowserEvent>, waker: Waker) {
     });
 }
 
-/// Opens the file picker for designs and sends each readable file.
+/// Reads the preview of the design `id` on first view.
+pub(super) fn read_thumb(id: String, tx: Sender<BrowserEvent>, waker: Waker) {
+    spawn_local(async move {
+        let thumb = read_design_thumb(&id).await.ok().flatten();
+        let _ = tx.send(BrowserEvent::Thumb { id, thumb });
+        waker.wake();
+    });
+}
+
+/// Opens the file picker for designs and sends each readable file, within
+/// [`super::MAX_BROWSER_PICK_FILES`] files and
+/// [`super::MAX_BROWSER_PICK_BYTES`] bytes.
 pub(super) fn pick_designs(tx: Sender<PickedDesign>, waker: Waker) {
     spawn_local(async move {
         let mut extensions: Vec<&'static str> = std::iter::once("ric")
@@ -130,15 +148,35 @@ pub(super) fn pick_designs(tx: Sender<PickedDesign>, waker: Waker) {
         let Some(handles) = picked else {
             return;
         };
+        let mut count = 0usize;
+        let mut total = 0u64;
         for handle in handles {
+            if count >= super::MAX_BROWSER_PICK_FILES || total >= super::MAX_BROWSER_PICK_BYTES {
+                break;
+            }
             let name = handle.file_name();
-            let bytes = if handle.inner().size() > MAX_DESIGN_BYTES as f64 {
-                None
-            } else {
-                let bytes = handle.read().await;
-                (bytes.len() as u64 <= MAX_DESIGN_BYTES).then_some(bytes)
-            };
-            let _ = tx.send(PickedDesign { name, bytes });
+            let declared = handle.inner().size();
+            if !declared.is_finite() || declared < 0.0 {
+                continue;
+            }
+            if declared > MAX_DESIGN_BYTES as f64 {
+                continue;
+            }
+            let declared = declared as u64;
+            if !super::pick_budget_allows(count, total, declared) {
+                break;
+            }
+            let bytes = handle.read().await;
+            let len = bytes.len() as u64;
+            if !super::pick_budget_allows(count, total, len) {
+                continue;
+            }
+            count += 1;
+            total = total.saturating_add(len);
+            let _ = tx.send(PickedDesign {
+                name,
+                bytes: Some(bytes),
+            });
             waker.wake();
         }
     });
@@ -270,15 +308,11 @@ async fn load_in(transaction: &IdbTransaction) -> Result<LoadResult, JsValue> {
         committed(transaction).await?;
         return Ok(LoadResult::Empty);
     };
-    let Some(mut data) = design::decode_index(&text, None) else {
+    let Some(data) = design::decode_index(&text, None) else {
         put_aside(&meta, &value).await?;
         committed(transaction).await?;
         return Ok(LoadResult::Empty);
     };
-    let thumbs = transaction.object_store(THUMBS)?;
-    for entry in &mut data.entries {
-        entry.thumbnail = read_thumb(&thumbs, &entry.id).await.ok().flatten();
-    }
     Ok(LoadResult::Data(data))
 }
 
@@ -293,9 +327,8 @@ fn value_bytes(value: &JsValue, cap: usize) -> Option<Vec<u8>> {
     Some(bytes.to_vec())
 }
 
-async fn read_thumb(store: &IdbObjectStore, id: &str) -> Result<Option<Thumbnail>, JsValue> {
-    let value = finished(&store.get(&id.into())?).await?;
-    let Some(bytes) = value_bytes(&value, 128 * 128 * 4) else {
+async fn read_thumb_value(value: &JsValue) -> Result<Option<Thumbnail>, JsValue> {
+    let Some(bytes) = value_bytes(value, 128 * 128 * 4) else {
         return Ok(None);
     };
     if bytes.len() % 4 != 0 {
@@ -315,35 +348,50 @@ async fn read_thumb(store: &IdbObjectStore, id: &str) -> Result<Option<Thumbnail
 
 async fn write_all(
     text: &str,
-    added: Vec<(String, Vec<u8>, Option<Thumbnail>)>,
+    added: Vec<(String, Arc<[u8]>, Option<Thumbnail>)>,
     removed: &[String],
 ) -> Result<(), JsValue> {
     let database = open().await?;
-    let result = async {
-        let transaction = writing(&database)?;
-        let meta = transaction.object_store(META)?;
-        let files = transaction.object_store(FILES)?;
-        let thumbs = transaction.object_store(THUMBS)?;
-        for id in removed {
-            files.delete(&id.as_str().into())?;
-            thumbs.delete(&id.as_str().into())?;
-        }
-        for (id, bytes, thumb) in added {
-            let value = js_sys::Object::new();
-            Reflect::set(&value, &BYTES.into(), &Uint8Array::from(&bytes[..]))?;
-            files.put_with_key(&value, &id.as_str().into())?;
-            if let Some(thumb) = thumb {
-                let value = js_sys::Object::new();
-                Reflect::set(&value, &BYTES.into(), &Uint8Array::from(&thumb.rgba[..]))?;
-                thumbs.put_with_key(&value, &id.as_str().into())?;
+    let result = match writing(&database) {
+        Ok(transaction) => {
+            let result = write_in(&transaction, text, added, removed).await;
+            if result.is_err() {
+                let _ = transaction.abort();
             }
+            result
         }
-        meta.put_with_key(&JsValue::from_str(text), &INDEX_KEY.into())?;
-        committed(&transaction).await
-    }
-    .await;
+        Err(error) => Err(error),
+    };
     database.close();
     result
+}
+
+async fn write_in(
+    transaction: &IdbTransaction,
+    text: &str,
+    added: Vec<(String, Arc<[u8]>, Option<Thumbnail>)>,
+    removed: &[String],
+) -> Result<(), JsValue> {
+    let meta = transaction.object_store(META)?;
+    let files = transaction.object_store(FILES)?;
+    let thumbs = transaction.object_store(THUMBS)?;
+    for id in removed {
+        files.delete(&id.as_str().into())?;
+        thumbs.delete(&id.as_str().into())?;
+    }
+    for (id, bytes, thumb) in added {
+        let key = JsValue::from_str(&id);
+        let value = js_sys::Object::new();
+        Reflect::set(&value, &BYTES.into(), &Uint8Array::from(&bytes[..]))?;
+        files.add_with_key(&value, &key)?;
+        if let Some(thumb) = thumb {
+            let value = js_sys::Object::new();
+            Reflect::set(&value, &BYTES.into(), &Uint8Array::from(&thumb.rgba[..]))?;
+            thumbs.add_with_key(&value, &key)?;
+        }
+    }
+    meta.put_with_key(&JsValue::from_str(text), &INDEX_KEY.into())?;
+    committed(transaction).await
 }
 
 async fn read_design_bytes(id: &str) -> Result<Option<Vec<u8>>, JsValue> {
@@ -352,6 +400,18 @@ async fn read_design_bytes(id: &str) -> Result<Option<Vec<u8>>, JsValue> {
         let store = reading(&database, FILES)?;
         let value = finished(&store.get(&id.into())?).await?;
         Ok(value_bytes(&value, MAX_DESIGN_BYTES as usize))
+    }
+    .await;
+    database.close();
+    result
+}
+
+async fn read_design_thumb(id: &str) -> Result<Option<Thumbnail>, JsValue> {
+    let database = open().await?;
+    let result = async {
+        let store = reading(&database, THUMBS)?;
+        let value = finished(&store.get(&id.into())?).await?;
+        read_thumb_value(&value).await
     }
     .await;
     database.close();
