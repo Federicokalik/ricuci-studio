@@ -180,6 +180,68 @@ fn versions_are_named_and_renamed_from_the_page() {
             .all(|v| v.meta.name.as_deref() != Some("Approvata"))
     );
     assert!(harness.query_all_by_label_contains("Bozza cliente").count() >= 1);
+    let bozza_seq = harness
+        .state()
+        .versions
+        .list(&id)
+        .into_iter()
+        .find(|v| v.meta.name.as_deref() == Some("Bozza cliente"))
+        .unwrap()
+        .meta
+        .seq;
+    // An empty rename field takes the name away.
+    fill(&mut harness, tr("history.rename_field"), "");
+    click(&mut harness, tr("history.rename"));
+    assert!(
+        harness
+            .state()
+            .versions
+            .list(&id)
+            .iter()
+            .any(|v| v.meta.seq == bozza_seq && v.meta.name.is_none())
+    );
+}
+
+#[test]
+fn a_full_named_cap_is_explained_when_naming() {
+    let mut harness = harness();
+    add_rect(&mut harness, "Primo", -40.0, RED);
+    harness.state_mut().record_version(None, false).unwrap();
+    let id = harness.state().document_id().unwrap().to_owned();
+    let now = ricuci_app::files::now_unix_seconds();
+    for i in 0..200u64 {
+        harness
+            .state_mut()
+            .versions
+            .record(
+                &id,
+                b"x",
+                Some(&format!("versione {i}")),
+                false,
+                Summary::default(),
+                now - i as i64 * 60,
+            )
+            .unwrap();
+    }
+    open_history(&mut harness);
+    fill(&mut harness, tr("history.name_field"), "Troppo");
+    click(&mut harness, tr("history.save_named"));
+    assert_eq!(
+        harness
+            .state()
+            .versions
+            .list(&id)
+            .iter()
+            .filter(|v| v.meta.name.is_some())
+            .count(),
+        200
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains(tr("history.error_named_limit"))
+            .count()
+            >= 1
+    );
 }
 
 #[test]

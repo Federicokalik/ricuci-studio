@@ -30,12 +30,10 @@ const MAX_BAD: u32 = 9;
 
 /// What reads from the stored index of a document.
 pub(super) enum LoadResult {
-    /// A valid index text and the snapshots found for its versions.
+    /// A valid index text; snapshots are read one at a time when needed.
     Data {
         /// The text of `index.json`.
         text: String,
-        /// The snapshot bytes found, with their version number.
-        snapshots: Vec<(u64, Vec<u8>)>,
     },
     /// No index yet, or one that was not valid and is now put aside.
     Empty,
@@ -51,6 +49,16 @@ pub(super) enum Event {
         doc_id: String,
         /// What was read.
         result: LoadResult,
+    },
+    /// The snapshot of one version was read; `bytes` is `None` when it is
+    /// not there or unreadable.
+    Snapshot {
+        /// Document of the version.
+        doc_id: String,
+        /// Version whose snapshot was asked for.
+        seq: u64,
+        /// The snapshot bytes.
+        bytes: Option<Vec<u8>>,
     },
 }
 
@@ -113,6 +121,17 @@ impl Web {
         spawn_local(async move {
             let result = read_doc(&doc_id).await.unwrap_or(LoadResult::Failed);
             let _ = tx.send(Event::Loaded { doc_id, result });
+            waker.wake();
+        });
+    }
+
+    /// Reads the snapshot of version `seq` of `doc_id`.
+    pub(super) fn request_snapshot(&self, doc_id: String, seq: u64) {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        spawn_local(async move {
+            let bytes = read_snapshot(&doc_id, seq).await.ok().flatten();
+            let _ = tx.send(Event::Snapshot { doc_id, seq, bytes });
             waker.wake();
         });
     }
@@ -235,23 +254,30 @@ async fn read_doc(doc_id: &str) -> Result<LoadResult, JsValue> {
 async fn read_doc_in(transaction: &IdbTransaction, doc_id: &str) -> Result<LoadResult, JsValue> {
     let index_store = transaction.object_store(INDEX_STORE)?;
     let value = finished(&index_store.get(&JsValue::from_str(doc_id))?).await?;
-    let decoded = index_text(&value).and_then(|text| index::decode(&text).map(|d| (text, d)));
-    let Some((text, decoded)) = decoded else {
+    let decoded = index_text(&value).and_then(|text| index::decode(&text).map(|_| text));
+    let Some(text) = decoded else {
         if !is_nothing(&value) {
             put_aside(&index_store, doc_id, &value).await?;
         }
         return Ok(LoadResult::Empty);
     };
-    let snapshots_store = transaction.object_store(SNAPSHOTS_STORE)?;
-    let mut snapshots = Vec::new();
-    for info in &decoded.entries {
-        let key = JsValue::from_str(&snapshot_key(doc_id, info.meta.seq));
-        let value = finished(&snapshots_store.get(&key)?).await?;
-        if let Some(bytes) = snapshot_bytes(&value) {
-            snapshots.push((info.meta.seq, bytes));
-        }
+    Ok(LoadResult::Data { text })
+}
+
+/// Reads the snapshot of one version.
+async fn read_snapshot(doc_id: &str, seq: u64) -> Result<Option<Vec<u8>>, JsValue> {
+    let database = open().await?;
+    let result = async {
+        let store = database
+            .transaction_with_str_and_mode(SNAPSHOTS_STORE, IdbTransactionMode::Readonly)?
+            .object_store(SNAPSHOTS_STORE)?;
+        let key = JsValue::from_str(&snapshot_key(doc_id, seq));
+        let value = finished(&store.get(&key)?).await?;
+        Ok(snapshot_bytes(&value))
     }
-    Ok(LoadResult::Data { text, snapshots })
+    .await;
+    database.close();
+    result
 }
 
 fn snapshot_bytes(value: &JsValue) -> Option<Vec<u8>> {

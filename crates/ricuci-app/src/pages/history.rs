@@ -401,6 +401,8 @@ fn error_text(error: &VersionStoreError) -> String {
         VersionStoreError::BadName => tr("history.error_name").to_owned(),
         VersionStoreError::Write => tr("history.error_write").to_owned(),
         VersionStoreError::BadId => tr("history.error_other").to_owned(),
+        VersionStoreError::Loading => tr("history.error_loading").to_owned(),
+        VersionStoreError::NamedLimit => tr("history.error_named_limit").to_owned(),
     }
 }
 
@@ -537,6 +539,11 @@ fn old_version(
             preview: Arc::new(preview),
         }))
     });
+    // In the browser the snapshot arrives later: wait without remembering
+    // the wait as a result.
+    if matches!(result, Err(VersionStoreError::Loading)) {
+        return result;
+    }
     state
         .old_cache
         .insert(0, (doc_id.to_owned(), seq, result.clone()));
@@ -985,7 +992,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         && !loading
     {
         let result = compare(app, &mut state, id, selected_seq);
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && !matches!(error, VersionStoreError::Loading)
+        {
             let generation = app.editor().generation();
             if state.reported_error != Some((selected_seq, generation)) {
                 app.show_notice(error_text(error), true);
@@ -1182,6 +1191,16 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
                             }
                         }
                     }
+                    (Some(_), Some(Err(VersionStoreError::Loading))) => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr("history.loading"))
+                                    .font(FontId::new(13.0, FontFamily::Proportional))
+                                    .color(palette.ink2),
+                            )
+                            .selectable(false),
+                        );
+                    }
                     (Some(_), Some(Err(error))) => {
                         ui.add(
                             egui::Label::new(
@@ -1283,7 +1302,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
                 .inner_margin(Margin::symmetric(12, 12)),
         )
         .show(ui, |ui| {
-            if loading && comparison.is_none() {
+            let waiting = matches!(&comparison, Some(Err(VersionStoreError::Loading)));
+            if waiting || (loading && comparison.is_none()) {
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         RichText::new(tr("history.loading"))
@@ -1398,13 +1418,15 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         Some(Action::Rename) => {
             let name = state.rename_draft.trim().to_owned();
             if let (Some(id), Some(seq)) = (doc_id.as_deref(), state.selected) {
-                if name.is_empty() {
-                    app.show_notice(tr("history.error_name").to_owned(), true);
+                let result = if name.is_empty() {
+                    // An empty field takes the name away, freeing a cap.
+                    app.versions.rename(id, seq, None)
                 } else {
-                    match app.versions.rename(id, seq, Some(&name)) {
-                        Ok(()) => state.rename_draft.clear(),
-                        Err(error) => app.show_notice(error_text(&error), true),
-                    }
+                    app.versions.rename(id, seq, Some(&name))
+                };
+                match result {
+                    Ok(()) => state.rename_draft.clear(),
+                    Err(error) => app.show_notice(error_text(&error), true),
                 }
             }
         }
