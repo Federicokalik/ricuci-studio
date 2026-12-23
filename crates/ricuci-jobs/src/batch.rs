@@ -70,6 +70,7 @@ wire_enum!(open Note {
     5 => NoColors { target },
     6 => Warning { target, code },
     7 => Write { target, error },
+    8 => OwnedSkipped { owned },
 });
 wire_enum!(open ReadError {
     0 => NotReadable(format),

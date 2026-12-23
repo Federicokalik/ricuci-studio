@@ -913,6 +913,11 @@ pub fn file_name_of_path(path: &std::path::Path) -> String {
 pub fn read_path(path: &std::path::Path) -> Result<Vec<u8>, FileError> {
     use std::io::Read as _;
 
+    // A FIFO or a device would block the open itself: only regular files
+    // are opened (review P9). The handle is checked again after the open.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(FileError::DiskRead);
+    }
     let file = std::fs::File::open(path).map_err(|_| FileError::DiskRead)?;
     let metadata = file.metadata().map_err(|_| FileError::DiskRead)?;
     if !metadata.is_file() {

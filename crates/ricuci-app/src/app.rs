@@ -1625,6 +1625,11 @@ impl RicuciApp {
 
     /// Hands the first dropped file to the file service.
     fn poll_dropped(&mut self, ctx: &egui::Context) {
+        // The pages that take dropped files read them themselves (Converti):
+        // only the editor and the Home open the first one (review P9).
+        if !matches!(self.page, Page::Editor | Page::Home) {
+            return;
+        }
         let dropped = ctx.input(|i| i.raw.dropped_files.first().cloned());
         if let Some(file) = dropped {
             self.files.dropped(ctx, file);

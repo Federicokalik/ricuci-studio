@@ -20,6 +20,14 @@ use crate::{Format, Hoop, MachineDesign, ReadError, WarningCode, WriteError};
 /// Smallest scale of «adatta al telaio», percent (ADR 0027, point 3).
 pub const MIN_FIT_PERCENT: u8 = 80;
 
+/// Most owned threads the colour replacement considers; with more, the
+/// colours of the file stay ([`Note::OwnedSkipped`]).
+pub const MAX_OWNED_THREADS: usize = 1000;
+
+/// Most colour comparisons (distinct colours × owned threads) of one
+/// replacement; beyond, the colours of the file stay.
+pub const MAX_COLOR_WORK: usize = 2_000_000;
+
 /// Where a file goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -133,6 +141,12 @@ pub enum Note {
         /// What.
         code: WarningCode,
     },
+    /// Too many owned threads or colours to compare: the colours of the
+    /// file stay for every target.
+    OwnedSkipped {
+        /// Owned threads given.
+        owned: usize,
+    },
     /// The writer of `target` refused the design.
     Write {
         /// Index of the target.
@@ -226,6 +240,12 @@ pub fn convert_design(
     };
     let mut changed = false;
     let mut too_large = false;
+    // The replacement does not depend on the target: once per design, one
+    // comparison per distinct colour (review P9).
+    let replacement = options
+        .owned_threads
+        .as_deref()
+        .and_then(|owned| owned_replacement(&design.threads, owned, &mut report.notes));
     for (index, target) in targets.iter().enumerate() {
         let format = target.format();
         let mut current = design.clone();
@@ -280,15 +300,14 @@ pub fn convert_design(
                 continue;
             }
         }
-        if let Some(owned) = &options.owned_threads {
+        if let Some(map) = &replacement {
             let mut count = 0;
             for thread in &mut current.threads {
-                if let Some((nearest, _)) = ricuci_threads::nearest(thread.rgb, owned) {
-                    let rgb = owned[nearest];
-                    if rgb != thread.rgb {
-                        *thread = crate::Thread::rgb(rgb);
-                        count += 1;
-                    }
+                if let Some(&rgb) = map.get(&thread.rgb)
+                    && rgb != thread.rgb
+                {
+                    *thread = crate::Thread::rgb(rgb);
+                    count += 1;
                 }
             }
             if count > 0 {
@@ -344,6 +363,42 @@ pub fn convert_design(
         Outcome::PartlySkipped
     };
     report
+}
+
+/// The owned thread nearest to each distinct colour of `threads`, or
+/// `None` with [`Note::OwnedSkipped`] when the work is beyond the limits.
+fn owned_replacement(
+    threads: &[crate::Thread],
+    owned: &[u32],
+    notes: &mut Vec<Note>,
+) -> Option<std::collections::BTreeMap<u32, u32>> {
+    if owned.is_empty() {
+        return None;
+    }
+    let distinct: std::collections::BTreeSet<u32> = threads.iter().map(|t| t.rgb).collect();
+    if owned.len() > MAX_OWNED_THREADS
+        || distinct.len().saturating_mul(owned.len()) > MAX_COLOR_WORK
+    {
+        notes.push(Note::OwnedSkipped { owned: owned.len() });
+        return None;
+    }
+    let labs: Vec<ricuci_threads::Lab> =
+        owned.iter().map(|&rgb| ricuci_threads::lab(rgb)).collect();
+    let mut map = std::collections::BTreeMap::new();
+    for rgb in distinct {
+        let target = ricuci_threads::lab(rgb);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, lab) in labs.iter().enumerate() {
+            let d = ricuci_threads::delta_e(target, *lab);
+            if best.is_none_or(|(_, b)| d < b) {
+                best = Some((i, d));
+            }
+        }
+        if let Some((i, _)) = best {
+            map.insert(rgb, owned[i]);
+        }
+    }
+    Some(map)
 }
 
 /// The compatibility used by [`convert`] for a machine target, exposed for

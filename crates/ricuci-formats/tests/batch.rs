@@ -232,3 +232,51 @@ fn turned_hoop_owned_colours_and_no_colors() {
     assert!(report.notes.contains(&Note::NoColors { target: 1 }));
     assert_eq!(report.outcome, Outcome::Changed);
 }
+
+#[test]
+fn too_many_owned_threads_keep_the_colours_of_the_file() {
+    use ricuci_formats::batch::{MAX_OWNED_THREADS, convert_design};
+    let design = outline(40, 40);
+    let owned: Vec<u32> = (0..=MAX_OWNED_THREADS as u32).map(|i| i * 16).collect();
+    let options = Options {
+        owned_threads: Some(owned.clone()),
+        ..Options::default()
+    };
+    let targets = [Target::Format(Format::Pes), Target::Format(Format::Jef)];
+    let report = convert_design(&design, Some(Format::Dst), "a.dst", &targets, &options);
+    let skipped = report
+        .notes
+        .iter()
+        .filter(|n| matches!(n, Note::OwnedSkipped { owned: o } if *o == owned.len()))
+        .count();
+    assert_eq!(
+        skipped, 1,
+        "one note per file, not per target: {:?}",
+        report.notes
+    );
+    assert!(
+        !report
+            .notes
+            .iter()
+            .any(|n| matches!(n, Note::ColorsReplaced { .. }))
+    );
+    assert_eq!(report.outputs.len(), 2);
+}
+
+#[test]
+fn a_few_owned_threads_replace_once_per_colour() {
+    use ricuci_formats::batch::convert_design;
+    let design = outline(40, 40);
+    let options = Options {
+        owned_threads: Some(vec![0x00FF_0000, 0x0000_0000]),
+        ..Options::default()
+    };
+    let targets = [Target::Format(Format::Pes), Target::Format(Format::Jef)];
+    let report = convert_design(&design, Some(Format::Dst), "a.dst", &targets, &options);
+    let replaced = report
+        .notes
+        .iter()
+        .filter(|n| matches!(n, Note::ColorsReplaced { count: 2, .. }))
+        .count();
+    assert_eq!(replaced, 2, "{:?}", report.notes);
+}
