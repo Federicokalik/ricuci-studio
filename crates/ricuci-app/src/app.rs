@@ -662,6 +662,12 @@ impl RicuciApp {
         self.files.save_svg(ctx, file_name, bytes);
     }
 
+    /// Shows `text` at the bottom of the window, as an error when `error`
+    /// (pages of the P8: sent files, PDF to print).
+    pub fn show_notice(&mut self, text: String, error: bool) {
+        self.message = Some(MessageState::new(text, error, Vec::new()));
+    }
+
     fn show_save_native_failed(&mut self, reason: &str) {
         let text = tr_args("message.save_native_failed", &[("reason", reason)]);
         self.message = Some(MessageState::new(text, true, Vec::new()));
@@ -1175,7 +1181,7 @@ impl RicuciApp {
                         let reason = file_error_text(error);
                         self.show_save_native_failed(reason);
                     }
-                    FileFailure::SaveCut { error } => {
+                    FileFailure::SaveCut { error } | FileFailure::SavePdf { error } => {
                         self.show_save_native_failed(file_error_text(error));
                     }
                 },

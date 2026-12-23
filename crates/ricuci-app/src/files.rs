@@ -73,6 +73,74 @@ pub enum FileFailure {
         /// What went wrong.
         error: FileError,
     },
+    /// Writing a PDF sheet failed (P8).
+    SavePdf {
+        /// What went wrong.
+        error: FileError,
+    },
+}
+
+/// Why «Stampa» could not show the PDF (P8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintFailure {
+    /// The PDF could not be written to the temporary folder, or the browser
+    /// refused the new tab.
+    Write,
+    /// No program opened it.
+    NoViewer,
+}
+
+/// Shows a PDF to print (ADR 0024, point 7). Desktop: the file goes to
+/// `<temporary folder>/ricuci-stampa/` and opens in the system viewer
+/// (`explorer`, `open`, `xdg-open`, started without a shell, the path as the
+/// only argument). Browser: a new tab with the PDF.
+///
+/// # Errors
+///
+/// [`PrintFailure`] when the file cannot be written or shown.
+pub fn print_pdf(file_name: &str, bytes: &[u8]) -> Result<(), PrintFailure> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let folder = std::env::temp_dir().join("ricuci-stampa");
+        std::fs::create_dir_all(&folder).map_err(|_| PrintFailure::Write)?;
+        let name = format!("{}.pdf", clean_stem(file_name.trim_end_matches(".pdf")));
+        let path = folder.join(name);
+        write_atomic(&path, bytes).map_err(|_| PrintFailure::Write)?;
+        let viewer = if cfg!(target_os = "windows") {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(viewer)
+            .arg(&path)
+            .spawn()
+            .map(drop)
+            .map_err(|_| PrintFailure::NoViewer)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = file_name;
+        let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+        let options = web_sys::BlobPropertyBag::new();
+        options.set_type("application/pdf");
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+            .map_err(|_| PrintFailure::Write)?;
+        let url =
+            web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| PrintFailure::Write)?;
+        let opened = web_sys::window()
+            .and_then(|w| w.open_with_url_and_target(&url, "_blank").ok())
+            .flatten();
+        // The tab keeps its own copy: the URL is released once it loaded.
+        match opened {
+            Some(_) => Ok(()),
+            None => {
+                let _ = web_sys::Url::revoke_object_url(&url);
+                Err(PrintFailure::NoViewer)
+            }
+        }
+    }
 }
 
 /// What a dialog or a drop did, sent to the application.
@@ -206,6 +274,38 @@ impl Files {
     /// on the desktop, downloads it in the browser. Nothing happens while
     /// another dialog is open.
     pub fn save_svg(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.save_plain(
+            ctx,
+            file_name,
+            bytes,
+            (tr("applique.export_filter"), "svg"),
+            |error| FileFailure::SaveCut { error },
+        );
+    }
+
+    /// Saves a PDF work sheet or placement print (P8, ADR 0024): asks for a
+    /// path on the desktop, downloads it in the browser. Nothing happens
+    /// while another dialog is open.
+    pub fn save_pdf(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.save_plain(
+            ctx,
+            file_name,
+            bytes,
+            (tr("file.pdf_filter"), "pdf"),
+            |error| FileFailure::SavePdf { error },
+        );
+    }
+
+    /// A save with one filter: the dialog on the desktop, a download in the
+    /// browser; `failure` names what failed.
+    fn save_plain(
+        &self,
+        ctx: &egui::Context,
+        file_name: String,
+        bytes: Vec<u8>,
+        filter: (&'static str, &'static str),
+        failure: fn(FileError) -> FileFailure,
+    ) {
         if !self.begin() {
             return;
         }
@@ -215,10 +315,10 @@ impl Files {
             let busy = Arc::clone(&self.busy);
             let parent = self.parent.clone();
             let ctx = ctx.clone();
-            let filter_name = tr("applique.export_filter").to_owned();
+            let (filter_name, extension) = filter;
             std::thread::spawn(move || {
                 let dialog = rfd::FileDialog::new()
-                    .add_filter(filter_name, &["svg"])
+                    .add_filter(filter_name, &[extension])
                     .set_file_name(&file_name);
                 let dialog = match &parent {
                     Some(attach) => attach(dialog),
@@ -231,7 +331,7 @@ impl Files {
                             name: file_name_of_path(&path),
                             warnings: Vec::new(),
                         },
-                        Err(error) => FileEvent::Failed(FileFailure::SaveCut { error }),
+                        Err(error) => FileEvent::Failed(failure(error)),
                     },
                 };
                 busy.store(false, Ordering::Release);
@@ -240,6 +340,7 @@ impl Files {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = filter;
             let event = match download(&file_name, &bytes) {
                 Ok(url) => {
                     if let Some(old) = self.last_url.replace(Some(url)) {
@@ -250,9 +351,7 @@ impl Files {
                         warnings: Vec::new(),
                     }
                 }
-                Err(()) => FileEvent::Failed(FileFailure::SaveCut {
-                    error: FileError::DiskWrite,
-                }),
+                Err(()) => FileEvent::Failed(failure(FileError::DiskWrite)),
             };
             self.busy.store(false, Ordering::Release);
             send(&self.tx, ctx, event);
