@@ -21,9 +21,9 @@ use ricuci_doc::split::{
 };
 use ricuci_doc::{
     AppliqueParams, BlockKind, BlockPoint, BuiltinFont, Command, Contour, ContourRole, Document,
-    FillParams, FontRef, History, MachineOutput, Node, NodeKind, Object, ObjectBody, ObjectId,
-    Placement, RunningParams, SatinFillParams, SatinParams, Shape, StitchCache, StitchSpec,
-    TextLayout, TextObject, TextSpec, TextStitch, Thread, Vec2,
+    FillParams, FontRef, History, MAX_BLOCK_POINTS, MAX_NEXT_ID, MachineOutput, Node, NodeKind,
+    Object, ObjectBody, ObjectId, Placement, RunningParams, SatinFillParams, SatinParams, Shape,
+    StitchCache, StitchSpec, TextLayout, TextObject, TextSpec, TextStitch, Thread, Vec2,
 };
 
 const LEFT_LEAF: &str = "Foglia sinistra";
@@ -472,7 +472,7 @@ fn a_design_that_fits_gives_one_part_without_marks() {
     assert_eq!(plan.parts.len(), 1);
     assert!(plan.layout.cuts.is_empty() && plan.layout.marks.is_empty());
     let part = &plan.parts[0];
-    assert_eq!(part.sources, [(ObjectId(3), Source::Object(ObjectId(3)))]);
+    assert_eq!(part.sources, [(ObjectId(1), Source::Object(ObjectId(3)))]);
     let output = part.document.to_machine(&mut StitchCache::new());
     assert!(
         output
@@ -972,5 +972,242 @@ fn the_division_is_fast() {
     println!("split of the design: {time:?}");
     if !cfg!(debug_assertions) {
         assert!(time < Duration::from_millis(200), "{time:?}");
+    }
+}
+
+// The limits of the security review of the P8.
+
+fn block_of(points: impl IntoIterator<Item = (f64, f64)>) -> Document {
+    doc_of(vec![Object {
+        id: ObjectId(1),
+        name: BLOCK.into(),
+        thread: Some(Thread::rgb(0x002E_4F8F)),
+        body: ObjectBody::StitchBlock {
+            points: points
+                .into_iter()
+                .map(|(x, y)| BlockPoint {
+                    pos: Vec2::new(x, y),
+                    kind: BlockKind::Stitch,
+                })
+                .collect(),
+            color_change_at: None,
+        },
+    }])
+}
+
+/// The block of the review: every stitch crosses all the columns.
+fn wide_zigzag(count: usize) -> Document {
+    block_of((0..count).map(|i| {
+        let x = if i % 2 == 0 { -1900.0 } else { 1900.0 };
+        (x, 80.0 * i as f64 / count as f64)
+    }))
+}
+
+fn small_hoop() -> SplitOptions {
+    SplitOptions {
+        hoop_mm: [100.0, 100.0],
+        ..SplitOptions::default()
+    }
+}
+
+fn records_in(plan: &split::SplitPlan) -> usize {
+    plan.parts
+        .iter()
+        .map(|p| p.document.block_point_count())
+        .sum()
+}
+
+/// The records of a part besides the stitches of its content: the marks, the
+/// ties and the commands of one run.
+const PART_RECORDS: usize = 300;
+
+#[test]
+fn a_stitch_over_many_cells_gives_one_record_for_each() {
+    let count = 16_000;
+    let doc = wide_zigzag(count);
+    let mut plan = None;
+    let time = best(|| plan = Some(split_of(&doc, &small_hoop())));
+    let plan = plan.unwrap();
+    assert_sound("wide zigzag", &plan);
+    let cells = plan.layout.columns;
+    assert_eq!((cells, plan.layout.rows), (43, 1));
+    let records = records_in(&plan);
+    println!("wide zigzag: {time:?}, {records} records");
+    assert!(
+        records <= cells * (count + PART_RECORDS),
+        "{records} records"
+    );
+    if !cfg!(debug_assertions) {
+        assert!(time < Duration::from_millis(200), "{time:?}");
+    }
+}
+
+#[test]
+fn the_largest_block_stays_in_the_limits() {
+    // Over the budget.
+    let doc = wide_zigzag(MAX_BLOCK_POINTS);
+    assert_eq!(
+        split::split(&doc, &mut StitchCache::new(), &small_hoop()),
+        Err(SplitError::TooLarge)
+    );
+    // Whole in one part: just in the limits, and one object more is over.
+    let small = (0..MAX_BLOCK_POINTS).map(|i| ((i % 90) as f64, (i % 70) as f64));
+    let mut doc = block_of(small);
+    let plan = split_of(&doc, &small_hoop());
+    assert_eq!(plan.parts.len(), 1);
+    assert_eq!(records_in(&plan), MAX_BLOCK_POINTS);
+    doc.objects.push(fill_rect(2, (0.0, 0.0), (20.0, 20.0)));
+    doc.next_id = 3;
+    assert_eq!(
+        split::split(&doc, &mut StitchCache::new(), &small_hoop()),
+        Err(SplitError::TooLarge)
+    );
+}
+
+/// Stitches up to 12 mm across the cut lines and along them.
+#[test]
+fn real_stitches_over_many_cells_at_most_double() {
+    let count = 6_000;
+    // Along x over four columns, and up and down on the line at x = 0.
+    let along = (0..count).map(|i| {
+        let y = if i % 2 == 0 { 0.0 } else { 11.9 };
+        (-170.0 + 340.0 * i as f64 / count as f64, y)
+    });
+    let across = (0..count).map(|i| {
+        let x = if i % 2 == 0 { -4.5 } else { 4.5 };
+        (x, -42.0 + 84.0 * i as f64 / count as f64)
+    });
+    // Two far ends put a cut line at x = 0.
+    let ends = |id: u64, x: f64| fill_rect(id, (x, -5.0), (x + 5.0, 5.0));
+    let mut second = block_of(across);
+    second.objects.push(ends(2, -90.0));
+    second.objects.push(ends(3, 85.0));
+    second.next_id = 4;
+    for (name, doc) in [("along", block_of(along)), ("across", second)] {
+        for smart in [true, false] {
+            let options = SplitOptions {
+                smart,
+                ..small_hoop()
+            };
+            let plan = split_of(&doc, &options);
+            assert_sound(name, &plan);
+            assert!(plan.parts.len() >= 2, "{name}");
+            let source = Source::Object(ObjectId(1));
+            let records: usize = plan
+                .parts
+                .iter()
+                .flat_map(|part| part.document.objects.iter().zip(&part.sources))
+                .filter(|(_, (_, from))| *from == source)
+                .map(|(object, _)| match &object.body {
+                    ObjectBody::StitchBlock { points, .. } => points.len(),
+                    _ => 0,
+                })
+                .sum();
+            println!("{name}, smart {smart}: {records} records of {count}");
+            assert!(
+                records <= 2 * count + 20 * plan.parts.len(),
+                "{name}: {records}"
+            );
+            // Every stitch of the design is sewn.
+            let sewn: BTreeSet<(i64, i64)> = plan
+                .parts
+                .iter()
+                .flat_map(|part| {
+                    let output = part.document.to_machine(&mut StitchCache::new());
+                    stitches_from(part, &output, ObjectId(1))
+                })
+                .map(rounded)
+                .collect();
+            let original = doc.to_machine(&mut StitchCache::new());
+            for r in records_of(&original, ObjectId(1)) {
+                assert!(sewn.contains(&rounded((r.x, r.y))), "{name}: {r:?}");
+            }
+        }
+    }
+}
+
+/// A line that crosses the cut again 50 mm farther: two tied runs in the
+/// first cell, not a loose thread between them.
+#[test]
+fn a_far_return_into_a_cell_starts_a_tied_run() {
+    // Right on y = -25, up on x = 60, back on y = 25; stitches of 2 mm.
+    let mut points: Vec<(f64, f64)> = (0..=60)
+        .map(|i| (-60.0 + 2.0 * f64::from(i), -25.0))
+        .collect();
+    points.extend((1..=25).map(|i| (60.0, -25.0 + 2.0 * f64::from(i))));
+    points.extend((1..=60).map(|i| (60.0 - 2.0 * f64::from(i), 25.0)));
+    let count = points.len();
+    let options = SplitOptions {
+        marks: false,
+        ..small_hoop()
+    };
+    let plan = split_of(&block_of(points), &options);
+    assert_sound("far return", &plan);
+    assert_eq!(plan.parts.len(), 2);
+    assert!(records_in(&plan) <= 2 * count);
+    let of = |column: usize| {
+        let part = plan.parts.iter().find(|p| p.cell.column == column).unwrap();
+        let ObjectBody::StitchBlock { points, .. } = &part.document.objects[0].body else {
+            panic!("a part has only blocks");
+        };
+        points
+    };
+    let jumps = |points: &[BlockPoint]| -> Vec<usize> {
+        (0..points.len())
+            .filter(|&i| points[i].kind == BlockKind::Jump)
+            .collect()
+    };
+    assert_eq!(jumps(of(1)).len(), 1, "one run on the far side");
+    let left = of(0);
+    let [_, second] = jumps(left)[..] else {
+        panic!("two runs in the first cell");
+    };
+    assert_eq!(left[second - 1].kind, BlockKind::Trim);
+    let tie = |end: Vec2, tie: &[BlockPoint]| -> Vec<f64> {
+        tie.iter()
+            .map(|p| ((p.pos - end).length() * 10.0).round() / 10.0)
+            .collect()
+    };
+    let start = left[second].pos;
+    assert_eq!(tie(start, &left[second + 1..second + 4]), [0.5, 1.0, 0.5]);
+    let end = left[second - 5].pos;
+    assert_eq!(tie(end, &left[second - 4..second - 1]), [0.5, 1.0, 0.5]);
+}
+
+/// The ids of the parts do not come from those of the design: nothing is
+/// lost when the design has no id left.
+#[test]
+fn a_design_without_free_ids_is_divided_the_same() {
+    let doc = design();
+    let mut last = doc.clone();
+    last.next_id = MAX_NEXT_ID;
+    let options = SplitOptions {
+        basting: true,
+        ..SplitOptions::default()
+    };
+    let (plan, last) = (split_of(&doc, &options), split_of(&last, &options));
+    assert_sound("no free ids", &last);
+    assert_eq!(plan, last);
+    for part in &last.parts {
+        let ids: Vec<u64> = part.sources.iter().map(|(id, _)| id.0).collect();
+        assert_eq!(ids, (1..=ids.len() as u64).collect::<Vec<_>>());
+        assert_eq!(part.sources[0].1, Source::Basting);
+        assert_eq!(part.sources[1].1, Source::Marks);
+    }
+}
+
+#[test]
+fn the_boxes_give_the_preview_of_every_hoop() {
+    let doc = design();
+    let boxes = split::object_boxes(&doc, &mut StitchCache::new());
+    for hoop_mm in [[100.0, 100.0], [130.0, 180.0], [360.0, 200.0], [0.0, 1.0]] {
+        let options = SplitOptions {
+            hoop_mm,
+            ..SplitOptions::default()
+        };
+        assert_eq!(
+            split::layout_with(&boxes, &options),
+            split::layout(&doc, &mut StitchCache::new(), &options)
+        );
     }
 }
