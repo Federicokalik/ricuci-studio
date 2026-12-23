@@ -3009,6 +3009,7 @@ dependencies = [
  "jiff",
  "js-sys",
  "log",
+ "miniz_oxide 0.9.1",
  "rfd",
  "ricuci-doc",
  "ricuci-formats",

@@ -74,6 +74,7 @@ frame_counter_name = "Contatore dei frame"
 
 [file]
 pdf_filter = "Documento PDF (*.pdf)"
+zip_filter = "Archivio ZIP"
 new = "Nuovo"
 open = "Apri…"
 open_name = "Apri un ricamo"

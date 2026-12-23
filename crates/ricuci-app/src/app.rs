@@ -323,6 +323,9 @@ pub struct RicuciApp {
     /// The folder the last folder dialog gave, for the page that asked
     /// ([`Self::pick_folder`]); the page takes it.
     pub picked_folder: Option<PathBuf>,
+    /// The files the last «Scegli i file» gave ([`Self::pick_files`]); the
+    /// page that asked takes them.
+    pub picked_files: Option<Vec<files::PickedFile>>,
     /// The user's settings (ADR 0025, point 4). In memory with the defaults
     /// until [`Self::start_with_saved_settings`] reads the saved ones: the
     /// interface tests never touch the data folder.
@@ -433,6 +436,7 @@ impl RicuciApp {
             sender: crate::send::Sender::new(),
             split: None,
             picked_folder: None,
+            picked_files: None,
             settings: crate::settings::SettingsStore::session(crate::settings::Settings::default()),
             versions: crate::versions::VersionStore::session(),
             version_clock: (0.0, 0),
@@ -904,6 +908,17 @@ impl RicuciApp {
     /// (browser): «Esporta PDF» of the P8 pages.
     pub fn save_pdf(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
         self.files.save_pdf(ctx, file_name, bytes);
+    }
+
+    /// Opens the dialog for many files; the choice lands in
+    /// [`Self::picked_files`] (P9, batch conversion).
+    pub fn pick_files(&mut self, ctx: &egui::Context) {
+        self.files.pick_files(ctx);
+    }
+
+    /// Saves a ZIP with the dialog (desktop) or as a download (browser).
+    pub fn save_zip(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.files.save_zip(ctx, file_name, bytes);
     }
 
     /// Opens the folder dialog (desktop); the choice lands in
@@ -1498,6 +1513,7 @@ impl RicuciApp {
                     }
                 }
                 FileEvent::FolderPicked(path) => self.picked_folder = Some(path),
+                FileEvent::FilesPicked(files) => self.picked_files = Some(files),
                 FileEvent::Cancelled => {
                     self.open_expected = false;
                     self.save_then = None;
@@ -1517,7 +1533,9 @@ impl RicuciApp {
                         let reason = file_error_text(error);
                         self.show_save_native_failed(reason);
                     }
-                    FileFailure::SaveCut { error } | FileFailure::SavePdf { error } => {
+                    FileFailure::SaveCut { error }
+                    | FileFailure::SavePdf { error }
+                    | FileFailure::SaveZip { error } => {
                         self.show_save_native_failed(file_error_text(error));
                     }
                 },

@@ -78,6 +78,25 @@ pub enum FileFailure {
         /// What went wrong.
         error: FileError,
     },
+    /// Writing a ZIP of converted files failed (P9).
+    SaveZip {
+        /// What went wrong.
+        error: FileError,
+    },
+}
+
+/// Most files one «Scegli i file» gives (P9, batch conversion).
+pub const MAX_PICKED_FILES: usize = 500;
+
+/// A file chosen with [`Files::pick_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedFile {
+    /// Name of the file.
+    pub name: String,
+    /// Its bytes, or why they could not be read.
+    pub bytes: Result<Vec<u8>, FileError>,
+    /// Path on the desktop.
+    pub path: Option<PathBuf>,
 }
 
 /// Why «Stampa» could not show the PDF (P8).
@@ -162,6 +181,9 @@ pub enum FileEvent {
     Failed(FileFailure),
     /// A folder was chosen (desktop; P8, the destination of «Invia»).
     FolderPicked(PathBuf),
+    /// Files were chosen with [`Files::pick_files`] (P9); at most
+    /// [`MAX_PICKED_FILES`], the others are left out.
+    FilesPicked(Vec<PickedFile>),
 }
 
 /// The file service owned by the application.
@@ -270,6 +292,95 @@ impl Files {
             (tr("applique.export_filter"), "svg"),
             |error| FileFailure::SaveCut { error },
         );
+    }
+
+    /// Saves a ZIP of converted files (P9): asks for a path on the desktop,
+    /// downloads it in the browser.
+    pub fn save_zip(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.save_plain(
+            ctx,
+            file_name,
+            bytes,
+            (tr("file.zip_filter"), "zip"),
+            |error| FileFailure::SaveZip { error },
+        );
+    }
+
+    /// Asks for many embroidery or `.ric` files (P9, batch conversion); each
+    /// is read up to the size limit of an open file. Nothing happens while
+    /// another dialog is open.
+    pub fn pick_files(&self, ctx: &egui::Context) {
+        if !self.begin() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let busy = Arc::clone(&self.busy);
+        let ctx = ctx.clone();
+        let filter_name = tr("file.filter_name").to_owned();
+        let extensions: Vec<&'static str> = std::iter::once("ric")
+            .chain(READABLE.iter().map(|f| f.extension()))
+            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let parent = self.parent.clone();
+            std::thread::spawn(move || {
+                let dialog = rfd::FileDialog::new().add_filter(filter_name, &extensions);
+                let dialog = match &parent {
+                    Some(attach) => attach(dialog),
+                    None => dialog,
+                };
+                let event = match dialog.pick_files() {
+                    None => FileEvent::Cancelled,
+                    Some(paths) => FileEvent::FilesPicked(
+                        paths
+                            .into_iter()
+                            .take(MAX_PICKED_FILES)
+                            .map(|path| PickedFile {
+                                name: file_name_of_path(&path),
+                                bytes: read_path(&path),
+                                path: Some(path),
+                            })
+                            .collect(),
+                    ),
+                };
+                busy.store(false, Ordering::Release);
+                send(&tx, &ctx, event);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .add_filter(filter_name, &extensions)
+                .pick_files()
+                .await;
+            let event = match picked {
+                None => FileEvent::Cancelled,
+                Some(handles) => {
+                    let mut files = Vec::new();
+                    for handle in handles.into_iter().take(MAX_PICKED_FILES) {
+                        let name = handle.file_name();
+                        let bytes = if handle.inner().size() > MAX_READ_LEN as f64 {
+                            Err(FileError::TooLarge)
+                        } else {
+                            let bytes = handle.read().await;
+                            if bytes.len() > MAX_READ_LEN {
+                                Err(FileError::TooLarge)
+                            } else {
+                                Ok(bytes)
+                            }
+                        };
+                        files.push(PickedFile {
+                            name,
+                            bytes,
+                            path: None,
+                        });
+                    }
+                    FileEvent::FilesPicked(files)
+                }
+            };
+            busy.store(false, Ordering::Release);
+            send(&tx, &ctx, event);
+        });
     }
 
     /// Asks for a folder on the desktop (P8: the destination of «Invia»);
