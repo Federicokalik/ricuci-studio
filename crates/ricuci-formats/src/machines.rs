@@ -41,7 +41,7 @@ impl MachinePreset {
 }
 
 /// The presets, in the order of the converter.
-pub const BRAND_PRESETS: [MachinePreset; 13] = [
+pub const BRAND_PRESETS: [MachinePreset; 14] = [
     MachinePreset {
         id: "brother",
         brand: "Brother",
@@ -131,6 +131,13 @@ pub const BRAND_PRESETS: [MachinePreset; 13] = [
         brand: "Juki",
         format: Format::Dst,
         alternatives: &[],
+        hoop_brand: None,
+    },
+    MachinePreset {
+        id: "necchi",
+        brand: "Necchi",
+        format: Format::Zhs,
+        alternatives: &[Format::Pes, Format::Exp, Format::Dst],
         hoop_brand: None,
     },
 ];

@@ -7364,6 +7364,270 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
         checked: "2026-12-23",
     },
     MachineModel {
+        id: "necchi-creator-c1",
+        brand: "Necchi",
+        label: "Necchi Creator C1",
+        format: Format::Dst,
+        hoops: &[
+            HoopPreset {
+                width: 1000,
+                height: 500,
+                name: "Cap 100x50 (std)",
+            },
+            HoopPreset {
+                width: 1000,
+                height: 1000,
+                name: "100x100 (std)",
+            },
+            HoopPreset {
+                width: 1800,
+                height: 1300,
+                name: "180x130 (std)",
+            },
+            HoopPreset {
+                width: 2000,
+                height: 3000,
+                name: "200x300 (std)",
+            },
+        ],
+        multi_position: &[],
+        status: ModelStatus::Confirmed,
+        sources: &[
+            "https://www.necchishop.com/prodotto/necchi-creator-c1-ricamatrice-professionale-a-1-ago/",
+            "https://www.necchishop.com/wp-content/uploads/2026/11/C1_MANUALE_1791388292294-gkw1h8.pdf",
+        ],
+        checked: "2026-12-23",
+    },
+    MachineModel {
+        id: "necchi-creator-c10",
+        brand: "Necchi",
+        label: "Necchi Creator C10",
+        format: Format::Dst,
+        hoops: &[
+            HoopPreset {
+                width: 500,
+                height: 400,
+                name: "50x40 Magnetic sock / Shoe",
+            },
+            HoopPreset {
+                width: 360,
+                height: 560,
+                name: "36x56 Sock",
+            },
+            HoopPreset {
+                width: 800,
+                height: 400,
+                name: "80x40 Magnetic sock / Pocket",
+            },
+            HoopPreset {
+                width: 1400,
+                height: 800,
+                name: "140x80 Magnetic sock",
+            },
+            HoopPreset {
+                width: 1200,
+                height: 1200,
+                name: "Round 120 (field 120x120)",
+            },
+            HoopPreset {
+                width: 2800,
+                height: 750,
+                name: "Cap 280x75",
+            },
+            HoopPreset {
+                width: 1500,
+                height: 1500,
+                name: "Round 150 (field 150x150)",
+            },
+            HoopPreset {
+                width: 2000,
+                height: 2000,
+                name: "Round 200 (field 200x200)",
+            },
+            HoopPreset {
+                width: 2400,
+                height: 2400,
+                name: "240x240 Square",
+            },
+            HoopPreset {
+                width: 2400,
+                height: 3600,
+                name: "240x360 Standard (std)",
+            },
+        ],
+        multi_position: &[],
+        status: ModelStatus::Confirmed,
+        sources: &[
+            "https://www.necchishop.com/prodotto/necchi-creator-c10-ricamatrice-professionale-a-10-aghi/",
+            "https://www.necchishop.com/wp-content/uploads/2026/03/Manuale-C10_compressed.pdf",
+        ],
+        checked: "2026-12-23",
+    },
+    MachineModel {
+        id: "necchi-creator-c1200",
+        brand: "Necchi",
+        label: "Necchi Creator C1200",
+        format: Format::Zhs,
+        hoops: &[
+            HoopPreset {
+                width: 500,
+                height: 700,
+                name: "50x70 (std)",
+            },
+            HoopPreset {
+                width: 1200,
+                height: 1800,
+                name: "120x180 (std)",
+            },
+            HoopPreset {
+                width: 1600,
+                height: 2600,
+                name: "160x260 (std)",
+            },
+        ],
+        multi_position: &[],
+        status: ModelStatus::Confirmed,
+        sources: &[
+            "https://www.mynecchi.com/products_detail/330.htm",
+            "https://www.necchishop.com/prodotto/necchi-creator-c1200/",
+        ],
+        checked: "2026-12-23",
+    },
+    MachineModel {
+        id: "necchi-creator-c2000",
+        brand: "Necchi",
+        label: "Necchi Creator C2000",
+        format: Format::Zhs,
+        hoops: &[
+            HoopPreset {
+                width: 500,
+                height: 700,
+                name: "50x70 (std)",
+            },
+            HoopPreset {
+                width: 1200,
+                height: 1800,
+                name: "120x180 (std)",
+            },
+            HoopPreset {
+                width: 1600,
+                height: 2600,
+                name: "160x260 (std)",
+            },
+        ],
+        multi_position: &[],
+        status: ModelStatus::Confirmed,
+        sources: &[
+            "https://www.mynecchi.com/products_detail/305.htm",
+            "https://www.necchishop.com/prodotto/necchi-creator-c2000/",
+            "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
+        ],
+        checked: "2026-12-23",
+    },
+    MachineModel {
+        id: "necchi-logica-nch01ax",
+        brand: "Necchi",
+        label: "Necchi Logica NCH01AX",
+        format: Format::Zhs,
+        hoops: &[
+            HoopPreset {
+                width: 500,
+                height: 700,
+                name: "Small 50x70 (std)",
+            },
+            HoopPreset {
+                width: 1200,
+                height: 1800,
+                name: "Large 120x180 (std)",
+            },
+        ],
+        multi_position: &[],
+        status: ModelStatus::Confirmed,
+        sources: &[
+            "https://www.necchishop.com/prodotto/necchi-nch01ax/",
+            "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
+            "https://www.cucistore.it/prodotto/necchi-logica-start-nch01ax/",
+        ],
+        checked: "2026-12-23",
+    },
+    MachineModel {
+        id: "necchi-logica-nch02ax",
+        brand: "Necchi",
+        label: "Necchi Logica NCH02AX",
+        format: Format::Zhs,
+        hoops: &[
+            HoopPreset {
+                width: 500,
+                height: 700,
+                name: "Small 50x70 (std)",
+            },
+            HoopPreset {
+                width: 1200,
+                height: 1800,
+                name: "Large 120x180 (std)",
+            },
+        ],
+        multi_position: &[],
+        status: ModelStatus::Confirmed,
+        sources: &[
+            "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
+            "https://www.necchishop.com/prodotto/telaio-ricamo-standard-mis-50x70mm-nch01ax-nch02ax-nch05ax/",
+            "https://www.necchishop.com/prodotto/telaio-ricamo-standard-mis-120x180mm-nch01ax-nch02ax-nch05ax/",
+        ],
+        checked: "2026-12-23",
+    },
+    MachineModel {
+        id: "necchi-logica-nch05ax",
+        brand: "Necchi",
+        label: "Necchi Logica NCH05AX",
+        format: Format::Zhs,
+        hoops: &[
+            HoopPreset {
+                width: 500,
+                height: 700,
+                name: "Small 50x70 (std)",
+            },
+            HoopPreset {
+                width: 1200,
+                height: 1800,
+                name: "Large 120x180 (std)",
+            },
+        ],
+        multi_position: &[],
+        status: ModelStatus::Confirmed,
+        sources: &[
+            "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
+            "https://www.necchishop.com/prodotto/telaio-ricamo-standard-mis-50x70mm-nch01ax-nch02ax-nch05ax/",
+            "https://www.necchishop.com/prodotto/telaio-ricamo-standard-mis-120x180mm-nch01ax-nch02ax-nch05ax/",
+        ],
+        checked: "2026-12-23",
+    },
+    MachineModel {
+        id: "necchi-sweet-ne210",
+        brand: "Necchi",
+        label: "Necchi Sweet NE210",
+        format: Format::Zhs,
+        hoops: &[
+            HoopPreset {
+                width: 500,
+                height: 700,
+                name: "50x70 (std)",
+            },
+            HoopPreset {
+                width: 1200,
+                height: 1800,
+                name: "120x180 (std)",
+            },
+        ],
+        multi_position: &[],
+        status: ModelStatus::Confirmed,
+        sources: &[
+            "https://www.mynecchi.com/products_detail/333.htm",
+            "https://www.necchishop.com/prodotto/necchi-sweet-ne210/",
+        ],
+        checked: "2026-12-23",
+    },
+    MachineModel {
         id: "pfaff-creative-1-5",
         brand: "Pfaff",
         label: "Pfaff creative 1.5",
@@ -8210,7 +8474,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
         id: "zeng-hsing-ch01ax",
         brand: "Zeng Hsing",
         label: "Zeng Hsing CH01AX",
-        format: Format::Pes,
+        format: Format::Zhs,
         hoops: &[
             HoopPreset {
                 width: 500,
@@ -8226,9 +8490,10 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
         multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
+            "https://www.necchishop.com/prodotto/necchi-nch01ax/",
+            "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
             "https://www.hobbycraft.co.uk/silver-ch01-sewing-and-embroidery-machine/649924-1000",
             "https://abakhan.co.uk/silver-ch01-embroidery-sewing-machine-turquoise.html",
-            "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
         ],
         checked: "2026-12-23",
     },
@@ -8250,10 +8515,12 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
             },
         ],
         multi_position: &[],
-        status: ModelStatus::OneSource,
+        status: ModelStatus::Confirmed,
         sources: &[
-            "https://www.cucireonline.com/en-gb/products/machine-for-sewing-and-embroidery-necchi-logica-nch05ax-with-5-years-of-warranty",
             "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
+            "https://www.necchishop.com/prodotto/telaio-ricamo-standard-mis-50x70mm-nch01ax-nch02ax-nch05ax/",
+            "https://www.necchishop.com/prodotto/telaio-ricamo-standard-mis-120x180mm-nch01ax-nch02ax-nch05ax/",
+            "https://www.cucireonline.com/en-gb/products/machine-for-sewing-and-embroidery-necchi-logica-nch05ax-with-5-years-of-warranty",
         ],
         checked: "2026-12-23",
     },

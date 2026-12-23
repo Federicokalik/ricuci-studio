@@ -109,6 +109,7 @@ fn the_converter_models_are_all_there() {
         "Elna",
         "Husqvarna Viking",
         "Janome",
+        "Necchi",
         "Pfaff",
         "Singer",
     ] {
