@@ -2020,13 +2020,19 @@ fn side_footer(
                 .font(fonts::sans_medium(12.0)),
         );
     } else {
-        let text = tr_args(
-            "convert.out_summary",
-            &[
-                ("files", &state.entries.len().to_string()),
-                ("targets", &targets.len().to_string()),
-            ],
-        );
+        let args = [
+            ("files", state.entries.len().to_string()),
+            ("targets", targets.len().to_string()),
+        ];
+        let args = [
+            (args[0].0, args[0].1.as_str()),
+            (args[1].0, args[1].1.as_str()),
+        ];
+        let text = if targets.len() == 1 {
+            tr_args("convert.out_summary_one", &args)
+        } else {
+            tr_args("convert.out_summary", &args)
+        };
         ui.label(
             RichText::new(text)
                 .font(FontId::new(11.5, FontFamily::Monospace))
