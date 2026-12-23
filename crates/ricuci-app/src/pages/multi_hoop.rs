@@ -7,10 +7,14 @@
 //!
 //! # Work of a frame
 //!
-//! - The light [`ricuci_doc::split::layout`] is computed only when the
-//!   document generation or an option changes; the stitches of the parts
-//!   (`split`) are never made here. The page keeps its own [`StitchCache`]
-//!   behind an [`Arc`], cloned at every frame with the rest of [`State`].
+//! - The boxes of the objects ([`ricuci_doc::split::object_boxes`]) are read
+//!   once per generation of the document; the light layout
+//!   ([`ricuci_doc::split::layout_with`]) is made from them only when an
+//!   option changes. The stitches of the parts (`split`) are never made here.
+//! - The parts of the other hoops of the list are counted when the overlap
+//!   slider is released, not at every step: until then they keep the last
+//!   count. [`State`] is cloned at every frame: what is large is behind an
+//!   [`Arc`].
 //! - The preview lines come from the machine output of the editor, once per
 //!   generation; they are thinned to the screen ([`thin_lines`]) at most
 //!   20 000 segments, in the colours of the threads, and tessellated into one
@@ -19,7 +23,7 @@
 //!   egui's `animation_time` when the grid changes.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Mesh,
@@ -28,8 +32,8 @@ use eframe::egui::{
 };
 use ricuci_doc::machine::Command as MachineCommand;
 use ricuci_doc::split::{
-    Assignment, Cell, MAX_OVERLAP_MM, Orientation, RectMm, SplitError, SplitLayout, SplitOptions,
-    SplitProblem,
+    Assignment, Cell, MAX_OVERLAP_MM, ObjectBoxes, Orientation, RectMm, SplitError, SplitLayout,
+    SplitOptions, SplitProblem, layout_with, object_boxes,
 };
 use ricuci_doc::stats::{DesignStats, Rates, sew_time_s};
 use ricuci_doc::{Document, FALLBACK_PALETTE, MachineOutput, ObjectId, StitchCache, Vec2};
@@ -351,7 +355,27 @@ struct Computed {
     generation: u64,
     options: SplitOptions,
     division: Division,
-    hoop_counts: Vec<Option<usize>>,
+}
+
+/// The parts of every hoop of the list, for one set of options.
+#[derive(Clone, Debug)]
+struct HoopCounts {
+    generation: u64,
+    /// The options they are for; the hoop does not matter.
+    options: SplitOptions,
+    counts: Vec<Option<usize>>,
+}
+
+impl HoopCounts {
+    fn is_for(&self, generation: u64, options: &SplitOptions, hoops: usize) -> bool {
+        self.generation == generation
+            && self.counts.len() == hoops
+            && self.options
+                == SplitOptions {
+                    hoop_mm: self.options.hoop_mm,
+                    ..options.clone()
+                }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -381,9 +405,13 @@ struct State {
     last_frame: u64,
     options: SplitOptions,
     selected: Option<usize>,
-    cache: Arc<Mutex<StitchCache>>,
     data: Option<Arc<DesignData>>,
+    /// The boxes of the generation of `data`.
+    boxes: Option<Arc<ObjectBoxes>>,
     computed: Option<Arc<Computed>>,
+    hoop_counts: Option<Arc<HoopCounts>>,
+    /// The overlap slider is held: the other hoops are counted later.
+    dragging: bool,
     view: Option<ViewAnim>,
     stitches: Option<DrawnStitches>,
 }
@@ -400,9 +428,11 @@ impl State {
             last_frame: 0,
             options,
             selected: None,
-            cache: Arc::new(Mutex::new(StitchCache::with_fonts(editor.fonts().clone()))),
             data: None,
+            boxes: None,
             computed: None,
+            hoop_counts: None,
+            dragging: false,
             view: None,
             stitches: None,
         }
@@ -417,9 +447,14 @@ impl State {
         if stale_data {
             let data = DesignData::build(app.editor().output(), generation);
             self.data = Some(Arc::new(data));
+            let mut cache = StitchCache::with_fonts(app.editor().fonts().clone());
+            self.boxes = Some(Arc::new(object_boxes(app.editor().document(), &mut cache)));
             self.view = None;
             self.stitches = None;
         }
+        let Some(boxes) = self.boxes.as_ref().map(Arc::clone) else {
+            return;
+        };
         let stale_layout = self.computed.as_ref().is_none_or(|computed| {
             computed.generation != generation || computed.options != self.options
         });
@@ -434,8 +469,7 @@ impl State {
                 .map_or(crate::machines::DEFAULT_SPEED, |machine| {
                     machine.stitches_per_minute
                 });
-            let mut cache = lock_cache(&self.cache);
-            let division = match ricuci_doc::split::layout(doc, &mut cache, &self.options) {
+            let division = match layout_with(&boxes, &self.options) {
                 Ok(layout) => Division::Ready(Arc::new(build_division_data(
                     layout,
                     &data,
@@ -446,32 +480,35 @@ impl State {
                 Err(SplitError::Empty) => Division::Empty,
                 Err(error) => Division::Failed(Failure::of(&error)),
             };
-            let hoop_counts = entries
-                .iter()
-                .map(|entry| {
-                    let hoop = [entry.width_mm, entry.height_mm];
-                    if same_hoop(self.options.hoop_mm, hoop) {
-                        match &division {
-                            Division::Ready(data) => Some(data.parts.len()),
-                            Division::Empty => Some(0),
-                            Division::Failed(_) => None,
-                        }
-                    } else {
-                        let mut options = self.options.clone();
-                        options.hoop_mm = hoop;
-                        match ricuci_doc::split::layout(doc, &mut cache, &options) {
-                            Ok(layout) => Some(content_cells(&layout).len()),
-                            Err(SplitError::Empty) => Some(0),
-                            Err(_) => None,
-                        }
-                    }
-                })
-                .collect();
             self.computed = Some(Arc::new(Computed {
                 generation,
                 options: self.options.clone(),
                 division,
-                hoop_counts,
+            }));
+        }
+        let counted = self
+            .hoop_counts
+            .as_ref()
+            .is_some_and(|counts| counts.is_for(generation, &self.options, entries.len()));
+        if !counted && !self.dragging {
+            let counts = entries
+                .iter()
+                .map(|entry| {
+                    let options = SplitOptions {
+                        hoop_mm: [entry.width_mm, entry.height_mm],
+                        ..self.options.clone()
+                    };
+                    match layout_with(&boxes, &options) {
+                        Ok(layout) => Some(content_cells(&layout).len()),
+                        Err(SplitError::Empty) => Some(0),
+                        Err(_) => None,
+                    }
+                })
+                .collect();
+            self.hoop_counts = Some(Arc::new(HoopCounts {
+                generation,
+                options: self.options.clone(),
+                counts,
             }));
         }
         if let Some(computed) = &self.computed
@@ -496,6 +533,19 @@ impl State {
 
     fn division(&self) -> Option<&Division> {
         self.computed().map(|computed| &computed.division)
+    }
+
+    /// The parts of the hoop at `index` of the list: those of the preview for
+    /// the selected one, the last count for the others.
+    fn hoop_parts(&self, index: usize, selected: bool) -> Option<usize> {
+        if selected {
+            return match self.division()? {
+                Division::Ready(data) => Some(data.parts.len()),
+                Division::Empty => Some(0),
+                Division::Failed(_) => None,
+            };
+        }
+        self.hoop_counts.as_ref()?.counts.get(index).copied()?
     }
 
     fn part_count(&self) -> usize {
@@ -538,13 +588,6 @@ impl State {
                 (bounds, false)
             }
         }
-    }
-}
-
-fn lock_cache(cache: &Arc<Mutex<StitchCache>>) -> MutexGuard<'_, StitchCache> {
-    match cache.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -1040,10 +1083,7 @@ fn left_contents(ui: &mut Ui, state: &mut State, palette: &Palette, entries: &[H
     section_label(ui, palette, tr("multi_hoop.section_hoop"));
     for (index, entry) in entries.iter().enumerate() {
         let selected = same_hoop(state.options.hoop_mm, [entry.width_mm, entry.height_mm]);
-        let parts = state
-            .computed()
-            .and_then(|computed| computed.hoop_counts.get(index).copied().flatten());
-        let parts_label = match parts {
+        let parts_label = match state.hoop_parts(index, selected) {
             Some(1) => tr("multi_hoop.hoop_parts_one").to_owned(),
             Some(n) => tr_args("multi_hoop.hoop_parts_many", &[("n", &format::count(n))]),
             None => tr("multi_hoop.hoop_parts_unknown").to_owned(),
@@ -1092,6 +1132,7 @@ fn left_contents(ui: &mut Ui, state: &mut State, palette: &Palette, entries: &[H
                 .show_value(false),
         )
         .accessible_name(overlap_label);
+    state.dragging = slider.dragged();
     if slider.changed() {
         let snapped = (state.options.overlap_mm / OVERLAP_STEP_MM).round() * OVERLAP_STEP_MM;
         state.options.overlap_mm = snapped.clamp(0.0, MAX_OVERLAP_MM);

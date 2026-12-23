@@ -551,3 +551,88 @@ fn a_heavy_design_is_drawn_within_a_frame_while_the_overlap_moves() {
         assert!(worst < 16.0, "{worst:.1} ms");
     }
 }
+
+/// The overlap slider held with the pointer: the selected hoop follows it,
+/// the other hoops are counted when it is released.
+#[test]
+fn the_other_hoops_are_counted_when_the_slider_is_released() {
+    let mut harness = machine_harness();
+    set_hoop(&mut harness, 130.0, 180.0, "130x180");
+    // Five small hoops or two big ones at 10 mm, one more of each at 30 mm.
+    add_band(&mut harness, 580.0, 160.0, 240);
+    harness.run();
+    open_with_key(&mut harness);
+    let parts = |harness: &Harness<'static, RicuciApp>, hoop_mm, overlap_mm| {
+        let options = SplitOptions {
+            hoop_mm,
+            overlap_mm,
+            ..SplitOptions::default()
+        };
+        parts_of(harness.state().editor().document(), &options)
+    };
+    let (small, big) = ([130.0, 180.0], [180.0, 300.0]);
+    let big_before = parts(&harness, big, 10.0);
+    let (small_after, big_after) = (parts(&harness, small, 30.0), parts(&harness, big, 30.0));
+    assert_ne!(parts(&harness, small, 10.0), small_after);
+    assert_ne!(big_before, big_after);
+
+    let slider = harness
+        .get_by_label(tr("multi_hoop.section_overlap"))
+        .rect();
+    let y = slider.center().y;
+    harness.drag_at(egui::pos2(slider.center().x, y));
+    harness.run();
+    harness.hover_at(egui::pos2(slider.right() + 20.0, y));
+    harness.run();
+    harness.get_by_label(&hoop_label("Piccolo", small[0], small[1], small_after));
+    harness.get_by_label(&hoop_label("Grande", big[0], big[1], big_before));
+
+    harness.drop_at(egui::pos2(slider.right() + 20.0, y));
+    harness.run();
+    harness.get_by_label(&hoop_label("Piccolo", small[0], small[1], small_after));
+    harness.get_by_label(&hoop_label("Grande", big[0], big[1], big_after));
+}
+
+/// Ten hoops, 50 000 stitches, the slider moved with the pointer. The times
+/// are checked in release only.
+#[test]
+fn a_drag_of_the_overlap_with_ten_hoops_stays_within_a_frame() {
+    use ricuci_app::machines::OwnedHoop;
+    let release = cfg!(not(debug_assertions));
+    let mut harness = machine_harness();
+    let mut machines = harness.state().machines.current().unwrap().clone();
+    machines.hoops = (0..10)
+        .map(|i| OwnedHoop {
+            name: format!("Telaio {i}"),
+            width_mm: 130.0 + 10.0 * f64::from(i),
+            height_mm: 180.0 + 10.0 * f64::from(i),
+        })
+        .collect();
+    harness.state_mut().machines = MachineStore::session(vec![machines]);
+    set_hoop(&mut harness, 130.0, 180.0, "130x180");
+    add_band(
+        &mut harness,
+        250.0,
+        160.0,
+        if release { 50_000 } else { 1_500 },
+    );
+    harness.run();
+    open_with_key(&mut harness);
+    let slider = harness
+        .get_by_label(tr("multi_hoop.section_overlap"))
+        .rect();
+    let at = |t: f32| egui::pos2(slider.left() + slider.width() * t, slider.center().y);
+    harness.drag_at(at(0.2));
+    let mut frames = vec![frame_ms(&mut harness)];
+    for step in 1..=20_u8 {
+        harness.hover_at(at(0.2 + 0.035 * f32::from(step)));
+        frames.push(frame_ms(&mut harness));
+    }
+    harness.drop_at(at(0.9));
+    frames.push(frame_ms(&mut harness));
+    let worst = frames.iter().map(|f| f[0] + f[1]).fold(0.0, f64::max);
+    println!("drag with ten hoops: worst frame {worst:.1} ms");
+    if release {
+        assert!(worst < 16.0, "{frames:?}");
+    }
+}
