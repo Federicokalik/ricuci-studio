@@ -737,9 +737,12 @@ fn draw_machine(ui: &mut Ui, palette: &Palette, state: &mut State, actions: &mut
         .filter(|model| query.is_empty() || model.label.to_lowercase().contains(&query))
         .collect();
 
+    // Inside the scrolling body the list would shrink to egui's smallest
+    // scrolled height (live run of P9): it keeps its own height.
     ScrollArea::vertical()
         .id_salt("first_start_models")
         .max_height(MODELS_MAX_HEIGHT)
+        .min_scrolled_height(MODELS_MAX_HEIGHT)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
