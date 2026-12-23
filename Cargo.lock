@@ -4830,6 +4830,7 @@ dependencies = [
  "ricuci-formats",
  "ricuci-geom",
  "ricuci-stitch",
+ "ricuci-text",
 ]
 
 [[package]]
