@@ -494,6 +494,25 @@ fn a_divided_design_sends_one_file_per_part() {
     );
     harness.get_by_label(&part1);
     harness.get_by_label(&part2);
+    // The whole design is outside the hoop of the document, but every part
+    // fits its own: the check of the sent files does not count it.
+    let issues = harness.state().editor().issues();
+    assert!(
+        issues
+            .iter()
+            .any(|i| matches!(i.detail, ricuci_doc::check::Detail::OutsideHoop { .. })),
+        "the editor still sees the whole design outside the hoop"
+    );
+    let sent = issues
+        .iter()
+        .filter(|i| !matches!(i.detail, ricuci_doc::check::Detail::OutsideHoop { .. }))
+        .count();
+    let badge = if sent == 0 {
+        tr("check.ready").to_owned()
+    } else {
+        ricuci_app::panels::check::count_text(sent)
+    };
+    harness.get_by_label(&badge);
     harness.get_by_label(tr("send.action_folder")).click();
     wait_for_label(&mut harness, tr("send.done_folder"));
 

@@ -1636,6 +1636,13 @@ fn center_contents(
 
     if let Some(Division::Ready(parts)) = &division {
         let selected = state.selected;
+        // The badges keep clear of the alignment marks drawn on top.
+        let mark_centers: Vec<Pos2> = parts
+            .layout
+            .marks
+            .iter()
+            .map(|mark| map_now.to_screen(mark.center))
+            .collect();
         for part in &parts.parts {
             let cell_rect = screen_to_rect(map_now, part.rect);
             let clipped = cell_rect.intersect(view_rect.expand(1.0));
@@ -1668,11 +1675,8 @@ fn center_contents(
                     painter.add(shape);
                 }
             }
-            let badge_center = Pos2::new(
-                cell_rect.left() + (cell_rect.width() * 0.12).clamp(12.0, 18.0),
-                cell_rect.top() + (cell_rect.height() * 0.16).clamp(12.0, 18.0),
-            );
             let badge_radius = (cell_rect.width().min(cell_rect.height()) * 0.08).clamp(8.0, 11.0);
+            let badge_center = badge_place(cell_rect, badge_radius, &mark_centers);
             painter.circle_filled(badge_center, badge_radius, part.color);
             painter.text(
                 badge_center,
@@ -1888,5 +1892,62 @@ pub(crate) fn with_turn_note(first: &str, turned: bool) -> String {
         format!("{first} {}", tr("multi_hoop.turned_note"))
     } else {
         first.to_owned()
+    }
+}
+
+/// Where the number badge of a part goes: the first corner of the cell (top
+/// left, top right, bottom left, bottom right) clear of every alignment mark,
+/// or the corner farthest from them.
+fn badge_place(cell: Rect, radius: f32, marks: &[Pos2]) -> Pos2 {
+    let dx = (cell.width() * 0.12).clamp(12.0, 18.0);
+    let dy = (cell.height() * 0.16).clamp(12.0, 18.0);
+    let corners = [
+        Pos2::new(cell.left() + dx, cell.top() + dy),
+        Pos2::new(cell.right() - dx, cell.top() + dy),
+        Pos2::new(cell.left() + dx, cell.bottom() - dy),
+        Pos2::new(cell.right() - dx, cell.bottom() - dy),
+    ];
+    // A mark is drawn 7 px each way, with its letter up to about 20 px right
+    // and above: keep the badge that far from its centre.
+    let clear = radius + 22.0;
+    let nearest = |p: Pos2| {
+        marks
+            .iter()
+            .map(|m| m.distance(p))
+            .fold(f32::INFINITY, f32::min)
+    };
+    corners
+        .iter()
+        .copied()
+        .find(|c| nearest(*c) > clear)
+        .unwrap_or_else(|| {
+            corners
+                .iter()
+                .copied()
+                .max_by(|a, b| nearest(*a).total_cmp(&nearest(*b)))
+                .unwrap_or(corners[0])
+        })
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::badge_place;
+    use eframe::egui::{Pos2, Rect};
+
+    #[test]
+    fn the_badge_moves_away_from_a_mark_in_its_corner() {
+        let cell = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(200.0, 150.0));
+        let top_left = badge_place(cell, 10.0, &[]);
+        assert_eq!(top_left, Pos2::new(18.0, 18.0));
+        let moved = badge_place(cell, 10.0, &[Pos2::new(20.0, 20.0)]);
+        assert_eq!(moved, Pos2::new(182.0, 18.0), "top right");
+        let corners = [
+            Pos2::new(18.0, 18.0),
+            Pos2::new(182.0, 18.0),
+            Pos2::new(18.0, 132.0),
+            Pos2::new(182.0, 132.0),
+        ];
+        let everywhere = badge_place(cell, 10.0, &[corners[0], corners[1], corners[2]]);
+        assert_eq!(everywhere, corners[3], "the only free corner");
     }
 }
