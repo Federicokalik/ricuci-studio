@@ -100,3 +100,16 @@ verificato (`docs/00-VISIONE.md`).
 - **Cartella scelta a mano per la chiavetta**: più semplice, ma l'utente deve
   sapere quale disco è la chiavetta (decisione dell'utente: rilevamento).
 - **Wi-Fi**: protocolli non verificati (visione).
+
+## Emendamento (2026-12-23, review di sicurezza della P8)
+
+- **Verifica dell'invio «al meglio»**: dopo la rinomina il file finale si
+  rende persistente con `sync_all` su ogni sistema; la rilettura può venire
+  dalla cache del sistema, quindi scopre gli errori di scrittura dell'app e
+  del file system, non una chiavetta che mente. Nessun messaggio promette di
+  più.
+- **Stampe**: i PDF da stampare vanno in una cartella dell'utente
+  (`<cartella dati>/stampe/`), con un nome nuovo per ogni stampa; si tolgono
+  dopo un giorno. Mai in una cartella temporanea condivisa.
+- **Avanzi**: un file di 0 byte con lo stesso nome sulla destinazione è un
+  avanzo di un invio interrotto e si sostituisce senza chiedere.
