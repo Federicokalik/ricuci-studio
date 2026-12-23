@@ -13,9 +13,11 @@
 //! Rules: no I/O, no clock (the caller gives the time, UTC seconds);
 //! deterministic; a snapshot is untrusted data when it is read back.
 
-use crate::machine::MachineDesign;
+use crate::machine::{Command as MachineCommand, MachineDesign};
+use crate::object::ObjectBody;
 use crate::object::ObjectId;
 use crate::{Document, native};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Largest inflated snapshot, bytes: the limit of a `.ric` file.
@@ -88,9 +90,11 @@ impl std::error::Error for VersionError {}
 /// The snapshot of the `.ric` bytes `ric`.
 #[must_use]
 pub fn snapshot(ric: &[u8]) -> Vec<u8> {
-    // W0 skeleton (slice V).
-    let _ = ric;
-    Vec::new()
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RVS1");
+    out.extend_from_slice(&(ric.len() as u64).to_le_bytes());
+    out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(ric, 6));
+    out
 }
 
 /// The `.ric` bytes of a snapshot.
@@ -100,17 +104,38 @@ pub fn snapshot(ric: &[u8]) -> Vec<u8> {
 /// [`VersionError`] for bytes that are not a snapshot or inflate beyond
 /// [`MAX_RESTORED_BYTES`].
 pub fn restore(snapshot: &[u8]) -> Result<Vec<u8>, VersionError> {
-    // W0 skeleton (slice V).
-    let _ = snapshot;
-    Err(VersionError::NotImplemented)
+    if snapshot.len() < 12 || &snapshot[..4] != b"RVS1" {
+        return Err(VersionError::Corrupt);
+    }
+    let mut length = [0; 8];
+    length.copy_from_slice(&snapshot[4..12]);
+    let length = u64::from_le_bytes(length);
+    if length > MAX_RESTORED_BYTES as u64 {
+        return Err(VersionError::TooLarge);
+    }
+    let length = length as usize;
+    let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(&snapshot[12..], length)
+        .map_err(|_| VersionError::Corrupt)?;
+    if bytes.len() != length {
+        return Err(VersionError::Corrupt);
+    }
+    Ok(bytes)
 }
 
 /// The counts of `doc`, with its stitched design when there is one.
 #[must_use]
 pub fn summary(doc: &Document, design: Option<&MachineDesign>) -> Summary {
-    // W0 skeleton (slice V).
-    let _ = (doc, design);
-    Summary::default()
+    Summary {
+        objects: doc.objects.len(),
+        stitches: design.map_or(0, |d| count(d, MachineCommand::Stitch)),
+        colors: design.map_or(0, |d| {
+            if d.records.iter().any(|r| r.command != MachineCommand::End) {
+                count(d, MachineCommand::ColorChange) + 1
+            } else {
+                0
+            }
+        }),
+    }
 }
 
 /// One difference between two documents, for the history page.
@@ -207,9 +232,99 @@ pub fn diff(
     old_design: Option<&MachineDesign>,
     new_design: Option<&MachineDesign>,
 ) -> Vec<Change> {
-    // W0 skeleton (slice V).
-    let _ = (old, new, old_design, new_design);
-    Vec::new()
+    let old_by_id: BTreeMap<_, _> = old.objects.iter().map(|o| (o.id, o)).collect();
+    let new_ids: BTreeSet<_> = new.objects.iter().map(|o| o.id).collect();
+    let mut changes = Vec::new();
+    for object in &new.objects {
+        let Some(previous) = old_by_id.get(&object.id) else {
+            changes.push(Change::Added {
+                id: object.id,
+                name: object.name.clone(),
+            });
+            continue;
+        };
+        if previous.name != object.name {
+            changes.push(Change::Renamed {
+                id: object.id,
+                from: previous.name.clone(),
+                to: object.name.clone(),
+            });
+        }
+        let from = previous.thread.as_ref().map(|t| t.rgb);
+        let to = object.thread.as_ref().map(|t| t.rgb);
+        if from != to {
+            changes.push(Change::Color {
+                id: object.id,
+                name: object.name.clone(),
+                from,
+                to,
+            });
+        }
+        let (stitch, geometry) = body_changes(&previous.body, &object.body);
+        if stitch {
+            changes.push(Change::Stitch {
+                id: object.id,
+                name: object.name.clone(),
+            });
+        }
+        if geometry {
+            changes.push(Change::Geometry {
+                id: object.id,
+                name: object.name.clone(),
+            });
+        }
+    }
+    for object in &old.objects {
+        if !new_ids.contains(&object.id) {
+            changes.push(Change::Removed {
+                id: object.id,
+                name: object.name.clone(),
+            });
+        }
+    }
+    let old_order: Vec<_> = old
+        .objects
+        .iter()
+        .filter(|o| new_ids.contains(&o.id))
+        .map(|o| o.id)
+        .collect();
+    let new_order: Vec<_> = new
+        .objects
+        .iter()
+        .filter(|o| old_by_id.contains_key(&o.id))
+        .map(|o| o.id)
+        .collect();
+    if old_order != new_order {
+        changes.push(Change::Order);
+    }
+    if old.hoop != new.hoop {
+        changes.push(Change::Hoop {
+            from: (old.hoop.width_mm, old.hoop.height_mm),
+            to: (new.hoop.width_mm, new.hoop.height_mm),
+        });
+    }
+    if let (Some(a), Some(b)) = (old_design, new_design) {
+        for (command, make) in [
+            (
+                MachineCommand::Stitch,
+                (|from, to| Change::Stitches { from, to }) as fn(usize, usize) -> Change,
+            ),
+            (
+                MachineCommand::ColorChange,
+                (|from, to| Change::ColorChanges { from, to }) as fn(usize, usize) -> Change,
+            ),
+            (
+                MachineCommand::Trim,
+                (|from, to| Change::Trims { from, to }) as fn(usize, usize) -> Change,
+            ),
+        ] {
+            let (from, to) = (count(a, command), count(b, command));
+            if from != to {
+                changes.push(make(from, to));
+            }
+        }
+    }
+    changes
 }
 
 /// Which of `versions` (any order) to keep at `now` (UTC seconds), as
@@ -218,7 +333,95 @@ pub fn diff(
 /// Named versions are always kept.
 #[must_use]
 pub fn retain(versions: &[VersionMeta], now: i64) -> Vec<bool> {
-    // W0 skeleton (slice V).
-    let _ = now;
-    vec![true; versions.len()]
+    let mut keep = vec![false; versions.len()];
+    let mut buckets = BTreeMap::new();
+    for (i, version) in versions.iter().enumerate() {
+        if version.name.is_some()
+            || !version.auto
+            || version.time > now
+            || now.saturating_sub(version.time) < KEEP_ALL_SECS
+        {
+            keep[i] = true;
+        } else {
+            let age = now.saturating_sub(version.time);
+            let key = if age < DAILY_UNTIL_SECS {
+                (0, version.time.div_euclid(24 * 3600))
+            } else {
+                (1, version.time.div_euclid(WEEK_SECS))
+            };
+            let entry = buckets.entry(key).or_insert(i);
+            if (version.time, version.seq, i)
+                > (versions[*entry].time, versions[*entry].seq, *entry)
+            {
+                *entry = i;
+            }
+        }
+    }
+    for i in buckets.into_values() {
+        keep[i] = true;
+    }
+    let mut total_count = 0usize;
+    let mut total_bytes = 0u128;
+    let mut removable = Vec::new();
+    for (i, version) in versions.iter().enumerate() {
+        if keep[i] {
+            total_count += 1;
+            total_bytes += u128::from(version.bytes);
+            if version.auto && version.name.is_none() {
+                removable.push(i);
+            }
+        }
+    }
+    removable.sort_unstable_by_key(|&i| (versions[i].time, versions[i].seq, i));
+    for i in removable {
+        if total_count <= MAX_VERSIONS && total_bytes <= u128::from(MAX_VERSION_BYTES) {
+            break;
+        }
+        keep[i] = false;
+        total_count -= 1;
+        total_bytes -= u128::from(versions[i].bytes);
+    }
+    keep
+}
+
+fn count(design: &MachineDesign, command: MachineCommand) -> usize {
+    design
+        .records
+        .iter()
+        .filter(|r| r.command == command)
+        .count()
+}
+
+fn body_changes(a: &ObjectBody, b: &ObjectBody) -> (bool, bool) {
+    match (a, b) {
+        (
+            ObjectBody::Shape {
+                shape: sa,
+                stitch: ta,
+                contours: ca,
+                knockouts: ka,
+            },
+            ObjectBody::Shape {
+                shape: sb,
+                stitch: tb,
+                contours: cb,
+                knockouts: kb,
+            },
+        ) => (ta != tb, sa != sb || ca != cb || ka != kb),
+        (
+            ObjectBody::StitchBlock {
+                points: pa,
+                color_change_at: ca,
+            },
+            ObjectBody::StitchBlock {
+                points: pb,
+                color_change_at: cb,
+            },
+        ) => (false, pa != pb || ca != cb),
+        (ObjectBody::Text(a), ObjectBody::Text(b)) => (
+            a.stitch != b.stitch,
+            a.spec != b.spec || a.placement != b.placement,
+        ),
+        _ => (true, true),
+    }
 }
