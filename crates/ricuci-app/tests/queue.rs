@@ -2,9 +2,10 @@
 
 //! Tests of the production queue archive (ADR 0023, point 8, slice Q): the
 //! desktop folder saves and reads orders and jobs; the frozen copy does not
-//! change when the document changes; entries out of the limits are dropped; a
-//! huge or broken archive is put aside without a panic; a broken or changed copy is
-//! `MissingCopy`; removing an order removes its jobs and copies.
+//! change when the document changes; entries out of the limits are kept as
+//! they are and written back; a huge or broken archive is put aside without a
+//! panic; a broken or changed copy is `MissingCopy`; removing an order removes
+//! its jobs and copies.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -140,7 +141,7 @@ fn edits_save_and_read_back_in_order() {
 }
 
 #[test]
-fn entries_out_of_the_limits_are_dropped() {
+fn entries_out_of_the_limits_are_kept_as_they_are() {
     let dir = temp_folder("limits");
     let huge = "x".repeat(MAX_NAME_BYTES + 1);
     let archive = format!(
@@ -178,9 +179,28 @@ fn entries_out_of_the_limits_are_dropped() {
     assert_eq!(store.jobs().len(), 1);
     assert_eq!(store.jobs()[0].design, "Buono");
     assert_eq!(store.jobs()[0].done, 1);
-    // The next id comes from the archive, past the valid ids read.
+    // The next id comes after every id of the archive, the kept ones too.
     let next = store.add_order("Nuovo", None, 0).unwrap();
-    assert_eq!(next, 3);
+    assert_eq!(next, 6);
+    // The entries that were not read are written back as they were.
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("queue.json")).unwrap()).unwrap();
+    let orders = saved["orders"].as_array().unwrap();
+    let jobs = saved["jobs"].as_array().unwrap();
+    assert_eq!(orders.len(), 2 + 5, "{orders:?}");
+    assert_eq!(jobs.len(), 1 + 5, "{jobs:?}");
+    assert!(
+        orders
+            .iter()
+            .any(|o| o["client"] == "Data rotta" && o["due"] == "2026-02-30")
+    );
+    assert!(
+        jobs.iter()
+            .any(|j| j["design"] == "Ordine assente" && j["order"] == 99)
+    );
+    let again = open(&dir);
+    assert_eq!(again.orders().len(), 2);
+    assert_eq!(again.jobs().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

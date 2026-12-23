@@ -102,6 +102,9 @@ pub struct MachineStore {
     current: Option<u64>,
     /// The saved machines this version does not read, as they are.
     unread: Vec<serde_json::Value>,
+    /// Fields of the saved machines this version does not know, by id:
+    /// written back with their machine.
+    extras: std::collections::BTreeMap<u64, storage::ExtraFields>,
     loaded: bool,
     place: Place,
     /// The saved store does not read and could not be put aside yet: a save
@@ -118,6 +121,7 @@ impl MachineStore {
             machines,
             current,
             unread: Vec::new(),
+            extras: std::collections::BTreeMap::new(),
             loaded: true,
             place: Place::Session,
             unreadable: false,
@@ -145,6 +149,7 @@ impl MachineStore {
                     .or_else(|| machines.first().map(|m| m.id));
                 self.machines = machines;
                 self.unread = saved.unread;
+                self.extras = saved.extras;
             }
             None => self.unreadable = !self.place.set_aside(),
         }
@@ -166,7 +171,7 @@ impl MachineStore {
             }
             self.unreadable = false;
         }
-        let text = storage::to_json(&self.machines, &self.unread, self.current)
+        let text = storage::to_json(&self.machines, &self.unread, self.current, &self.extras)
             .ok_or(StoreError::Write)?;
         // A longer file would not load again. The hoops take most of it.
         if text.len() > MAX_STORE_BYTES {
