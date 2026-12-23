@@ -7385,9 +7385,9 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "180x130 (std)",
             },
             HoopPreset {
-                width: 2000,
-                height: 3000,
-                name: "200x300 (std)",
+                width: 3000,
+                height: 2000,
+                name: "300x200 (std)",
             },
         ],
         multi_position: &[],
@@ -7395,6 +7395,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
         sources: &[
             "https://www.necchishop.com/prodotto/necchi-creator-c1-ricamatrice-professionale-a-1-ago/",
             "https://www.necchishop.com/wp-content/uploads/2026/11/C1_MANUALE_1791388292294-gkw1h8.pdf",
+            "https://media.rainpos.com/5606/HALO_1.pdf",
         ],
         checked: "2026-12-23",
     },
@@ -7460,6 +7461,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
         sources: &[
             "https://www.necchishop.com/prodotto/necchi-creator-c10-ricamatrice-professionale-a-10-aghi/",
             "https://www.necchishop.com/wp-content/uploads/2026/03/Manuale-C10_compressed.pdf",
+            "https://echidnasewing.com.au/halo-x-10-needle-embroidery-machine",
         ],
         checked: "2026-12-23",
     },
@@ -7624,6 +7626,8 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
         sources: &[
             "https://www.mynecchi.com/products_detail/333.htm",
             "https://www.necchishop.com/prodotto/necchi-sweet-ne210/",
+            "https://www.mynecchi.com/download/downloadfile/87/1.htm",
+            "https://www.necchishop.com/prodotto/telaio-ricamo-standard-mis-50x70mm-nch01ax-nch02ax-nch05ax/",
         ],
         checked: "2026-12-23",
     },
@@ -8474,7 +8478,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
         id: "zeng-hsing-ch01ax",
         brand: "Zeng Hsing",
         label: "Zeng Hsing CH01AX",
-        format: Format::Zhs,
+        format: Format::Pes,
         hoops: &[
             HoopPreset {
                 width: 500,
@@ -8490,10 +8494,9 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
         multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
-            "https://www.necchishop.com/prodotto/necchi-nch01ax/",
-            "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
             "https://www.hobbycraft.co.uk/silver-ch01-sewing-and-embroidery-machine/649924-1000",
             "https://abakhan.co.uk/silver-ch01-embroidery-sewing-machine-turquoise.html",
+            "https://www.necchishop.com/wp-content/uploads/2023/02/GUIDA-UTILE-AL-RICAMO.pdf",
         ],
         checked: "2026-12-23",
     },

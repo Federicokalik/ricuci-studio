@@ -39,7 +39,7 @@ flowchart LR
 | P6 | Boolean geometry, holes under overlaps, stitch check, density map | 2026-12-19 |
 | P7 | Lettering and monograms, online font libraries, guided appliqué | 2026-12-22 |
 | P8 | Split over several hoops, simulation, work sheets and 1:1 print, sending to the machine, production queue | 2026-12-23 |
-| P9 | First start with 179 machine models, thread and design library, batch conversion, version history, settings, SVG import, work off the interface thread | 2026-12-23 |
+| P9 | First start with 171 machine models, thread and design library, batch conversion, version history, settings, SVG import, work off the interface thread | 2026-12-23 |
 
 ## Now
 
