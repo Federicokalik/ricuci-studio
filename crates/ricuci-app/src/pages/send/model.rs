@@ -292,6 +292,9 @@ pub(super) fn compute(app: &RicuciApp, key: &ComputedKey) -> Computed {
     let mut cache = StitchCache::new();
     let mut entries: Vec<FileEntry> = Vec::new();
     let mut part_designs: Vec<MachineDesign> = Vec::new();
+    // What the work sheet says for each part: computed with the same plan,
+    // so the division runs once.
+    let mut part_instructions: Vec<String> = Vec::new();
     let mut division_error: Option<String> = None;
 
     if empty {
@@ -313,6 +316,7 @@ pub(super) fn compute(app: &RicuciApp, key: &ComputedKey) -> Computed {
                     );
                     entries.push(entry);
                     part_designs.push(part_output.design);
+                    part_instructions.push(part_instruction(index, &plan.parts));
                 }
             }
             Ok(_) => {
@@ -361,9 +365,9 @@ pub(super) fn compute(app: &RicuciApp, key: &ComputedKey) -> Computed {
             output,
             &entries,
             &part_designs,
+            &part_instructions,
             machine,
             hoop,
-            key.split.as_ref(),
             doc,
         ) {
             Ok(sheet_entry) => sheet = Some(sheet_entry),
@@ -590,9 +594,9 @@ fn build_sheet(
     output: &MachineOutput,
     entries: &[FileEntry],
     part_designs: &[MachineDesign],
+    part_instructions: &[String],
     machine: &MachineProfile,
     hoop: &OwnedHoop,
-    split: Option<&SplitOptions>,
     doc: &Document,
 ) -> Result<SheetEntry, ricuci_print::PrintError> {
     let design = &output.design;
@@ -649,25 +653,17 @@ fn build_sheet(
         .first()
         .map_or_else(String::new, |entry| entry.file.name.clone());
     let subtitle = tr_args("send.sheet_subtitle", &[("file", &first_file)]);
-    let parts = match split {
-        Some(options) if part_designs.len() > 1 => {
-            let mut plan_cache = StitchCache::new();
-            match split::split(doc, &mut plan_cache, options) {
-                Ok(plan) => plan
-                    .parts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, _)| {
-                        part_designs.get(index).map(|design| PartSection {
-                            design: design.clone(),
-                            instruction: part_instruction(index, &plan.parts),
-                        })
-                    })
-                    .collect(),
-                Err(_) => Vec::new(),
-            }
-        }
-        _ => Vec::new(),
+    let parts: Vec<PartSection> = if part_designs.len() > 1 {
+        part_designs
+            .iter()
+            .zip(part_instructions)
+            .map(|(design, instruction)| PartSection {
+                design: design.clone(),
+                instruction: instruction.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
 
     let input = WorkSheetInput {
