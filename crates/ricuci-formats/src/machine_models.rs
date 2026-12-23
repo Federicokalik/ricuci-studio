@@ -34,6 +34,9 @@ pub struct MachineModel {
     pub format: Format,
     /// Embroidery fields (not outer hoop sizes), smallest first.
     pub hoops: &'static [HoopPreset],
+    /// Names of the hoops of [`Self::hoops`] that the machine sews in several
+    /// positions: their field is larger than what the machine sews at once.
+    pub multi_position: &'static [&'static str],
     /// Result of the cross-check.
     pub status: ModelStatus,
     /// Source URLs.
@@ -43,11 +46,22 @@ pub struct MachineModel {
 }
 
 impl MachineModel {
-    /// The largest embroidery field (by area; the later one on a tie).
+    /// Whether the machine sews `hoop` in several positions.
+    #[must_use]
+    pub fn is_multi_position(&self, hoop: &HoopPreset) -> bool {
+        self.multi_position.contains(&hoop.name)
+    }
+
+    /// The hoops the machine sews in one position, smallest first.
+    pub fn single_hoops(&self) -> impl Iterator<Item = &'static HoopPreset> + '_ {
+        self.hoops.iter().filter(|h| !self.is_multi_position(h))
+    }
+
+    /// The largest field the machine sews at once (by area; the later one on
+    /// a tie). Multi-position hoops do not count.
     #[must_use]
     pub fn largest_hoop(&self) -> Option<&'static HoopPreset> {
-        self.hoops
-            .iter()
+        self.single_hoops()
             .max_by_key(|h| u64::from(h.width) * u64::from(h.height))
     }
 }
@@ -106,6 +120,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "8x12 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/aerial",
@@ -182,6 +197,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "9.5x14 IQ (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/altair-2",
@@ -233,6 +249,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "8x12 (std) / Flat Frame / 14x8 Magnetic (limited)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/array",
@@ -252,6 +269,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
             height: 1000,
             name: "4x4 (std) / 4x4 Magnetic / 4x6.7 Multi-Position per position",
         }],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/aurora",
@@ -287,6 +305,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "5x7 (std) / 5x12 Multi-Position per position (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/bloom",
@@ -332,6 +351,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "8x12 (std) / Flat Frame / 14x8 Magnetic (limited)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/capella",
@@ -377,6 +397,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "6.25x10.25 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/flare",
@@ -422,6 +443,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "6.25x10.25 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/flourish-ii",
@@ -448,6 +470,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "8x14 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/luna",
@@ -524,6 +547,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "9.5x14 IQ (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/meridian-2",
@@ -585,6 +609,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "8x12 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/pathfinder",
@@ -675,6 +700,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "11.625x18.25 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/radiance",
@@ -736,6 +762,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "9.5x14 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/reflection",
@@ -827,6 +854,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "10.625x16 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/solaris",
@@ -918,6 +946,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "10.625x16 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/solaris-2",
@@ -1008,6 +1037,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "10.625x16 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/solaris-vision",
@@ -1033,6 +1063,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "8x14 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/ursa-1",
@@ -1099,6 +1130,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "14x14 Jumbo",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/venture-2",
@@ -1145,6 +1177,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "6.25x10.25 (std)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://babylock.com/machines/vesta",
@@ -1206,6 +1239,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-790-PLUS",
@@ -1277,6 +1311,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Jumbo",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-8-Series/BERNINA-880-PLUS",
@@ -1352,6 +1387,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Giant (std) / Giant Magnetic",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-9-Series/BERNINA-990",
@@ -1388,6 +1424,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Accessories-US/Embroidery-Accessories/Embroidery-Hoops-and-Adapters/Large-Oval-Embroidery-Hoop",
@@ -1433,6 +1470,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/NEW-BERNINA-5-Series/BERNINA-500",
@@ -1478,6 +1516,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/NEW-BERNINA-5-Series/BERNINA-535",
@@ -1523,6 +1562,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/NEW-BERNINA-5-Series/BERNINA-540",
@@ -1568,6 +1608,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/NEW-BERNINA-5-Series/BERNINA-570-QE",
@@ -1613,6 +1654,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/NEW-BERNINA-5-Series/BERNINA-580-Liberty-Edition",
@@ -1658,6 +1700,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/NEW-BERNINA-5-Series/BERNINA-590",
@@ -1718,6 +1761,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-700-E",
@@ -1778,6 +1822,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-700-E",
@@ -1838,6 +1883,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-700-PRO",
@@ -1898,6 +1944,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-735",
@@ -1958,6 +2005,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-735-PRO",
@@ -2018,6 +2066,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-770-QE-PLUS",
@@ -2078,6 +2127,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-770-QE-PRO",
@@ -2138,6 +2188,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-790-PLUS",
@@ -2198,6 +2249,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-790-PLUS",
@@ -2258,6 +2310,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-790-PRO",
@@ -2313,6 +2366,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Maxi / Large Magnetic / Large Sticky / Jumbo / Medium Border Clamp (7 Series limit)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-7-Series/BERNINA-790-ULTRA",
@@ -2373,6 +2427,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Jumbo",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Accessories-US/Embroidery-Accessories/Embroidery-Hoops-and-Adapters/Jumbo-Embroidery-Hoop",
@@ -2443,6 +2498,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Jumbo",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-8-Series/BERNINA-880-PLUS",
@@ -2513,6 +2569,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Jumbo",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-8-Series/BERNINA-880-PLUS",
@@ -2588,6 +2645,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Giant (std) / Giant Magnetic",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernina.com/en-US/Machines-US/Series-Overview/BERNINA-9-Series/BERNINA-990",
@@ -2673,6 +2731,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "largest frame (included)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother-usa.com/products/ev1",
@@ -2745,6 +2804,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "36x24 frame (included)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovcx1eeus&cao=hfemba",
@@ -2791,6 +2851,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "EF81 extra large (SA441) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother.co.jp/product/hsm/embropc/index.aspx",
@@ -2898,6 +2959,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "PRPJF360 jumbo",
             },
         ],
+        multi_position: &["PRPJF360 jumbo"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pr1055xeus&cao=hfemba",
@@ -2987,6 +3049,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "PRH300 extra large / PRF300 flat",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pr680weus&cao=hfemba",
@@ -3056,6 +3119,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "8x14 lever frame (included)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovbx1eus&cao=hfemba",
@@ -3127,6 +3191,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "8x14 lever frame (included)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovbx1eeus&cao=hfemba",
@@ -3164,6 +3229,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA441 extra large (EF81)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inov2500deus&cao=hfemba",
@@ -3204,6 +3270,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA440 extra large (EF76)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inov4000deus&cao=hfemba",
@@ -3268,6 +3335,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA447 extra large (EF92)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::OneSource,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovbp2700eus&cao=hfemba",
@@ -3342,6 +3410,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA449S extra large (EF95S) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovbp3700eus&cao=hfemba",
@@ -3383,6 +3452,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "EF85 extra large (SA445)",
             },
         ],
+        multi_position: &["EF85 extra large (SA445)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother.co.za/en/contents/embroidery-machines",
@@ -3414,6 +3484,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "EF71 large (SA434)",
             },
         ],
+        multi_position: &["EF71 large (SA434)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother.com.au/en/sewing-machines/all-sewing-machines/innov-is%20m330e",
@@ -3459,6 +3530,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA441 extra large (EF81)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovnq3700deus&cao=hfemba",
@@ -3503,6 +3575,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "EF81 extra large (SA441) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother.com.au/en/sewing-machines/all-sewing-machines/innov-is%20nv2700",
@@ -3548,6 +3621,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "EF81 extra large (SA441) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother.com.ph/en/sewing-machines/all-sewing-machines/innov-is%20nv800e",
@@ -3594,6 +3668,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "EF81 extra large (SA441) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother.com.au/en/sewing-machines/all-sewing-machines/innov-is%20nv880e",
@@ -3659,6 +3734,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "EF92 extra large (SA447) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother.co.za/en/contents/embroidery-machines",
@@ -3739,6 +3815,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "LL jumbo frame (included)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovxp1eus&cao=hfemba",
@@ -3819,6 +3896,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "LL jumbo frame (included)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovxp2eus&cao=hfemba",
@@ -3899,6 +3977,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "LL jumbo frame (included)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovxp3eus&cao=hfemba",
@@ -3944,6 +4023,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA441 extra large (EF81)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovnq1600eeus&cao=hfemba",
@@ -3988,6 +4068,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA441 extra large (EF81)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovnq1700eeus&cao=hfemba",
@@ -4032,6 +4113,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA441 extra large (EF81)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovnq3550weus&cao=hfemba",
@@ -4061,6 +4143,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA417 regular (EF32) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://help.brother-usa.com/app/answers/detail/a_id/59116/~/maximum-embroidery-area",
@@ -4091,6 +4174,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA417 regular (EF32) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://help.brother-usa.com/app/answers/detail/a_id/59116/~/maximum-embroidery-area",
@@ -4121,6 +4205,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pe535eus&cao=hfemba",
@@ -4151,6 +4236,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pe545eus&cao=hfemba",
@@ -4181,6 +4267,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pe550deus&cao=hfemba",
@@ -4216,6 +4303,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA445 extra large (EF85)",
             },
         ],
+        multi_position: &["SA445 extra large (EF85)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pe770eus&cao=hfemba",
@@ -4256,6 +4344,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA445 extra large (EF85)",
             },
         ],
+        multi_position: &["SA445 extra large (EF85)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pe800eus&cao=hfemba",
@@ -4295,6 +4384,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA445 extra large (EF85)",
             },
         ],
+        multi_position: &["SA445 extra large (EF85)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pe900eus&cao=hfemba",
@@ -4400,6 +4490,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "PRPJF360 jumbo",
             },
         ],
+        multi_position: &["PRPJF360 jumbo"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_pr1060weus&cao=hfemba",
@@ -4441,6 +4532,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "extra large frame",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.manualslib.com/manual/355777/Brother-Pr-600.html?page=224",
@@ -4520,6 +4612,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "PRSFLH200 flat / PRSTH200 tubular",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_prs100eus&cao=hfemba",
@@ -4559,6 +4652,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA445 extra large (EF85)",
             },
         ],
+        multi_position: &["SA445 extra large (EF85)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se1900eus&cao=hfemba",
@@ -4598,6 +4692,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA445 extra large (EF85)",
             },
         ],
+        multi_position: &["SA445 extra large (EF85)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se1950eus&cao=hfemba",
@@ -4637,6 +4732,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA445 extra large (EF85)",
             },
         ],
+        multi_position: &["SA445 extra large (EF85)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se2000eus&cao=hfemba",
@@ -4667,6 +4763,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se600eus&cao=hfemba",
@@ -4697,6 +4794,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se625eus&cao=hfemba",
@@ -4727,6 +4825,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se630eus&cao=hfemba",
@@ -4757,6 +4856,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se700eus&cao=hfemba",
@@ -4787,6 +4887,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se725eus&cao=hfemba",
@@ -4817,6 +4918,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA434 large (EF71)",
             },
         ],
+        multi_position: &["SA434 large (EF71)"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_se750eus&cao=hfemba",
@@ -4842,6 +4944,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "magnetic frame (included)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.brother-usa.com/products/pp1",
@@ -4918,6 +5021,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA449S extra large (EF95S)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovxe1eus&cao=hfemba",
@@ -4993,6 +5097,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA449S extra large (EF95S) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovxe2eus&cao=hfemba",
@@ -5068,6 +5173,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA449S extra large (EF95S)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovxj1eus&cao=hfemba",
@@ -5143,6 +5249,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SA449S extra large (EF95S) included",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://support.brother.com/g/b/colist.aspx?c=us&lang=en&prod=hf_inovxj2eus&cao=hfemba",
@@ -5161,6 +5268,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
             height: 1000,
             name: "SQ10c",
         }],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://usa.elna.com/produit/air-artist/",
@@ -5195,6 +5303,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SQ14e",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-802/",
@@ -5232,6 +5341,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SQ14e",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-808/",
@@ -5278,6 +5388,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Giga hoop",
             },
         ],
+        multi_position: &["Giga hoop"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.elna.com/nl-nl/model_embroidery_expressive-820.php",
@@ -5337,6 +5448,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE28b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-830r/",
@@ -5393,6 +5505,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE28b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-830-creative-edition/",
@@ -5438,6 +5551,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Giga hoop",
             },
         ],
+        multi_position: &["Giga hoop"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.elna.com/nl-nl/model_embroidery_elna-8300.php",
@@ -5498,6 +5612,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE36b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-830l/",
@@ -5559,6 +5674,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE36b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-830l-ce/",
@@ -5588,6 +5704,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE20a",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-850/",
@@ -5618,6 +5735,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE20a",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-860/",
@@ -5667,6 +5785,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "GR",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-920/",
@@ -5738,6 +5857,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "M1",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://global.elna.com/produit/expressive-970/",
@@ -5769,6 +5889,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery set L",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.eversewn.com/hero",
@@ -5794,6 +5915,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Large hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::OneSource,
         sources: &[
             "https://www.eversewn.com/sparrow-x2",
@@ -5834,6 +5956,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "DESIGNER Majestic Hoop (optional)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.hobbysew.com.au/uploads/files/PDFs/diamond_royale_features.pdf",
@@ -5875,6 +5998,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "DESIGNER Majestic Hoop (optional)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://cdn.shopify.com/s/files/1/1106/5488/files/Designer-Line-ComparisonChart.pdf",
@@ -5926,6 +6050,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega Turnable Hoop (optional)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://cdn.shopify.com/s/files/1/1106/5488/files/Designer_Epic_3_Features_Benefits_8.5x11_Canada.pdf",
@@ -5981,6 +6106,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega Turnable Hoop (optional)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.singer.com/pages/husqvarna-viking-designer-epic-3-nordic-frost",
@@ -6000,6 +6126,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
             height: 1500,
             name: "DESIGNER Jewel Hoop",
         }],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://cdn.shopify.com/s/files/1/1106/5488/files/Designer-Line-ComparisonChart.pdf",
@@ -6025,6 +6152,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery Hoop 170x100",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.singer.com/products/husqvarna-viking-designer-quartz-29-sewing-embroidery-machine",
@@ -6071,6 +6199,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "DESIGNER Majestic Hoop (optional)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://cdn.shopify.com/s/files/1/1106/5488/files/DR90-Brochure.pdf",
@@ -6108,6 +6237,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "DESIGNER Royal Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://sewingmachinesplus.com/products/ruby-royale",
@@ -6144,6 +6274,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "DESIGNER Majestic Hoop (optional)",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://prnewswire.com/news-releases/husqvarna-viking-launches-the-designer-sapphire-85-sewing-and-embroidery-machine-301156164.html",
@@ -6174,6 +6305,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Mega Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://manualslib.com/manual/827718/Husqvarna-Viking-Designer-Se.html?page=48",
@@ -6192,6 +6324,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
             height: 1500,
             name: "DESIGNER Jewel Hoop",
         }],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.hobbysew.com.au/uploads/files/PDFs/husq_topaz_25_features.pdf",
@@ -6210,6 +6343,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
             height: 1500,
             name: "DESIGNER Jewel Hoop",
         }],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://cdn.shopify.com/s/files/1/1106/5488/files/Designer-Line-ComparisonChart.pdf",
@@ -6245,6 +6379,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "DESIGNER Royal Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://cdn.shopify.com/s/files/1/1106/5488/files/Designer-Line-ComparisonChart.pdf",
@@ -6271,6 +6406,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "DESIGNER Royal Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.singer.com/pages/husqvarna-viking-topaz-line",
@@ -6311,6 +6447,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE46d",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/cm17/",
@@ -6356,6 +6493,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "GR",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://janome.com/machines/embroidery/horizon-memory-craft-12000",
@@ -6422,6 +6560,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "M1",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.manualsdir.com/manuals/130401/janome-mb-4.html?page=50",
@@ -6451,6 +6590,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "M1",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &["https://www7.janome.co.jp/global/productlineup/mb-4s/"],
         checked: "2026-12-23",
@@ -6522,6 +6662,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "M1",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/mb7/",
@@ -6558,6 +6699,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SQ14e",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/mc1000/",
@@ -6594,6 +6736,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "D Giga",
             },
         ],
+        multi_position: &["D Giga"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.manualsdir.com/manuals/133413/janome-memory-craft-9700.html?page=77",
@@ -6629,6 +6772,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SQ14e",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/memory-craft-100e/",
@@ -6665,6 +6809,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "MA Macro",
             },
         ],
+        multi_position: &["MA Macro"],
         status: ModelStatus::OneSource,
         sources: &["https://sewingmachinesplus.com/products/janome-mc11000"],
         checked: "2026-12-23",
@@ -6706,6 +6851,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "GR",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://janome.com.au/12-days-of-christmas-day-1-quilt-maker-memory-craft-15000/",
@@ -6736,6 +6882,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Giga hoop",
             },
         ],
+        multi_position: &["Giga hoop"],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.manualsdir.com/manuals/132261/janome-350e.html?page=17",
@@ -6786,6 +6933,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "SQ20b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/mc400e/",
@@ -6840,6 +6988,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE28b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/memory-craft-500e/",
@@ -6889,6 +7038,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE28b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &["https://janome.com.au/product/memory-craft-500e-limited-edition/"],
         checked: "2026-12-23",
@@ -6945,6 +7095,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE36b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/mc550e/",
@@ -7005,6 +7156,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE36b",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://janome.com.au/product/memory-craft-550e-limited-edition/",
@@ -7035,6 +7187,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE20a",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/mc9850/",
@@ -7064,6 +7217,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE20a",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www7.janome.co.jp/global/productlineup/mc9850le/",
@@ -7093,6 +7247,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE20a",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::OneSource,
         sources: &["https://janome.com/product/memory-craft-9900"],
         checked: "2026-12-23",
@@ -7119,6 +7274,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "RE20a",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://janome.com.au/product/skyline-s9/",
@@ -7198,6 +7354,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Large tubular frame",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.juki.co.jp/en/news/detail_001030.html",
@@ -7223,6 +7380,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Master Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.singer.com/products/pfaff-creative-master-hoop-240-x-150-mm",
@@ -7253,6 +7411,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Creative 2140 rectangular hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::OneSource,
         sources: &[
             "https://www.manualowl.com/m/Pfaff/creative-2140/Manual/333548?page=10",
@@ -7287,6 +7446,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Elite Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://media.rainpos.com/5748/Pfaff_2025_CreativeLineComparisonChart_11x8.5.pdf",
@@ -7334,6 +7494,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Grand Dream Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://cdn.shoplightspeed.com/shops/624750/files/56596133/features-benefits-c45.pdf",
@@ -7367,6 +7528,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Master Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://europe.singer.com/products/pfaff-creative-ambition-640-sewing-and-embroidery-machine",
@@ -7392,6 +7554,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Deluxe Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://media.rainpos.com/5748/PFAFF_Creative_Elevate680_Features_Bennefits_8.pdf",
@@ -7422,6 +7585,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery Hoop 170x100",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://thesewingstudio.co.uk/cdn/shop/files/PFAFF-CreativeExpect350-En-A4-FeaturesAndBenefits.pdf",
@@ -7462,6 +7626,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Grand Dream Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://media.rainpos.com/7510/PFAFF_creative_expression_750_A4_OnePager_PRINT_1.pdf",
@@ -7518,6 +7683,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Grand Dream Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://europe.singer.com/products/pfaff-creative-icon-2-sewing-and-embroidery-machine",
@@ -7561,6 +7727,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Grand Turnable Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://media.rainpos.com/5748/PFAFF_CI3_FeaturesAndBenefits_EN_8.5x11_2026.pdf",
@@ -7597,6 +7764,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Grand Dream Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://media.rainpos.com/2818/PFAFF_CreativePerformance950.pdf",
@@ -7637,6 +7805,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Deluxe Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.singer.com/products/pfaff-creative-deluxe-hoop-360-x-200-mm",
@@ -7680,6 +7849,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "creative Deluxe Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.singer.com/products/pfaff-creative-deluxe-hoop-360-x-200-mm",
@@ -7723,6 +7893,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Large Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.manualslib.com/manual/2124840/Singer-Em9305.html",
@@ -7754,6 +7925,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Large Hoop 10x6",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://hobbysew.com.au/uploads/files/PDFs/Singer_XL580_Futura.pdf",
@@ -7788,6 +7960,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Large Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://ukhelp.singer.com/en-GB/endless-hoop-support-581078",
@@ -7819,6 +7992,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery Hoop 170x100",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.manualslib.com/manual/3136945/Singer-Se9150.html",
@@ -7837,6 +8011,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
             height: 1000,
             name: "Embroidery Hoop 170x100",
         }],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.manualslib.com/products/Singer-Se9155-13416554.html",
@@ -7866,6 +8041,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery Hoop 170x100",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.singer.com/products/singer-se9180-sewing-and-embroidery-machine",
@@ -7899,6 +8075,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery Hoop 170x100",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://singerindia.com/wp-content/uploads/2025/12/Singer-SE9185-.pdf",
@@ -7931,6 +8108,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "900E Embroidery Hoop 170x100",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.singer.com/products/singer-smart-heavy-duty-900e-embroidery-attachment",
@@ -7952,6 +8130,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
             height: 1000,
             name: "905E Embroidery Hoop 170x100",
         }],
+        multi_position: &[],
         status: ModelStatus::OneSource,
         sources: &[
             "https://www.fust.ch/fr/maison/repassage-couture/machine-a-coudre/singer-set-heavy-duty-9125-905e/p/10843046",
@@ -7986,6 +8165,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Large Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://ukhelp.singer.com/en-GB/endless-hoop-support-581078",
@@ -8017,6 +8197,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery Hoop L",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.bernette.com/en/models/bernette-chicago-7",
@@ -8042,6 +8223,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery set 120x180",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.hobbycraft.co.uk/silver-ch01-sewing-and-embroidery-machine/649924-1000",
@@ -8067,6 +8249,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Standard frame 120x180",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::OneSource,
         sources: &[
             "https://www.cucireonline.com/en-gb/products/machine-for-sewing-and-embroidery-necchi-logica-nch05ax-with-5-years-of-warranty",
@@ -8096,6 +8279,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Embroidery set L",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.eversewn.com/hero",
@@ -8121,6 +8305,7 @@ pub static MACHINE_MODELS: &[MachineModel] = &[
                 name: "Large Hoop",
             },
         ],
+        multi_position: &[],
         status: ModelStatus::Confirmed,
         sources: &[
             "https://www.eversewn.com/sparrow-x2",

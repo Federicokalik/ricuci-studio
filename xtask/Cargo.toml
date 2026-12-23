@@ -13,6 +13,7 @@ ricuci-doc.workspace = true
 ricuci-formats.workspace = true
 ricuci-geom.workspace = true
 ricuci-stitch.workspace = true
+ricuci-text.workspace = true
 
 [lints]
 workspace = true

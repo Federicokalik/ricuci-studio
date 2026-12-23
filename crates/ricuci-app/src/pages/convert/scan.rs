@@ -77,8 +77,9 @@ fn readable_extension(name: &str) -> bool {
         .any(|format| format.extension().eq_ignore_ascii_case(extension))
 }
 
-/// The Windows attributes of a cloud placeholder (review P9, m7).
-#[cfg(not(target_arch = "wasm32"))]
+/// The Windows attributes of a cloud placeholder (review P9, m7). Only
+/// Windows has them; the tests check the bits everywhere.
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
 fn is_cloud_flags(attributes: u32) -> bool {
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;

@@ -8,15 +8,15 @@
 Ricuci Studio studia PE-DESIGN 11 per capire che cosa deve fare un programma di
 ricamo. Il codice di Ricuci deve restare suo, anche sul piano legale (Direttiva
 UE 2009/24/CE, L. 633/1941 art. 64-ter e 64-quater). Lo studio avviene in
-la cartella della stanza sporca, che contiene note di analisi, dati
-grezzi ed evidenze REA (`re/`, `investigation.cany/`). Il protocollo è in
-il README della stanza sporca.
+una cartella locale fuori da questo repository, la stanza sporca, che contiene
+note di analisi, dati grezzi ed evidenze REA (`re/`, `investigation.cany/`). Il
+protocollo è nel README di quella cartella.
 
 ## Decisione
 
 - Questo repository è la **stanza pulita**. Contiene solo spec comportamentali in
   parole nostre (`spec/`), campioni creati da noi (`samples/`) e il nostro codice.
-- La **stanza sporca** resta fuori: la cartella `re/` della stanza sporca, le evidenze REA, gli
+- La **stanza sporca** resta fuori: la sua cartella `re/`, le evidenze REA, gli
   output di decompilatori e i binari di PE-DESIGN non entrano mai qui, né per
   copia né per citazione.
 - Chi implementa legge solo `spec/`, `samples/` e i documenti di questo

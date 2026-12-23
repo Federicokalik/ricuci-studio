@@ -319,4 +319,4 @@ repository (ADR 0007).
 
 ## Decisioni
 
-Vedi il [registro degli ADR](adr/README.md).
+Vedi il [registro degli ADR](adr/README.it.md).

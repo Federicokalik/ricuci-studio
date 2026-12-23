@@ -379,7 +379,7 @@ fn every_checked_model_makes_a_valid_machine() {
         assert_eq!(storage::validate(&machine), Ok(()), "{}", model.id);
         assert_eq!(
             machine.hoops.len(),
-            model.hoops.len().min(MAX_HOOPS),
+            model.single_hoops().count().min(MAX_HOOPS),
             "{}",
             model.id
         );

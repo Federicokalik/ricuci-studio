@@ -67,10 +67,13 @@ fn the_first_start_leads_to_the_hoop_of_the_machine() {
     let machine = app.machines.current().expect("the machine is current");
     assert_eq!(machine.name, model.label);
     assert_eq!(machine.format, model.format);
-    assert_eq!(machine.hoops.len(), model.hoops.len());
+    // The multi-position 5x12 hoop is not a field the PE800 sews at once.
+    assert_eq!(machine.hoops.len(), model.single_hoops().count());
+    assert!(machine.hoops.len() < model.hoops.len());
     let hoop = &app.editor().document().hoop;
     assert!((hoop.width_mm - f64::from(largest.width) / 10.0).abs() < 1e-9);
     assert!((hoop.height_mm - f64::from(largest.height) / 10.0).abs() < 1e-9);
+    assert!((hoop.width_mm - 130.0).abs() < 1e-9 && (hoop.height_mm - 180.0).abs() < 1e-9);
 }
 
 #[test]

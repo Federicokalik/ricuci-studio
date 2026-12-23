@@ -1,6 +1,16 @@
 Ricuci Studio
 =============
 
+English summary. The code of this repository is licensed under
+AGPL-3.0-or-later (see LICENSE). The parts listed below keep their own
+licence notices: machine-format code ported from the Ricuci converter (MIT,
+relicensed here by its author), from pyembroidery (MIT) and from
+libembroidery (zlib); thread
+catalogues from Ink/Stitch (GPL-3.0-or-later) and KXStitch
+(GPL-2.0-or-later, used under GPL-3.0); fonts under the SIL Open Font
+License 1.1; a test corpus under MIT. The notices below are in Italian; the
+licence texts quoted in them are the originals.
+
 Il codice di questo repository è distribuito sotto AGPL-3.0-or-later (vedi
 LICENSE), salvo le parti elencate qui sotto, che conservano anche le loro
 note di licenza (ADR 0007, ADR 0011).
@@ -95,8 +105,21 @@ disegni di esempio che l'autore rilascia con il convertitore.
 Font
 ----
 
-I font in crates/ricuci-app/assets/fonts/ sono sotto SIL Open Font License
-1.1, con la licenza accanto ai file.
+I font in crates/ricuci-app/assets/fonts/ (interfaccia) e in
+crates/ricuci-text/fonts/ (lettering) sono sotto SIL Open Font License 1.1,
+con la licenza accanto ai file. Il logo in docs/assets/ usa i contorni di
+Instrument Serif. Gli archivi della Release contengono le licenze nella
+cartella licenses/.
+
+Dati di fatto
+-------------
+
+data/machines/models.csv elenca modelli di macchina e misure dei telai
+ricavati dalle pagine dei produttori e dei rivenditori indicate nella colonna
+sources (verifica del 2026-12-23). crates/ricuci-text/catalog/google-fonts.tsv
+elenca nomi, licenze e percorsi delle famiglie di https://github.com/google/fonts
+a un commit fissato (vedi xtask/src/fonts_catalog.rs); i font si scaricano
+solo su richiesta dell'utente, con la loro licenza.
 
 Cataloghi dei fili
 ------------------

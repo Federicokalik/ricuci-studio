@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "ricuci-app"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "eframe",
  "egui_kittest",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "ricuci-doc"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "miniz_oxide 0.9.1",
  "ricuci-geom",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "ricuci-formats"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "ricuci-doc",
  "ricuci-threads",
@@ -3054,11 +3054,11 @@ dependencies = [
 
 [[package]]
 name = "ricuci-geom"
-version = "0.1.0"
+version = "0.0.9-alpha"
 
 [[package]]
 name = "ricuci-jobs"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "ricuci-doc",
  "ricuci-formats",
@@ -3067,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "ricuci-print"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "miniz_oxide 0.9.1",
  "pdf-writer",
@@ -3077,14 +3077,14 @@ dependencies = [
 
 [[package]]
 name = "ricuci-stitch"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "ricuci-geom",
 ]
 
 [[package]]
 name = "ricuci-text"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "ricuci-geom",
  "serde_json",
@@ -3095,11 +3095,11 @@ dependencies = [
 
 [[package]]
 name = "ricuci-threads"
-version = "0.1.0"
+version = "0.0.9-alpha"
 
 [[package]]
 name = "ricuci-worker"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "js-sys",
  "ricuci-jobs",
@@ -4823,13 +4823,14 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.0.9-alpha"
 dependencies = [
  "cargo_metadata",
  "ricuci-doc",
  "ricuci-formats",
  "ricuci-geom",
  "ricuci-stitch",
+ "ricuci-text",
 ]
 
 [[package]]

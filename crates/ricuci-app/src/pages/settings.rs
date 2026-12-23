@@ -17,9 +17,7 @@ use crate::actions::Action;
 use crate::app::RicuciApp;
 use crate::editor::{Mode, PanelStyle};
 use crate::fonts;
-use crate::i18n::tr;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::i18n::tr_args;
+use crate::i18n::{tr, tr_args};
 use crate::pages::{self, Page};
 use crate::palette::normalize;
 use crate::settings::{ACCENTS, Settings, SettingsError, ThemeChoice};
@@ -51,10 +49,12 @@ enum Section {
     Recent,
     /// Redo of the first start.
     FirstStart,
+    /// Version, licence and source code (AGPL-3.0, ADR 0007 and ADR 0031).
+    About,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const SECTIONS: [Section; 7] = [
+const SECTIONS: [Section; 8] = [
     Section::General,
     Section::Editor,
     Section::Library,
@@ -62,16 +62,18 @@ const SECTIONS: [Section; 7] = [
     Section::Machines,
     Section::Recent,
     Section::FirstStart,
+    Section::About,
 ];
 
 #[cfg(target_arch = "wasm32")]
-const SECTIONS: [Section; 6] = [
+const SECTIONS: [Section; 7] = [
     Section::General,
     Section::Editor,
     Section::Library,
     Section::Shortcuts,
     Section::Machines,
     Section::FirstStart,
+    Section::About,
 ];
 
 /// Persistent state of the page between frames.
@@ -325,6 +327,7 @@ fn section_title(section: Section) -> &'static str {
         Section::Machines => tr("settings.section_machines"),
         Section::Recent => tr("settings.section_recent"),
         Section::FirstStart => tr("settings.section_first_start"),
+        Section::About => tr("settings.section_about"),
     }
 }
 
@@ -405,6 +408,10 @@ fn section_matches(section: Section, query: &str) -> bool {
             ],
         ),
         Section::FirstStart => text_matches(query, &[tr("settings.first_start_redo")]),
+        Section::About => text_matches(
+            query,
+            &[tr("settings.about_licence"), tr("settings.about_source")],
+        ),
     }
 }
 
@@ -525,6 +532,10 @@ fn section_body(
         Section::Machines => machines_section(ui, p, filter),
         Section::Recent => recent_section(ui, p, settings, filter),
         Section::FirstStart => first_start_section(ui, p, filter),
+        Section::About => {
+            about_section(ui, p, filter);
+            None
+        }
     }
 }
 
@@ -1350,6 +1361,36 @@ fn first_start_section(ui: &mut Ui, _p: &Palette, filter: Option<&str>) -> Optio
     } else {
         None
     }
+}
+
+/// The public source of the program (ADR 0031).
+const SOURCE_URL: &str = "https://github.com/Federicokalik/ricuci-studio";
+
+/// Version, licence and a link to the source: the AGPL asks to offer the
+/// source to whoever uses the program, the web demo included. The link opens
+/// only on a click (ADR 0008).
+fn about_section(ui: &mut Ui, p: &Palette, filter: Option<&str>) {
+    if !visible(
+        filter,
+        &[tr("settings.about_licence"), tr("settings.about_source")],
+    ) {
+        return;
+    }
+    ui.label(
+        RichText::new(tr_args(
+            "settings.about_version",
+            &[("version", env!("CARGO_PKG_VERSION"))],
+        ))
+        .color(p.ink),
+    );
+    ui.add_space(4.0);
+    ui.label(RichText::new(tr("settings.about_licence")).color(p.ink2));
+    ui.add_space(8.0);
+    ui.hyperlink_to(tr("settings.about_source"), SOURCE_URL);
+    ui.hyperlink_to(
+        tr("settings.about_notice"),
+        format!("{SOURCE_URL}/blob/main/NOTICE"),
+    );
 }
 
 fn confirm_modal(ctx: &egui::Context, p: &Palette) -> Option<ConfirmChoice> {

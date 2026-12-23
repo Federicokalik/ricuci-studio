@@ -1,0 +1,121 @@
+# Release of Ricuci Studio (ADR 0031, point 10): on a tag `v*`, unsigned
+# binaries for Windows, Linux and macOS plus the web bundle, in a prerelease.
+# Every archive carries LICENSE, NOTICE and the licences of fonts and data.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: binary (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x86_64
+            exe: ricuci-app.exe
+          - os: ubuntu-latest
+            name: linux-x86_64
+            exe: ricuci-app
+          - os: macos-latest
+            name: macos-arm64
+            exe: ricuci-app
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux libraries for eframe
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p ricuci-app
+      - name: Archive
+        shell: bash
+        run: |
+          dir="ricuci-studio-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          mkdir -p "$dir/licenses"
+          cp "target/release/${{ matrix.exe }}" "$dir/"
+          cp LICENSE NOTICE README.md README.it.md "$dir/"
+          cp crates/ricuci-app/assets/fonts/OFL-*.txt crates/ricuci-text/fonts/OFL-*.txt "$dir/licenses/"
+          cp data/threads/inkstitch/LICENSE "$dir/licenses/inkstitch-LICENSE.txt"
+          cp data/threads/kxstitch/COPYING "$dir/licenses/kxstitch-COPYING.txt"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip "$dir.zip" "$dir" > /dev/null
+            echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
+          else
+            tar -czf "$dir.tar.gz" "$dir"
+            echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  web:
+    name: web bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - name: Web bundle
+        run: cargo xtask wasm
+      - name: Archive
+        shell: bash
+        run: |
+          dir="ricuci-studio-${GITHUB_REF_NAME}-web"
+          mkdir -p "$dir/licenses"
+          cp -r dist/. "$dir/"
+          cp LICENSE NOTICE "$dir/"
+          cp crates/ricuci-app/assets/fonts/OFL-*.txt crates/ricuci-text/fonts/OFL-*.txt "$dir/licenses/"
+          cp data/threads/inkstitch/LICENSE "$dir/licenses/inkstitch-LICENSE.txt"
+          cp data/threads/kxstitch/COPYING "$dir/licenses/kxstitch-COPYING.txt"
+          zip -qr "$dir.zip" "$dir"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web
+          path: ricuci-studio-*-web.zip
+          if-no-files-found: error
+
+  release:
+    name: prerelease
+    needs: [native, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Create the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ ! -f "$notes" ]; then
+            echo "missing release notes: $notes"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" assets/* \
+            --prerelease \
+            --title "Ricuci Studio ${GITHUB_REF_NAME#v}" \
+            --notes-file "$notes"
