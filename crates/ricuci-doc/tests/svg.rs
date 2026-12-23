@@ -61,7 +61,6 @@ fn shapes_strokes_and_units_become_objects() {
 }
 
 #[test]
-#[ignore = "P9 T: nearest"]
 fn colours_go_to_the_nearest_thread_of_the_palette() {
     let options = SvgOptions {
         palette: vec![0x00FF_0000, 0x0000_0000],
