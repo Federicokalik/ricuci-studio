@@ -591,6 +591,10 @@ impl RicuciApp {
                 }
                 self.file_path = if native { path } else { None };
                 self.set_design(editor);
+                // The versions of an opened document start loading now.
+                if let Some(id) = self.document_id().map(str::to_owned) {
+                    self.versions.prefetch(&id);
+                }
                 let args = [
                     ("file", file.as_str()),
                     ("stitches", stitches.as_str()),
@@ -738,6 +742,17 @@ impl RicuciApp {
         }
     }
 
+    /// The id of the open document, made now when it has none; a new id has no
+    /// versions yet, and the store knows it at once.
+    fn ensure_id(&mut self) -> String {
+        let had = self.document_id().is_some();
+        let id = self.editor.ensure_document_id(new_document_id);
+        if !had {
+            self.versions.begin_new(&id);
+        }
+        id
+    }
+
     /// The id of the open document, made on the first save or version.
     #[must_use]
     pub fn document_id(&self) -> Option<&str> {
@@ -759,7 +774,7 @@ impl RicuciApp {
         name: Option<&str>,
         auto: bool,
     ) -> Result<u64, crate::versions::VersionStoreError> {
-        let id = self.editor.ensure_document_id(new_document_id);
+        let id = self.ensure_id();
         self.editor.refresh();
         let bytes = native::save(
             self.editor.document(),
@@ -908,7 +923,7 @@ impl RicuciApp {
     /// Saves the document as `.ric`: to its path when it has one and `save_as`
     /// is false, otherwise with the save dialog or a browser download.
     pub(crate) fn save_native(&mut self, ctx: &egui::Context, save_as: bool) {
-        self.editor.ensure_document_id(new_document_id);
+        self.ensure_id();
         let bytes = native::save(
             self.editor.document(),
             &SaveMeta {

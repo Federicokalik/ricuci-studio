@@ -456,6 +456,26 @@ impl VersionStore {
         }
     }
 
+    /// `doc_id` was just made: it has no versions anywhere, so there is
+    /// nothing to wait for (in the browser the first version would otherwise
+    /// wait for an IndexedDB read; live run of P9).
+    pub fn begin_new(&self, doc_id: &str) {
+        if !ricuci_doc::is_document_id(doc_id) {
+            return;
+        }
+        let mut inner = lock_inner(&self.inner);
+        inner.docs.entry(doc_id.to_owned()).or_insert_with(|| Doc {
+            loaded: true,
+            ..Doc::default()
+        });
+    }
+
+    /// Starts reading the versions of `doc_id` (browser: asynchronously), so
+    /// that they are ready when the history or a new version needs them.
+    pub fn prefetch(&self, doc_id: &str) {
+        let _ = self.list(doc_id);
+    }
+
     /// Loads `doc_id` on first use.
     fn ensure_loaded(place: &Place, inner: &mut Inner, doc_id: &str) {
         if inner.docs.get(doc_id).is_some_and(|doc| doc.loaded) {
