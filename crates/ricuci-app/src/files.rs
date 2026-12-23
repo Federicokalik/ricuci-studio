@@ -1171,7 +1171,9 @@ pub fn now_iso_utc() -> String {
     iso_from_unix_seconds(now_unix_seconds())
 }
 
-fn now_unix_seconds() -> i64 {
+/// Current UTC time, seconds since 1970.
+#[must_use]
+pub fn now_unix_seconds() -> i64 {
     #[cfg(not(target_arch = "wasm32"))]
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -39,6 +39,7 @@ pub(crate) mod stored;
 pub mod theme;
 pub mod threads;
 pub mod trama;
+pub mod versions;
 pub mod view;
 
 pub use app::{RicuciApp, StartOptions};

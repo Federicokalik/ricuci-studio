@@ -924,6 +924,23 @@ impl Editor {
         self.history.mark_saved();
     }
 
+    /// The id of the document, made with `make` the first time (ADR 0028,
+    /// point 1). The id is metadata: no Annulla step, the document does not
+    /// become changed.
+    pub fn ensure_document_id(&mut self, make: impl FnOnce() -> String) -> String {
+        if let Some(id) = self
+            .doc
+            .id
+            .as_ref()
+            .filter(|id| ricuci_doc::is_document_id(id))
+        {
+            return id.clone();
+        }
+        let id = make();
+        self.doc.id = Some(id.clone());
+        id
+    }
+
     /// After every change: export and mesh are stale, and the selection keeps
     /// only objects that still exist.
     fn changed(&mut self) {

@@ -327,6 +327,12 @@ pub struct RicuciApp {
     /// until [`Self::start_with_saved_settings`] reads the saved ones: the
     /// interface tests never touch the data folder.
     pub settings: crate::settings::SettingsStore,
+    /// The version history (ADR 0028). In memory until
+    /// [`Self::start_with_saved_settings`].
+    pub versions: crate::versions::VersionStore,
+    /// When the last version was recorded: `ctx` time in seconds and the
+    /// editor generation it saw.
+    version_clock: (f64, u64),
 }
 
 impl RicuciApp {
@@ -425,6 +431,8 @@ impl RicuciApp {
             split: None,
             picked_folder: None,
             settings: crate::settings::SettingsStore::session(crate::settings::Settings::default()),
+            versions: crate::versions::VersionStore::session(),
+            version_clock: (0.0, 0),
         };
         // The real app, which draws on wgpu; the interface tests start the
         // jobs themselves when they want them off the thread.
@@ -645,6 +653,102 @@ impl RicuciApp {
         }
     }
 
+    /// The id of the open document, made on the first save or version.
+    #[must_use]
+    pub fn document_id(&self) -> Option<&str> {
+        self.editor
+            .document()
+            .id
+            .as_deref()
+            .filter(|id| ricuci_doc::is_document_id(id))
+    }
+
+    /// Records the open document as a version (named or not, automatic or
+    /// not). Returns its number.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::versions::VersionStoreError`] when the store refuses it.
+    pub fn record_version(
+        &mut self,
+        name: Option<&str>,
+        auto: bool,
+    ) -> Result<u64, crate::versions::VersionStoreError> {
+        let id = self.editor.ensure_document_id(new_document_id);
+        self.editor.refresh();
+        let bytes = native::save(
+            self.editor.document(),
+            &SaveMeta {
+                saved_at: files::now_iso_utc(),
+                app: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+        )
+        .map_err(|_| crate::versions::VersionStoreError::TooLarge)?;
+        let summary = ricuci_doc::versions::summary(
+            self.editor.document(),
+            Some(&self.editor.output().design),
+        );
+        let seq =
+            self.versions
+                .record(&id, &bytes, name, auto, summary, files::now_unix_seconds())?;
+        self.version_clock.1 = self.editor.generation();
+        Ok(seq)
+    }
+
+    /// Restores version `seq` of the open document as one Annulla step,
+    /// after recording the current state as a version (ADR 0028, point 5).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::versions::VersionStoreError`] when the version does not read
+    /// or the store refuses the version of the current state.
+    pub fn restore_version(&mut self, seq: u64) -> Result<(), crate::versions::VersionStoreError> {
+        use crate::versions::VersionStoreError;
+        let id = self
+            .document_id()
+            .map(str::to_owned)
+            .ok_or(VersionStoreError::NotFound)?;
+        let bytes = self.versions.load(&id, seq)?;
+        let mut restored = native::load(&bytes).map_err(|_| VersionStoreError::Corrupt)?;
+        restored.id = Some(id);
+        if self.editor.is_dirty() || self.editor.generation() != self.version_clock.1 {
+            self.record_version(None, true)?;
+        }
+        if self.execute_command(
+            Command::Restore {
+                document: Box::new(restored),
+            },
+            CommandKind::Restore,
+        ) {
+            Ok(())
+        } else {
+            Err(VersionStoreError::Corrupt)
+        }
+    }
+
+    /// An automatic version every [`crate::versions::AUTOSAVE_SECS`] while
+    /// the design changes, when the setting is on.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        self.versions.poll();
+        let now = ctx.input(|i| i.time);
+        let generation = self.editor.generation();
+        let changed = self.editor.is_dirty() && generation != self.version_clock.1;
+        if !changed {
+            // The clock starts again from the first change.
+            self.version_clock.0 = now;
+            return;
+        }
+        if !self.settings.current().autosave || self.editor.document().objects.is_empty() {
+            return;
+        }
+        if now - self.version_clock.0 >= crate::versions::AUTOSAVE_SECS {
+            self.version_clock.0 = now;
+            let _ = self.record_version(None, true);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        }
+    }
+
     /// The page the window shows.
     #[must_use]
     pub fn page(&self) -> Page {
@@ -719,6 +823,7 @@ impl RicuciApp {
     /// Saves the document as `.ric`: to its path when it has one and `save_as`
     /// is false, otherwise with the save dialog or a browser download.
     pub(crate) fn save_native(&mut self, ctx: &egui::Context, save_as: bool) {
+        self.editor.ensure_document_id(new_document_id);
         let bytes = native::save(
             self.editor.document(),
             &SaveMeta {
@@ -952,6 +1057,7 @@ impl RicuciApp {
         let mut store = crate::settings::SettingsStore::default();
         store.ensure_loaded();
         self.settings = store;
+        self.versions = crate::versions::VersionStore::platform();
         self.apply_settings(ctx);
         let opened = self.file_path.is_some()
             || self.canvas.bench.is_some()
@@ -1006,6 +1112,7 @@ impl RicuciApp {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.sync_settings(&ctx);
+        self.autosave(&ctx);
         let palette = theme::palette_of(ui);
         self.theme_is_dark = ctx.theme() == egui::Theme::Dark;
         self.smooth_zoom = canvas::smooth_zoom(ui);
@@ -1367,6 +1474,8 @@ impl RicuciApp {
                 FileEvent::SavedNative { name, path } => {
                     self.editor.set_file_name(name.clone());
                     self.editor.mark_saved();
+                    // Every save is a version (ADR 0028, point 3).
+                    let _ = self.record_version(None, false);
                     if let Some(path) = &path {
                         self.remember_recent(path);
                     }
@@ -2245,6 +2354,37 @@ fn file_error_text(err: FileError) -> &'static str {
         FileError::DiskRead => tr("error.disk_read"),
         FileError::DiskWrite => tr("error.disk_write"),
     }
+}
+
+/// A new document id (ADR 0028, point 1): the SHA-256 of the time, the
+/// process, a counter and, in the browser, `Math.random`. It only needs to be
+/// unique on this computer; it is not a secret.
+fn new_document_id() -> String {
+    use sha2::{Digest, Sha256};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut hash = Sha256::new();
+    hash.update(
+        COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_le_bytes(),
+    );
+    hash.update(files::now_unix_seconds().to_le_bytes());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        hash.update(nanos.to_le_bytes());
+        hash.update(std::process::id().to_le_bytes());
+    }
+    #[cfg(target_arch = "wasm32")]
+    for _ in 0..4 {
+        hash.update(js_sys::Math::random().to_le_bytes());
+    }
+    let digest = hash.finalize();
+    let mut random = [0_u8; 16];
+    random.copy_from_slice(&digest[..16]);
+    ricuci_doc::document_id(random)
 }
 
 impl eframe::App for RicuciApp {
