@@ -523,18 +523,16 @@ impl RicuciApp {
                 }
                 self.file_path = if native { path } else { None };
                 self.set_design(editor);
-                let text = tr_args(
-                    if imported {
-                        "message.imported_svg"
-                    } else {
-                        "message.opened"
-                    },
-                    &[
-                        ("file", &file),
-                        ("stitches", &stitches),
-                        ("colors", &colors),
-                    ],
-                );
+                let args = [
+                    ("file", file.as_str()),
+                    ("stitches", stitches.as_str()),
+                    ("colors", colors.as_str()),
+                ];
+                let text = if imported {
+                    tr_args("message.imported_svg", &args)
+                } else {
+                    tr_args("message.opened", &args)
+                };
                 self.message = Some(MessageState::new(text, false, svg_notes));
                 Ok(())
             }
