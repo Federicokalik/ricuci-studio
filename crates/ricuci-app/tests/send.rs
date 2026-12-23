@@ -97,6 +97,29 @@ fn every_existing_file_is_listed_and_nothing_is_written() {
 }
 
 #[test]
+fn an_empty_file_is_replaced_without_asking() {
+    let dir = temp_folder("empty");
+    let destination = Destination::Folder(dir.clone());
+    std::fs::write(dir.join("a.pes"), b"").unwrap();
+    std::fs::write(dir.join("b.pes"), b"old b").unwrap();
+    let files = [file("a.pes", b"1"), file("b.pes", b"2")];
+    // Only the file with something inside is listed.
+    assert_eq!(
+        write_files(&files, &destination, false),
+        Err(SendError::Exists(vec!["b.pes".into()]))
+    );
+    assert_eq!(std::fs::read(dir.join("a.pes")).unwrap(), b"");
+
+    assert_eq!(
+        write_files(&files[..1], &destination, false).unwrap(),
+        ["a.pes"]
+    );
+    assert_eq!(std::fs::read(dir.join("a.pes")).unwrap(), b"1");
+    assert_eq!(names_in(&dir), ["a.pes", "b.pes"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_folder_with_the_name_of_a_file_is_never_replaced() {
     let dir = temp_folder("folder-name");
     std::fs::create_dir(dir.join("b.pes")).unwrap();

@@ -63,6 +63,7 @@ fn write_all(
         match fs::symlink_metadata(inside(folder, &file.name)?) {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(_) => return Err(refused(folder, &file.name)),
+            Ok(metadata) if is_leftover(&metadata) => {}
             Ok(_) if !replace => existing.push(file.name.clone()),
             // A folder is never replaced by a file.
             Ok(metadata) if metadata.is_dir() => return Err(refused(folder, &file.name)),
@@ -84,7 +85,14 @@ fn write_all(
     Ok(())
 }
 
-/// Temporary file, `sync_all`, rename, read back and compare. An error leaves
+/// An empty file is no design: a send that was cut short left it to keep the
+/// name (see [`write_one`]). It is replaced without asking.
+fn is_leftover(metadata: &fs::Metadata) -> bool {
+    metadata.is_file() && metadata.len() == 0
+}
+
+/// Temporary file, `sync_all`, rename, `sync_all` of the file under its final
+/// name, read back and compare. An error leaves
 /// neither the temporary file nor an unverified file.
 fn write_one(
     file: &OutFile,
@@ -100,19 +108,37 @@ fn write_one(
     // with an empty file of ours: this fails when the name is in use, so a
     // file that appeared after the check is safe. (A hard link would do it in
     // one step, but the file systems of USB keys have none.)
-    if !replace && let Err(e) = OpenOptions::new().write(true).create_new(true).open(&path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(if e.kind() == ErrorKind::AlreadyExists {
-            SendError::Exists(vec![file.name.clone()])
-        } else {
-            refused(folder, &file.name)
-        });
+    let mut placeholder = false;
+    if !replace {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => placeholder = true,
+            Err(e)
+                if e.kind() == ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&path).is_ok_and(|m| is_leftover(&m)) => {}
+            Err(e) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(if e.kind() == ErrorKind::AlreadyExists {
+                    SendError::Exists(vec![file.name.clone()])
+                } else {
+                    refused(folder, &file.name)
+                });
+            }
+        }
     }
     if fs::rename(&temporary, &path).is_err() {
         let _ = fs::remove_file(&temporary);
-        if !replace {
+        if placeholder {
             let _ = fs::remove_file(&path);
         }
+        return Err(refused(folder, &file.name));
+    }
+    // Windows syncs only a file that is open for writing.
+    let synced = OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|f| f.sync_all());
+    if synced.is_err() {
+        let _ = fs::remove_file(&path);
         return Err(refused(folder, &file.name));
     }
     // The new name is in the folder, which has its own cache on Unix. Not
@@ -273,6 +299,17 @@ mod tests {
         );
         assert_eq!(result, Err(SendError::Missing));
         assert_eq!(written, ["a.pes"]);
+    }
+
+    #[test]
+    fn an_empty_file_that_appears_after_the_check_is_replaced() {
+        let dir = temp_folder("race-empty");
+        fs::write(dir.join("a.pes"), b"").unwrap();
+        let sent = file("a.pes", 9);
+        assert_eq!(write_one(&sent, &dir, false, &|p| fs::read(p)), Ok(()));
+        assert_eq!(fs::read(dir.join("a.pes")).unwrap(), sent.bytes);
+        assert_eq!(names_in(&dir), ["a.pes"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
