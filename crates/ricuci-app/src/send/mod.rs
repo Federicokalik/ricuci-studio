@@ -15,12 +15,15 @@
 //!     no reserved name, no control character; the path stays inside the
 //!     destination (checked after joining);
 //!   - an existing file is never replaced unless `replace` is set: the result
-//!     lists it in [`SendError::Exists`] and nothing is written;
+//!     lists it in [`SendError::Exists`] and nothing is written. An empty
+//!     file is the leftover of a send that was cut short, not a design: it is
+//!     replaced and not listed;
 //!   - space: refused before writing when the free space of a drive is less
 //!     than the bytes plus 64 KiB;
-//!   - atomic write (temporary name, `sync_all`, rename), then the file is
-//!     read back and compared byte by byte; a difference is
-//!     [`SendError::Verify`];
+//!   - atomic write (temporary name, `sync_all`, rename, `sync_all` again
+//!     under the final name), then the file is read back and compared byte by
+//!     byte; a difference is [`SendError::Verify`]. The system may answer the
+//!     read from its cache: the check is a best effort;
 //!   - a destination that disappears (the key was pulled) is
 //!     [`SendError::Missing`]; the files written before it are listed.
 //! - **Background**: [`Sender`] runs the writes off the interface thread on

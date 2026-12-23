@@ -91,7 +91,9 @@ fn a_field_out_of_range_is_refused() {
         ("hoops", |m| {
             m.hoops[0].name = "x".repeat(MAX_NAME_BYTES + 1)
         }),
-        ("hoops", |m| m.hoops = vec![m.hoops[0].clone(); 10_000]),
+        ("hoops", |m| {
+            m.hoops = vec![m.hoops[0].clone(); MAX_HOOPS + 1]
+        }),
         ("stitches_per_minute", |m| m.stitches_per_minute = 2001.0),
         ("stitches_per_minute", |m| {
             m.stitches_per_minute = f64::INFINITY
@@ -120,7 +122,7 @@ fn the_store_has_a_limit() {
 }
 
 #[test]
-fn only_the_bad_machines_of_a_file_are_dropped() {
+fn only_the_bad_machines_of_a_file_are_left_out() {
     let dir = temp_folder("bad-machines");
     loaded(&dir).upsert(machine(1)).unwrap();
     let path = dir.join("machines.json");
@@ -153,11 +155,141 @@ fn only_the_bad_machines_of_a_file_are_dropped() {
     let text = serde_json::json!({"current": 5000, "machines": list}).to_string();
     fs::write(&path, text).unwrap();
 
-    let store = loaded(&dir);
+    let mut store = loaded(&dir);
     assert_eq!(store.machines().len(), MAX_MACHINES);
     assert_eq!(store.machines()[0], machine(1));
     assert_eq!(store.current(), Some(&machine(1)));
     assert!(!dir.join("machines.json.bad").exists());
+
+    // A save keeps every entry: the machines, then the others in their order.
+    store.set_current(2);
+    let saved = saved_machines(&dir);
+    let (read, unread): (Vec<_>, Vec<_>) = list.into_iter().enumerate().partition(|(i, _)| {
+        // The good one is the tenth, the next 31 follow its copy.
+        *i == 9 || (11..11 + MAX_MACHINES - 1).contains(i)
+    });
+    let expected: Vec<_> = read.into_iter().chain(unread).map(|(_, m)| m).collect();
+    assert_eq!(saved, expected);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[allow(clippy::unwrap_used)]
+fn saved_machines(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let text = fs::read_to_string(dir.join("machines.json")).unwrap();
+    let store: serde_json::Value = serde_json::from_str(&text).unwrap();
+    store["machines"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_machine_of_another_version_survives_every_save() {
+    let dir = temp_folder("other-version");
+    let mut store = loaded(&dir);
+    store.upsert(machine(1)).unwrap();
+    store.upsert(machine(2)).unwrap();
+    let path = dir.join("machines.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let mut future = saved["machines"][0].clone();
+    future["id"] = serde_json::json!(7);
+    future["preset"] = serde_json::json!("marca-nuova");
+    future["laser"] = serde_json::json!({"watt": 0.1, "on": [true, null]});
+    let mut hoops = saved["machines"][0].clone();
+    hoops["id"] = serde_json::json!(5);
+    hoops["hoops"] = serde_json::json!(vec![hoops["hoops"][0].clone(); MAX_HOOPS + 1]);
+    let list = saved["machines"].as_array_mut().unwrap();
+    list.insert(0, future.clone());
+    list.insert(1, hoops.clone());
+    fs::write(&path, saved.to_string()).unwrap();
+
+    let mut store = loaded(&dir);
+    assert_eq!(store.machines(), [machine(1), machine(2)]);
+    assert_eq!(store.new_id(), 8, "the id of an unread machine is taken");
+    store.set_current(2);
+    assert_eq!(saved_machines(&dir)[2..], [future.clone(), hoops.clone()]);
+    store.upsert(machine(8)).unwrap();
+    store.remove(1).unwrap();
+
+    let mut store = loaded(&dir);
+    assert_eq!(store.machines(), [machine(2), machine(8)]);
+    store.remove(2).unwrap();
+    store.remove(8).unwrap();
+    assert_eq!(saved_machines(&dir), [future, hoops]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unread_machines_that_fit_only_without_spaces_can_be_saved() {
+    let dir = temp_folder("compact");
+    let mut store = loaded(&dir);
+    store.upsert(machine(1)).unwrap();
+    store.upsert(machine(2)).unwrap();
+    let path = dir.join("machines.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let odd = serde_json::json!({"values": vec![1; 100_000]});
+    saved["machines"].as_array_mut().unwrap().push(odd.clone());
+    fs::write(&path, saved.to_string()).unwrap();
+
+    let mut store = loaded(&dir);
+    store.upsert(machine(3)).unwrap();
+    assert_eq!(
+        loaded(&dir).machines(),
+        [machine(1), machine(2), machine(3)]
+    );
+    assert_eq!(saved_machines(&dir)[3], odd);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_machine_takes_up_to_the_most_hoops() {
+    let mut full = machine(1);
+    full.hoops = vec![full.hoops[0].clone(); MAX_HOOPS];
+    let mut store = MachineStore::session(Vec::new());
+    assert_eq!(store.upsert(full.clone()), Ok(()));
+    full.hoops.push(full.hoops[0].clone());
+    assert_eq!(store.upsert(full), Err(StoreError::Invalid("hoops")));
+}
+
+#[test]
+fn a_new_id_is_always_valid() {
+    let mut store = MachineStore::session(vec![machine(1), machine(storage::MAX_ID)]);
+    assert_eq!(store.new_id(), 2);
+    assert_eq!(store.upsert(machine(2)), Ok(()));
+    assert_eq!(store.new_id(), 3);
+}
+
+#[test]
+fn files_kept_aside_do_not_replace_each_other() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = temp_folder("many-bad");
+    fs::create_dir_all(&dir).unwrap();
+    let bad = |n: usize| match n {
+        0 => dir.join("machines.json.bad"),
+        n => dir.join(format!("machines.json.bad.{n}")),
+    };
+    for n in 0..10 {
+        fs::write(dir.join("machines.json"), format!("broken {n}")).unwrap();
+        loaded(&dir);
+    }
+    for n in 0..10 {
+        assert_eq!(fs::read_to_string(bad(n)).unwrap(), format!("broken {n}"));
+        // Number 4 is the oldest.
+        let age = if n == 4 { 9000 } else { 1000 + n as u64 };
+        let file = fs::File::options().write(true).open(bad(n)).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+    }
+    fs::write(dir.join("machines.json"), "broken 10").unwrap();
+    loaded(&dir);
+    assert!(!dir.join("machines.json").exists());
+    for n in 0..10 {
+        let content = if n == 4 { 10 } else { n };
+        assert_eq!(
+            fs::read_to_string(bad(n)).unwrap(),
+            format!("broken {content}")
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -188,6 +320,9 @@ fn a_file_that_does_not_read_is_kept_aside() {
 fn a_store_that_cannot_be_set_aside_is_not_overwritten() {
     let dir = temp_folder("stuck");
     fs::create_dir_all(dir.join("machines.json.bad/user")).unwrap();
+    for n in 1..=9 {
+        fs::create_dir_all(dir.join(format!("machines.json.bad.{n}/user"))).unwrap();
+    }
     fs::write(dir.join("machines.json"), b"broken").unwrap();
     let mut store = loaded(&dir);
     assert_eq!(store.upsert(machine(1)), Err(StoreError::Write));

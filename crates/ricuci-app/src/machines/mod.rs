@@ -13,11 +13,14 @@
 //!   `ricuci.machines` in the browser. The store loads on first use
 //!   ([`MachineStore::ensure_loaded`]): starting the app never reads it.
 //! - The file is untrusted input: at most [`MAX_STORE_BYTES`] and
-//!   [`MAX_MACHINES`] machines, texts within [`MAX_NAME_BYTES`], hoops within
-//!   1–2000 mm, speed within 100–2000 stitches per minute, a format the
-//!   preset writes; anything else drops that machine, never a panic. A file
-//!   that does not parse is kept aside (`machines.json.bad`) and the store
-//!   starts empty.
+//!   [`MAX_MACHINES`] machines, texts within [`MAX_NAME_BYTES`], at most
+//!   [`MAX_HOOPS`] hoops within 1–2000 mm, speed within 100–2000 stitches per
+//!   minute, a format the preset writes; anything else leaves that machine
+//!   out, never a panic. A machine left out (from another version of the app,
+//!   for example) stays in the file: every save writes it back as it was,
+//!   after the others. A file that does not parse is kept aside
+//!   (`machines.json.bad`, then `.bad.1` … `.bad.9`, then in place of the
+//!   oldest) and the store starts empty.
 //! - Writes are atomic ([`crate::files::write_atomic`]).
 //! - [`MachineStore::session`] keeps everything in memory: tests and a
 //!   system without a data folder.
@@ -32,6 +35,8 @@ use storage::{Content, Place};
 pub const MAX_MACHINES: usize = 32;
 /// Largest store file, bytes.
 pub const MAX_STORE_BYTES: usize = 256 * 1024;
+/// Most hoops of a machine.
+pub const MAX_HOOPS: usize = 64;
 /// Longest machine or hoop name, bytes.
 pub const MAX_NAME_BYTES: usize = 80;
 /// Default speed, stitches per minute.
@@ -95,6 +100,8 @@ pub enum StoreError {
 pub struct MachineStore {
     machines: Vec<MachineProfile>,
     current: Option<u64>,
+    /// The saved machines this version does not read, as they are.
+    unread: Vec<serde_json::Value>,
     loaded: bool,
     place: Place,
     /// The saved store does not read and could not be put aside yet: a save
@@ -110,6 +117,7 @@ impl MachineStore {
         Self {
             machines,
             current,
+            unread: Vec::new(),
             loaded: true,
             place: Place::Session,
             unreadable: false,
@@ -129,11 +137,14 @@ impl MachineStore {
             Content::Unreadable => None,
         };
         match saved {
-            Some((machines, current)) => {
-                self.current = current
+            Some(saved) => {
+                let machines = saved.machines;
+                self.current = saved
+                    .current
                     .filter(|id| machines.iter().any(|m| m.id == *id))
                     .or_else(|| machines.first().map(|m| m.id));
                 self.machines = machines;
+                self.unread = saved.unread;
             }
             None => self.unreadable = !self.place.set_aside(),
         }
@@ -155,9 +166,9 @@ impl MachineStore {
             }
             self.unreadable = false;
         }
-        let text = storage::to_json(&self.machines, self.current).ok_or(StoreError::Write)?;
-        // A longer file would not load again. Only the hoops have no limit
-        // of their own.
+        let text = storage::to_json(&self.machines, &self.unread, self.current)
+            .ok_or(StoreError::Write)?;
+        // A longer file would not load again. The hoops take most of it.
         if text.len() > MAX_STORE_BYTES {
             return Err(StoreError::Invalid("hoops"));
         }
@@ -249,14 +260,21 @@ impl MachineStore {
         self.commit(machines, current)
     }
 
-    /// A fresh id for a new machine.
+    /// A fresh id for a new machine, also different from the ids of the
+    /// machines this version does not read.
     #[must_use]
     pub fn new_id(&self) -> u64 {
-        self.machines
-            .iter()
-            .map(|m| m.id)
-            .max()
-            .map_or(1, |m| m.saturating_add(1))
+        let unread = self.unread.iter().filter_map(storage::unread_id);
+        let used: std::collections::BTreeSet<u64> =
+            self.machines.iter().map(|m| m.id).chain(unread).collect();
+        let next = used.last().map_or(1, |last| last.saturating_add(1));
+        if next <= storage::MAX_ID {
+            return next;
+        }
+        // The last id is taken: the first free one.
+        (1..=storage::MAX_ID)
+            .find(|id| !used.contains(id))
+            .unwrap_or(next)
     }
 }
 

@@ -83,17 +83,18 @@ pub enum FileFailure {
 /// Why «Stampa» could not show the PDF (P8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintFailure {
-    /// The PDF could not be written to the temporary folder, or the browser
-    /// refused the new tab.
+    /// The PDF could not be written to the folder of the prints, or the
+    /// browser refused the new tab.
     Write,
     /// No program opened it.
     NoViewer,
 }
 
-/// Shows a PDF to print (ADR 0024, point 7). Desktop: the file goes to
-/// `<temporary folder>/ricuci-stampa/` and opens in the system viewer
-/// (`explorer`, `open`, `xdg-open`, started without a shell, the path as the
-/// only argument). Browser: a new tab with the PDF.
+/// Shows a PDF to print (ADR 0024, point 7). Desktop: the file gets a new
+/// name in a folder only the user can open (`<data folder>/stampe/`) and opens
+/// in the system viewer (`explorer.exe`, `open`, `xdg-open`, started without a
+/// shell, the path as the only argument). Prints older than a day are removed.
+/// Browser: a new tab with the PDF.
 ///
 /// # Errors
 ///
@@ -101,23 +102,9 @@ pub enum PrintFailure {
 pub fn print_pdf(file_name: &str, bytes: &[u8]) -> Result<(), PrintFailure> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let folder = std::env::temp_dir().join("ricuci-stampa");
-        std::fs::create_dir_all(&folder).map_err(|_| PrintFailure::Write)?;
-        let name = format!("{}.pdf", clean_stem(file_name.trim_end_matches(".pdf")));
-        let path = folder.join(name);
-        write_atomic(&path, bytes).map_err(|_| PrintFailure::Write)?;
-        let viewer = if cfg!(target_os = "windows") {
-            "explorer"
-        } else if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        std::process::Command::new(viewer)
-            .arg(&path)
-            .spawn()
-            .map(drop)
-            .map_err(|_| PrintFailure::NoViewer)
+        let folder = prints::folder().ok_or(PrintFailure::Write)?;
+        let path = prints::write(&folder, file_name, bytes).map_err(|_| PrintFailure::Write)?;
+        prints::open(&path)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -803,23 +790,229 @@ pub fn read_path(path: &std::path::Path) -> Result<Vec<u8>, FileError> {
     Ok(bytes)
 }
 
-/// Writes `bytes` to a temporary file next to `path`, then renames it over
-/// `path`: a failed write leaves an existing file as it was.
+/// Writes `bytes` to a new temporary file next to `path`, down to the disk,
+/// then renames it over `path`: a failed write leaves an existing file as it
+/// was, and no temporary file.
 ///
 /// # Errors
 ///
 /// [`FileError::DiskWrite`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), FileError> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".ricuci-tmp");
-    let temporary = std::path::PathBuf::from(temporary);
-    let result = std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path));
-    if result.is_err() {
+    use std::io::Write as _;
+
+    let (temporary, mut file) = create_temporary(path).map_err(|_| FileError::DiskWrite)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    // Windows does not rename an open file.
+    drop(file);
+    if written
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .is_err()
+    {
         let _ = std::fs::remove_file(&temporary);
         return Err(FileError::DiskWrite);
     }
+    // The new name is in the folder, which has its own cache on Unix. Not
+    // every file system can sync a folder, and the file is already in place.
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        let folder = if folder.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            folder
+        };
+        let _ = std::fs::File::open(folder).and_then(|f| f.sync_all());
+    }
     Ok(())
+}
+
+/// Creates `.<name>.<pid>.<counter>.ricuci-tmp` next to `path`. `create_new`
+/// never follows a link and never takes a file that is already there.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_temporary(path: &std::path::Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::io::{Error, ErrorKind};
+    use std::sync::atomic::AtomicU64;
+
+    /// Names tried when a crash left files with the same process id.
+    const ATTEMPTS: usize = 100;
+    /// A longer name is cut here, to stay within the 255 bytes of the disks.
+    const MAX_NAME_CHARS: usize = 50;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?
+        .to_string_lossy();
+    let name: String = name.chars().take(MAX_NAME_CHARS).collect();
+    let pid = std::process::id();
+    for _ in 0..ATTEMPTS {
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(".{name}.{pid}.{counter}.ricuci-tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+/// The PDFs of «Stampa» on the desktop.
+#[cfg(not(target_arch = "wasm32"))]
+mod prints {
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, ErrorKind, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::Duration;
+
+    use super::{PrintFailure, clean_stem};
+
+    /// How long a print stays in the folder.
+    const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+    /// Most prints with the same name in the folder.
+    const MAX_COPIES: u32 = 9999;
+
+    /// Where the prints go; `None` when no folder is only the user's.
+    pub(super) fn folder() -> Option<PathBuf> {
+        let private = if cfg!(any(target_os = "windows", target_os = "macos")) {
+            // The temporary folder of these systems belongs to the user.
+            Some(std::env::temp_dir())
+        } else {
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        };
+        choose_folder(crate::fonts_online::cache::data_dir(), private)
+    }
+
+    /// `stampe` in the data folder, or a folder of ours in `private` when
+    /// that is an absolute path.
+    pub(super) fn choose_folder(
+        data: Option<PathBuf>,
+        private: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        data.map(|folder| folder.join("stampe")).or_else(|| {
+            private
+                .filter(|folder| folder.is_absolute())
+                .map(|folder| folder.join("ricuci-stampe"))
+        })
+    }
+
+    /// Writes a print under a name not used yet, so a viewer that keeps an
+    /// earlier one open does not matter. Removes the old prints.
+    pub(super) fn write(folder: &Path, file_name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        create_private(folder)?;
+        remove_old(folder);
+        // `explorer.exe` reads a comma as the end of an argument.
+        let stem = file_name.trim_end_matches(".pdf").replace([',', ';'], " ");
+        let stem = clean_stem(&stem);
+        for copy in 1..=MAX_COPIES {
+            let path = folder.join(format!("{stem} {copy}.pdf"));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = match options.open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let result = file.write_all(bytes);
+            drop(file);
+            if let Err(e) = result {
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+            return Ok(path);
+        }
+        Err(ErrorKind::AlreadyExists.into())
+    }
+
+    /// Creates `folder` for the user only. A link in its place is refused.
+    fn create_private(folder: &Path) -> io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(folder)?;
+        let metadata = fs::symlink_metadata(folder)?;
+        if !metadata.is_dir() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Fails on a folder of another user.
+            if metadata.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the prints older than [`KEEP`]: regular files with a name
+    /// [`write`] gives. One that does not go away stays for the next time.
+    fn remove_old(folder: &Path) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            // The metadata of an entry does not follow links.
+            let old = entry.metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.modified()
+                        .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > KEEP))
+            });
+            if old && entry.file_name().to_str().is_some_and(is_print_name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// `true` for `<name> <n>.pdf` as [`write`] makes it.
+    pub(super) fn is_print_name(name: &str) -> bool {
+        name.strip_suffix(".pdf")
+            .and_then(|name| name.rsplit_once(' '))
+            .is_some_and(|(stem, copy)| {
+                !stem.contains([',', ';'])
+                    && clean_stem(stem) == stem
+                    && copy
+                        .parse::<u32>()
+                        .is_ok_and(|n| (1..=MAX_COPIES).contains(&n) && n.to_string() == copy)
+            })
+    }
+
+    /// Opens `path` in the system viewer, without waiting for it.
+    pub(super) fn open(path: &Path) -> Result<(), PrintFailure> {
+        let viewer = if cfg!(target_os = "windows") {
+            explorer(std::env::var_os("SystemRoot").map(PathBuf::from))
+                .ok_or(PrintFailure::NoViewer)?
+        } else if cfg!(target_os = "macos") {
+            PathBuf::from("open")
+        } else {
+            PathBuf::from("xdg-open")
+        };
+        let mut child = Command::new(viewer)
+            .arg(path)
+            .spawn()
+            .map_err(|_| PrintFailure::NoViewer)?;
+        // Unix keeps a process that ended until someone waits for it.
+        let _ = std::thread::Builder::new()
+            .name("ricuci-viewer".to_owned())
+            .spawn(move || child.wait());
+        Ok(())
+    }
+
+    /// `explorer.exe` by its full path: a name alone is also searched in
+    /// other folders.
+    pub(super) fn explorer(system_root: Option<PathBuf>) -> Option<PathBuf> {
+        system_root
+            .filter(|root| root.is_absolute())
+            .map(|root| root.join("explorer.exe"))
+    }
 }
 
 /// Name of a format in the «Salva come…» menu: the extension in capitals.
@@ -837,8 +1030,8 @@ pub const MAX_STEM_BYTES: usize = 180;
 /// Proposed name of a saved file, then the extension of `format`:
 ///
 /// - the document name without the characters Windows forbids, the control
-///   characters and the invisible direction marks (which can make a name read
-///   backwards);
+///   characters and the invisible ones (a direction mark can make a name
+///   read backwards);
 /// - trimmed, also of trailing dots, and cut at [`MAX_STEM_CHARS`] and
 ///   [`MAX_STEM_BYTES`], on a character boundary;
 /// - a name Windows reserves for a device (`CON`, `NUL`, `COM1`, …) gets a
@@ -859,11 +1052,7 @@ pub fn proposed_native_name(document_name: &str) -> String {
 fn clean_stem(document_name: &str) -> String {
     let cleaned: String = document_name
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        })
+        .filter(|c| !is_forbidden_in_name(*c))
         .take(MAX_STEM_CHARS)
         .scan(0usize, |bytes, c| {
             *bytes += c.len_utf8();
@@ -883,21 +1072,48 @@ pub fn has_native_extension(path: &std::path::Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("ric"))
 }
 
+/// Control characters, what Windows forbids (the separators and `:`, which
+/// opens a drive or a hidden stream), and the invisible characters: direction
+/// marks, zero-width characters, line and paragraph separators. The one rule
+/// for the proposed names and for the send.
+pub(crate) fn is_forbidden_in_name(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 /// `true` for the names Windows keeps for devices, with or without an
-/// extension, in any case.
-fn is_reserved_name(stem: &str) -> bool {
-    let base = stem
+/// extension, in any case. The one rule for the proposed names and for the
+/// send.
+pub(crate) fn is_reserved_name(name: &str) -> bool {
+    let base = name
         .split('.')
         .next()
-        .unwrap_or(stem)
+        .unwrap_or(name)
         .trim_end()
         .to_ascii_uppercase();
-    matches!(
+    if matches!(
         base.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ((base.starts_with("COM") || base.starts_with("LPT"))
-        && base.len() == 4
-        && base[3..].chars().all(|c| c.is_ascii_digit()))
+    ) {
+        return true;
+    }
+    base.strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"))
+        .is_some_and(|port| {
+            let mut chars = port.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
+                && chars.next().is_none()
+        })
 }
 
 /// UTC date as `YYYYMMDDHHmmss` (the date JEF stores) from Unix seconds.
@@ -1051,6 +1267,177 @@ mod tests {
         assert!(wide.ends_with(".pes"));
     }
 
+    #[test]
+    fn invisible_characters_are_dropped() {
+        for c in [
+            '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{2028}',
+            '\u{2029}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{FEFF}',
+        ] {
+            assert_eq!(
+                proposed_file_name(&format!("Ro{c}sa"), Format::Pes),
+                "Rosa.pes",
+                "{c:?}"
+            );
+        }
+        // A device name hidden behind one is still found.
+        assert_eq!(proposed_file_name("NU\u{200B}L", Format::Pes), "_NUL.pes");
+        assert_eq!(proposed_file_name("COM¹", Format::Pes), "_COM¹.pes");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn temp_folder(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ricuci-files-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_failed_atomic_write_leaves_no_temporary_file() {
+        let dir = temp_folder("atomic");
+        // A folder with something inside is never replaced by a file.
+        std::fs::create_dir_all(dir.join("taken/user")).unwrap();
+        assert_eq!(
+            write_atomic(&dir.join("taken"), b"x"),
+            Err(FileError::DiskWrite)
+        );
+        assert_eq!(names_in(&dir), ["taken"]);
+        assert_eq!(
+            write_atomic(&dir.join("missing/a"), b"x"),
+            Err(FileError::DiskWrite)
+        );
+        // The longest name a disk takes has room for its temporary file.
+        let long = "x".repeat(200);
+        write_atomic(&dir.join(&long), b"x").unwrap();
+        assert_eq!(names_in(&dir), ["taken", &long]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn two_temporary_files_of_a_path_are_different() {
+        let dir = temp_folder("temporary");
+        let (first, _) = create_temporary(&dir.join("a.ric")).unwrap();
+        let (second, _) = create_temporary(&dir.join("a.ric")).unwrap();
+        assert_ne!(first, second);
+        for path in [first, second] {
+            let name = file_name_of_path(&path);
+            let start = format!(".a.ric.{}.", std::process::id());
+            assert!(name.starts_with(&start), "{name}");
+            assert!(name.ends_with(".ricuci-tmp"), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_print_is_a_new_file() {
+        let dir = temp_folder("prints").join("data/stampe");
+        let first = prints::write(&dir, "Rosa, blu; 1.pdf", b"one").unwrap();
+        // A viewer keeps the first one open.
+        let open = std::fs::File::open(&first).unwrap();
+        let second = prints::write(&dir, "Rosa, blu; 1.pdf", b"two").unwrap();
+        drop(open);
+        assert_eq!(names_in(&dir), ["Rosa  blu  1 1.pdf", "Rosa  blu  1 2.pdf"]);
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        for path in [&first, &second] {
+            assert!(prints::is_print_name(&file_name_of_path(path)));
+        }
+        let device = prints::write(&dir, "NUL,.pdf", b"").unwrap();
+        assert_eq!(file_name_of_path(&device), "_NUL 1.pdf");
+        std::fs::remove_dir_all(dir.join("../..")).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_our_old_prints_are_removed() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = temp_folder("old-prints");
+        let hours = |n: u64| SystemTime::now() - Duration::from_secs(n * 3600);
+        for (name, time) in [
+            ("Rosa 1.pdf", hours(25)),
+            ("Rosa 2.pdf", hours(23)),
+            ("Fattura.pdf", hours(99)),
+            ("Rosa 01.pdf", hours(99)),
+            ("Rosa 1.txt", hours(99)),
+        ] {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        std::fs::create_dir(dir.join("Cartella 1.pdf")).unwrap();
+        prints::write(&dir, "Viola.pdf", b"x").unwrap();
+        assert_eq!(
+            names_in(&dir),
+            [
+                "Cartella 1.pdf",
+                "Fattura.pdf",
+                "Rosa 01.pdf",
+                "Rosa 1.txt",
+                "Rosa 2.pdf",
+                "Viola 1.pdf"
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prints_go_only_to_a_folder_of_the_user() {
+        let root = std::env::temp_dir();
+        assert_eq!(
+            prints::choose_folder(Some(root.join("data")), Some(root.clone())),
+            Some(root.join("data/stampe"))
+        );
+        assert_eq!(
+            prints::choose_folder(None, Some(root.clone())),
+            Some(root.join("ricuci-stampe"))
+        );
+        assert_eq!(prints::choose_folder(None, Some("run".into())), None);
+        assert_eq!(prints::choose_folder(None, None), None);
+
+        assert_eq!(
+            prints::explorer(Some(root.clone())),
+            Some(root.join("explorer.exe"))
+        );
+        assert_eq!(prints::explorer(Some("Windows".into())), None);
+        assert_eq!(prints::explorer(None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prints_are_private_and_never_go_through_a_link() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = temp_folder("private");
+        let open = dir.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for folder in [open.clone(), dir.join("new")] {
+            let path = prints::write(&folder, "a.pdf", b"x").unwrap();
+            assert_eq!(mode(&folder), 0o700);
+            assert_eq!(mode(&path), 0o600);
+        }
+        symlink(&open, dir.join("link")).unwrap();
+        assert!(prints::write(&dir.join("link"), "a.pdf", b"x").is_err());
+        assert_eq!(names_in(&open), ["a 1.pdf"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn reading_refuses_folders_and_large_files_and_saving_replaces() {
@@ -1062,7 +1449,7 @@ mod tests {
         write_atomic(&target, b"first").unwrap();
         write_atomic(&target, b"second").unwrap();
         assert_eq!(read_path(&target).unwrap(), b"second");
-        assert!(!dir.join("a.dst.ricuci-tmp").exists());
+        assert_eq!(names_in(&dir), ["a.dst"]);
 
         let big = dir.join("big.dst");
         let file = std::fs::File::create(&big).unwrap();
