@@ -25,16 +25,31 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
 
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
+      # A Release started by a tag push runs on that tag; one started by hand
+      # (workflow_dispatch) runs on main, and then the tag is the latest
+      # release.
+      - name: Tag to publish
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+        shell: bash
+        run: |
+          case "$WANTED" in
+            v*) tag="$WANTED" ;;
+            *) tag=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName') ;;
+          esac
+          test -n "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ steps.tag.outputs.tag }}
       - name: Toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
