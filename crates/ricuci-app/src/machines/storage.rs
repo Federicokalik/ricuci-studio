@@ -6,28 +6,32 @@ use ricuci_formats::machines::preset;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    MAX_MACHINES, MAX_NAME_BYTES, MAX_STORE_BYTES, MachineProfile, OwnedHoop, PreferredDestination,
+    MAX_HOOPS, MAX_MACHINES, MAX_NAME_BYTES, MAX_STORE_BYTES, MachineProfile, OwnedHoop,
+    PreferredDestination,
 };
 
 /// Name of the file in the data folder of the app.
 #[cfg(not(target_arch = "wasm32"))]
 const FILE_NAME: &str = "machines.json";
-/// Name a file that does not read gets.
+/// Name a file that does not read gets, see [`numbered`].
 #[cfg(not(target_arch = "wasm32"))]
 const BAD_FILE_NAME: &str = "machines.json.bad";
 
 /// Key in the `localStorage` of the browser.
 #[cfg(target_arch = "wasm32")]
 const STORAGE_KEY: &str = "ricuci.machines";
-/// Key a text that does not read gets.
+/// Key a text that does not read gets, see [`numbered`].
 #[cfg(target_arch = "wasm32")]
 const BAD_STORAGE_KEY: &str = "ricuci.machines.bad";
+
+/// Largest number of what is put aside: ten in all.
+const MAX_BAD: u32 = 9;
 
 /// Longest path of a preferred folder, bytes. [`MAX_NAME_BYTES`] is for
 /// names: a common path is longer.
 const MAX_FOLDER_BYTES: usize = 4096;
 /// Largest id: every JSON reader keeps it exact.
-const MAX_ID: u64 = 1 << 53;
+pub(super) const MAX_ID: u64 = 1 << 53;
 
 /// Where the store is kept.
 #[derive(Debug, Default)]
@@ -43,6 +47,15 @@ pub(super) enum Place {
     /// The `localStorage` of the browser.
     #[cfg(target_arch = "wasm32")]
     Browser,
+}
+
+/// Name number `n` of what is put aside: `base`, `base.1`, …
+fn numbered(base: &str, n: u32) -> String {
+    if n == 0 {
+        base.to_owned()
+    } else {
+        format!("{base}.{n}")
+    }
 }
 
 /// What a place holds.
@@ -87,12 +100,33 @@ impl Place {
             .map_or(Content::Unreadable, Content::Text)
     }
 
-    /// Keeps what does not read under another name.
+    /// Keeps what does not read under another name: the first free one, or
+    /// the one of the oldest file when none is free.
     pub(super) fn set_aside(&self) -> bool {
         let Self::Folder(folder) = self else {
             return true;
         };
-        std::fs::rename(folder.join(FILE_NAME), folder.join(BAD_FILE_NAME)).is_ok()
+        let mut oldest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        let mut free = None;
+        for n in 0..=MAX_BAD {
+            let path = folder.join(numbered(BAD_FILE_NAME, n));
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    free = Some(path);
+                    break;
+                }
+                Ok(metadata) if metadata.is_file() => {
+                    let time = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    if oldest.as_ref().is_none_or(|(old, _)| time < *old) {
+                        oldest = Some((time, path));
+                    }
+                }
+                // Not one of ours: it stays.
+                _ => {}
+            }
+        }
+        free.or(oldest.map(|(_, path)| path))
+            .is_some_and(|path| std::fs::rename(folder.join(FILE_NAME), path).is_ok())
     }
 
     pub(super) fn write(&self, text: &str) -> bool {
@@ -124,7 +158,8 @@ impl Place {
         }
     }
 
-    /// Keeps what does not read under another key.
+    /// Keeps what does not read under another key: the first free one, or
+    /// the last after the oldest text is dropped.
     pub(super) fn set_aside(&self) -> bool {
         if !matches!(self, Self::Browser) {
             return true;
@@ -135,11 +170,12 @@ impl Place {
         let Ok(Some(text)) = storage.get_item(STORAGE_KEY) else {
             return false;
         };
+        let key = free_bad_key(&storage);
         // Remove first: the quota may not have room for two copies.
         if storage.remove_item(STORAGE_KEY).is_err() {
             return false;
         }
-        if storage.set_item(BAD_STORAGE_KEY, &text).is_ok() {
+        if storage.set_item(&key, &text).is_ok() {
             return true;
         }
         let _ = storage.set_item(STORAGE_KEY, &text);
@@ -157,14 +193,39 @@ fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
 
-#[derive(Serialize)]
-struct SavedStore {
-    current: Option<u64>,
-    machines: Vec<SavedMachine>,
+/// The first free key for a text that does not read. When none is free every
+/// text moves one key down over the oldest, the one of the first key: the
+/// storage has no dates.
+#[cfg(target_arch = "wasm32")]
+fn free_bad_key(storage: &web_sys::Storage) -> String {
+    let key = |n| numbered(BAD_STORAGE_KEY, n);
+    if let Some(n) = (0..=MAX_BAD).find(|n| matches!(storage.get_item(&key(*n)), Ok(None))) {
+        return key(n);
+    }
+    for n in 1..=MAX_BAD {
+        if let Ok(Some(text)) = storage.get_item(&key(n)) {
+            let _ = storage.set_item(&key(n - 1), &text);
+        }
+    }
+    key(MAX_BAD)
 }
 
-/// [`SavedStore`] as it is read: a machine that does not read drops only
-/// itself.
+#[derive(Serialize)]
+struct SavedStore<'a> {
+    current: Option<u64>,
+    machines: Vec<SavedEntry<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SavedEntry<'a> {
+    Machine(SavedMachine),
+    /// A machine this version does not read, as it was.
+    Unread(&'a serde_json::Value),
+}
+
+/// [`SavedStore`] as it is read: a machine that does not read leaves out
+/// only itself.
 #[derive(Deserialize)]
 struct LooseStore {
     #[serde(default)]
@@ -200,29 +261,65 @@ enum SavedDestination {
     Download,
 }
 
-/// The JSON of the store; `None` never happens for valid machines.
-pub(super) fn to_json(machines: &[MachineProfile], current: Option<u64>) -> Option<String> {
-    let machines = machines.iter().map(to_saved).collect();
-    serde_json::to_string_pretty(&SavedStore { current, machines }).ok()
+/// What [`parse`] finds in a saved store.
+pub(super) struct Parsed {
+    /// The valid machines, at most [`MAX_MACHINES`].
+    pub(super) machines: Vec<MachineProfile>,
+    /// Every other entry, as it is.
+    pub(super) unread: Vec<serde_json::Value>,
+    /// The current id, not checked.
+    pub(super) current: Option<u64>,
 }
 
-/// The valid machines of a saved store, at most [`MAX_MACHINES`], and the
-/// current id; `None` when the text is not a store.
-pub(super) fn parse(text: &str) -> Option<(Vec<MachineProfile>, Option<u64>)> {
+/// The JSON of the store, the `unread` entries last; `None` never happens for
+/// valid machines.
+pub(super) fn to_json(
+    machines: &[MachineProfile],
+    unread: &[serde_json::Value],
+    current: Option<u64>,
+) -> Option<String> {
+    let machines = machines
+        .iter()
+        .map(|m| SavedEntry::Machine(to_saved(m)))
+        .chain(unread.iter().map(SavedEntry::Unread))
+        .collect();
+    let store = SavedStore { current, machines };
+    let text = serde_json::to_string_pretty(&store).ok()?;
+    if text.len() <= MAX_STORE_BYTES {
+        return Some(text);
+    }
+    // Entries that came without spaces may fit only without them.
+    serde_json::to_string(&store).ok()
+}
+
+/// Reads a saved store; `None` when the text is not one.
+pub(super) fn parse(text: &str) -> Option<Parsed> {
     let store: LooseStore = serde_json::from_str(text).ok()?;
     let mut machines: Vec<MachineProfile> = Vec::new();
+    let mut unread = Vec::new();
     for value in store.machines {
-        if machines.len() == MAX_MACHINES {
-            break;
-        }
-        let profile = serde_json::from_value(value).ok().and_then(from_saved);
-        if let Some(profile) = profile
-            && !machines.iter().any(|m| m.id == profile.id)
-        {
-            machines.push(profile);
+        let profile = SavedMachine::deserialize(&value)
+            .ok()
+            .and_then(from_saved)
+            .filter(|p| machines.len() < MAX_MACHINES && machines.iter().all(|m| m.id != p.id));
+        match profile {
+            Some(profile) => machines.push(profile),
+            None => unread.push(value),
         }
     }
-    Some((machines, store.current.as_u64()))
+    Some(Parsed {
+        machines,
+        unread,
+        current: store.current.as_u64(),
+    })
+}
+
+/// The id of an entry that was not read, if it has a valid one.
+pub(super) fn unread_id(entry: &serde_json::Value) -> Option<u64> {
+    entry
+        .get("id")?
+        .as_u64()
+        .filter(|id| (1..=MAX_ID).contains(id))
 }
 
 fn to_saved(profile: &MachineProfile) -> SavedMachine {
@@ -296,10 +393,11 @@ pub(super) fn validate(profile: &MachineProfile) -> Result<(), &'static str> {
     let preset = preset(&profile.preset).ok_or("preset")?;
     check(preset.formats().any(|f| f == profile.format), "format")?;
     check(
-        profile
-            .hoops
-            .iter()
-            .all(|h| side(h.width_mm) && side(h.height_mm) && text(&h.name, MAX_NAME_BYTES)),
+        profile.hoops.len() <= MAX_HOOPS
+            && profile
+                .hoops
+                .iter()
+                .all(|h| side(h.width_mm) && side(h.height_mm) && text(&h.name, MAX_NAME_BYTES)),
         "hoops",
     )?;
     check(
