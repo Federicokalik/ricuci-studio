@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use super::{OutFile, SendError};
+use crate::files::{is_forbidden_in_name, is_reserved_name};
 
 /// Longest file name, bytes.
 const MAX_FILE_NAME_BYTES: usize = 200;
@@ -34,46 +35,13 @@ pub(super) fn check_names(files: &[OutFile]) -> Result<(), SendError> {
 fn is_safe_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_FILE_NAME_BYTES
-        && !name.chars().any(is_forbidden)
+        && !name.chars().any(is_forbidden_in_name)
         // Windows drops them at the end: the file would get another name.
         // This refuses `.` and `..` as well.
         && !name.ends_with(['.', ' '])
         && !name.starts_with(' ')
         && !name.to_lowercase().ends_with(TEMPORARY_SUFFIX)
-        && !is_reserved(name)
-}
-
-/// Control characters, what Windows forbids (the separators and `:`, which
-/// opens a drive or a hidden stream) and the invisible direction marks.
-fn is_forbidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
-/// The names Windows keeps for devices, in any case, with any extension.
-fn is_reserved(name: &str) -> bool {
-    let base = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end()
-        .to_ascii_uppercase();
-    if matches!(
-        base.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    base.strip_prefix("COM")
-        .or_else(|| base.strip_prefix("LPT"))
-        .is_some_and(|port| {
-            let mut chars = port.chars();
-            chars
-                .next()
-                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))
-                && chars.next().is_none()
-        })
+        && !is_reserved_name(name)
 }
 
 #[cfg(test)]
@@ -94,6 +62,12 @@ mod tests {
             " a",
             ".a.ricuci-tmp",
             "a\u{202E}sep",
+            "a\u{061C}",
+            "a\u{200B}b",
+            "a\u{200D}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "\u{FEFF}a",
         ] {
             assert!(!is_safe_name(name), "{name:?}");
         }
@@ -105,6 +79,23 @@ mod tests {
             ".a.pes",
         ] {
             assert!(is_safe_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn every_proposed_name_can_be_sent() {
+        for name in [
+            "COM¹",
+            "lpt³.x",
+            "NU\u{200B}L",
+            "\u{FEFF} con ",
+            "a\u{2028}",
+            ". .",
+            "",
+            &"\u{1F9F5}".repeat(200),
+        ] {
+            let proposed = crate::files::proposed_file_name(name, ricuci_formats::Format::Pes);
+            assert!(is_safe_name(&proposed), "{name:?}: {proposed:?}");
         }
     }
 
