@@ -49,7 +49,6 @@ fn first_version() -> Document {
 }
 
 #[test]
-#[ignore = "P9 V"]
 fn a_snapshot_gives_back_the_same_bytes() {
     let ric = native::save(&first_version(), &meta()).unwrap();
     let snap = snapshot(&ric);
@@ -61,7 +60,6 @@ fn a_snapshot_gives_back_the_same_bytes() {
 }
 
 #[test]
-#[ignore = "P9 V"]
 fn the_history_restores_an_earlier_version() {
     // Version 1 saved.
     let mut doc = first_version();
@@ -105,7 +103,6 @@ fn the_history_restores_an_earlier_version() {
 }
 
 #[test]
-#[ignore = "P9 V"]
 fn the_differences_name_the_objects() {
     let old = first_version();
     let mut new = old.clone();
@@ -131,7 +128,6 @@ fn the_differences_name_the_objects() {
 }
 
 #[test]
-#[ignore = "P9 V"]
 fn old_automatic_versions_thin_out_and_named_ones_stay() {
     let now = 400 * 24 * 3600;
     let version = |seq: u64, age: i64, named: bool| VersionMeta {
@@ -160,4 +156,180 @@ fn old_automatic_versions_thin_out_and_named_ones_stay() {
     let last_day = kept.iter().filter(|v| now - v.time < KEEP_ALL_SECS).count();
     assert_eq!(last_day, 24, "every automatic version of the last 24 hours");
     assert_eq!(retain(&list, now), keep, "deterministic");
+}
+
+#[test]
+fn snapshots_reject_invalid_headers_and_lengths() {
+    use ricuci_doc::versions::{MAX_RESTORED_BYTES, VersionError};
+    let snap = snapshot(b"hello world");
+    for n in 0..snap.len() {
+        assert!(restore(&snap[..n]).is_err());
+    }
+    let mut damaged = snap.clone();
+    damaged[0] ^= 1;
+    assert_eq!(restore(&damaged), Err(VersionError::Corrupt));
+    let mut huge = snap.clone();
+    huge[4..12].copy_from_slice(&((MAX_RESTORED_BYTES as u64) + 1).to_le_bytes());
+    assert_eq!(restore(&huge), Err(VersionError::TooLarge));
+    let mut wrong = snap;
+    wrong[4..12].copy_from_slice(&3u64.to_le_bytes());
+    assert!(restore(&wrong).is_err());
+}
+
+#[test]
+fn diff_reports_order_geometry_stitch_and_machine_counts() {
+    use ricuci_doc::machine::{Command as MachineCommand, MachineDesign, Record};
+    let old = first_version();
+    let mut new = old.clone();
+    new.objects[0].name = "Nuovo".into();
+    if let ObjectBody::Shape { shape, stitch, .. } = &mut new.objects[0].body {
+        shape.nodes[0].pos.x += 1.0;
+        *stitch = StitchSpec::Running(Default::default());
+    }
+    new.objects.swap(0, 1);
+    new.hoop.width_mm += 10.0;
+    let a = MachineDesign::default();
+    let b = MachineDesign {
+        records: vec![
+            Record::new(0.0, 0.0, MachineCommand::Stitch),
+            Record::new(0.0, 0.0, MachineCommand::ColorChange),
+            Record::new(0.0, 0.0, MachineCommand::Trim),
+        ],
+        ..Default::default()
+    };
+    let changes = diff(&old, &new, Some(&a), Some(&b));
+    assert!(changes.contains(&Change::Renamed {
+        id: ObjectId(1),
+        from: old.objects[0].name.clone(),
+        to: "Nuovo".into()
+    }));
+    assert!(changes.contains(&Change::Geometry {
+        id: ObjectId(1),
+        name: "Nuovo".into()
+    }));
+    assert!(changes.contains(&Change::Stitch {
+        id: ObjectId(1),
+        name: "Nuovo".into()
+    }));
+    assert!(changes.contains(&Change::Order));
+    assert!(changes.contains(&Change::Hoop {
+        from: (100.0, 100.0),
+        to: (110.0, 100.0)
+    }));
+    assert!(changes.contains(&Change::Stitches { from: 0, to: 1 }));
+    assert!(changes.contains(&Change::ColorChanges { from: 0, to: 1 }));
+    assert!(changes.contains(&Change::Trims { from: 0, to: 1 }));
+    assert_eq!(
+        ricuci_doc::versions::summary(&new, Some(&b)),
+        Summary {
+            objects: 2,
+            stitches: 1,
+            colors: 2
+        }
+    );
+}
+
+#[test]
+fn retention_limits_and_named_versions() {
+    use ricuci_doc::versions::MAX_VERSION_BYTES;
+    let versions: Vec<_> = (0..205)
+        .map(|i| VersionMeta {
+            seq: i,
+            time: i as i64,
+            name: (i == 0).then(|| "x".repeat(500)),
+            auto: true,
+            summary: Summary::default(),
+            bytes: MAX_VERSION_BYTES / 100,
+        })
+        .collect();
+    let kept = retain(&versions, 205);
+    assert!(kept[0]);
+    assert_eq!(kept.iter().filter(|x| **x).count(), 100);
+    assert!(!kept[1]);
+    assert!(kept[204]);
+}
+
+#[test]
+fn retention_uses_utc_day_and_week_buckets() {
+    use ricuci_doc::versions::{DAILY_UNTIL_SECS, WEEK_SECS};
+    let now = 100 * WEEK_SECS;
+    let day = 24 * 3600;
+    let times = [
+        now - day,
+        now - day - 1,
+        now - 2 * day,
+        now - DAILY_UNTIL_SECS,
+        now - DAILY_UNTIL_SECS - 1,
+        now - 42 * day,
+        now - 42 * day - 1,
+    ];
+    let list: Vec<_> = times
+        .iter()
+        .enumerate()
+        .map(|(i, &time)| VersionMeta {
+            seq: i as u64,
+            time,
+            name: None,
+            auto: true,
+            summary: Summary::default(),
+            bytes: 1,
+        })
+        .collect();
+    let kept = retain(&list, now);
+    assert!(kept[0]);
+    assert!(kept[1]);
+    assert!(!kept[2]);
+    assert!(kept[3]);
+    assert!(!kept[4]);
+    assert!(kept[5]);
+    assert!(kept[6]);
+}
+
+#[test]
+fn measure_snapshot_and_retention() {
+    use std::time::Instant;
+    let mut doc = Document::new();
+    use ricuci_doc::{BlockKind, BlockPoint};
+    doc.objects.push(Object {
+        id: ObjectId(1),
+        name: "Points".into(),
+        thread: None,
+        body: ObjectBody::StitchBlock {
+            points: vec![
+                BlockPoint {
+                    pos: Vec2::new(1.0, 2.0),
+                    kind: BlockKind::Stitch
+                };
+                750_000
+            ],
+            color_change_at: None,
+        },
+    });
+    doc.next_id = 2;
+    let ric = native::save(&doc, &meta()).unwrap();
+    let start = Instant::now();
+    let compressed = snapshot(&ric);
+    let compression_time = start.elapsed();
+    let versions: Vec<_> = (0..10_000)
+        .map(|i| VersionMeta {
+            seq: i,
+            time: i as i64 * 3600,
+            name: None,
+            auto: true,
+            summary: Summary::default(),
+            bytes: 100,
+        })
+        .collect();
+    let start = Instant::now();
+    let result = retain(&versions, 10_000 * 3600);
+    let retention_time = start.elapsed();
+    assert_eq!(restore(&compressed).unwrap(), ric);
+    assert_eq!(result.len(), versions.len());
+    eprintln!(
+        "snapshot: {} bytes -> {} bytes in {:?}; retain: {:?}",
+        ric.len(),
+        compressed.len(),
+        compression_time,
+        retention_time
+    );
 }
