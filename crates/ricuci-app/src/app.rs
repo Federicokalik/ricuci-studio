@@ -240,6 +240,8 @@ impl MessageState {
 enum PendingAction {
     /// Start a new document.
     New,
+    /// Start a new document in a hoop (first start, Home).
+    NewInHoop(ricuci_doc::HoopSize),
     /// Open the file dialog.
     Open,
     /// Open a file that was dropped on the window.
@@ -493,6 +495,9 @@ impl RicuciApp {
                 let stats = editor.mesh().stats;
                 let stitches = format::counted(stats.stitches, format::Counted::Stitches);
                 let colors = format::counted(stats.colors, format::Counted::Colors);
+                if let Some(path) = &path {
+                    self.remember_recent(path);
+                }
                 self.file_path = if native { path } else { None };
                 self.set_design(editor);
                 let text = tr_args(
@@ -547,9 +552,22 @@ impl RicuciApp {
 
     /// A new empty document, keeping the mode and the panel style.
     fn new_document(&mut self) {
+        self.new_document_in(None);
+    }
+
+    /// A new empty document, in `hoop` when given, with the editor defaults
+    /// of the settings (automatic holes and merges).
+    fn new_document_in(&mut self, hoop: Option<ricuci_doc::HoopSize>) {
         let mode = self.editor.mode;
         let panels = self.editor.panels;
-        let mut editor = Editor::new();
+        let defaults = self.settings.current().editor;
+        let mut doc = ricuci_doc::Document::new();
+        doc.settings.auto_holes = defaults.auto_holes;
+        doc.settings.auto_merge = defaults.auto_merge;
+        if let Some(hoop) = hoop {
+            doc.hoop = hoop;
+        }
+        let mut editor = Editor::from_document(doc, String::new(), None);
         editor.mode = mode;
         editor.panels = panels;
         editor.new_thread = threads::thread(0);
@@ -567,6 +585,95 @@ impl RicuciApp {
         self.request_pending(PendingAction::New, ctx);
     }
 
+    /// Starts a new design in `hoop` and shows the editor, after asking to
+    /// save the open one when it changed (first start, Home).
+    pub fn request_new_in_hoop(&mut self, ctx: &egui::Context, hoop: ricuci_doc::HoopSize) {
+        self.page = Page::Editor;
+        self.request_pending(PendingAction::NewInHoop(hoop), ctx);
+    }
+
+    /// Starts a new design in the largest hoop of the current machine, or in
+    /// the default hoop without machines, and shows the editor («Disegna da
+    /// zero»).
+    pub fn request_new_design(&mut self, ctx: &egui::Context) {
+        let hoop = self
+            .machines
+            .current()
+            .and_then(|m| {
+                m.hoops.iter().max_by(|a, b| {
+                    (a.width_mm * a.height_mm).total_cmp(&(b.width_mm * b.height_mm))
+                })
+            })
+            .map(|h| ricuci_doc::HoopSize {
+                width_mm: h.width_mm,
+                height_mm: h.height_mm,
+                name: Some(h.name.clone()),
+                declared: true,
+            });
+        self.page = Page::Editor;
+        match hoop {
+            Some(hoop) => self.request_pending(PendingAction::NewInHoop(hoop), ctx),
+            None => self.request_pending(PendingAction::New, ctx),
+        }
+    }
+
+    /// Opens the file at `path` (desktop) and shows the editor, after asking
+    /// to save the open design when it changed. A file that does not read
+    /// shows why.
+    pub fn open_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        self.page = Page::Editor;
+        let name = files::file_name_of_path(path);
+        #[cfg(not(target_arch = "wasm32"))]
+        match files::read_path(path) {
+            Ok(bytes) => self.request_pending(
+                PendingAction::Drop {
+                    name,
+                    bytes,
+                    path: Some(path.to_path_buf()),
+                },
+                ctx,
+            ),
+            Err(error) => {
+                let reason = file_error_text(error);
+                self.show_open_failed(&name, reason);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            self.show_open_failed(&name, tr("message.no_path_in_browser"));
+        }
+    }
+
+    /// The page the window shows.
+    #[must_use]
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// Shows `page` (tests, the first start, the Home).
+    pub fn open_page(&mut self, page: Page) {
+        self.page = page;
+    }
+
+    /// The files opened or saved last, newest first (desktop paths).
+    #[must_use]
+    pub fn recent_files(&self) -> &[String] {
+        &self.settings.current().recent_files
+    }
+
+    /// Puts `path` first among the recent files.
+    fn remember_recent(&mut self, path: &std::path::Path) {
+        let Some(text) = path.to_str().map(str::to_owned) else {
+            return;
+        };
+        let _ = self.settings.update(|s| {
+            s.recent_files.retain(|p| p != &text);
+            s.recent_files.insert(0, text);
+            s.recent_files.truncate(crate::settings::MAX_RECENT);
+        });
+    }
+
     pub(crate) fn request_open(&mut self, ctx: &egui::Context) {
         self.request_pending(PendingAction::Open, ctx);
     }
@@ -582,6 +689,7 @@ impl RicuciApp {
     fn resolve_pending(&mut self, pending: PendingAction, ctx: &egui::Context) {
         match pending {
             PendingAction::New => self.new_document(),
+            PendingAction::NewInHoop(hoop) => self.new_document_in(Some(hoop)),
             PendingAction::Open => {
                 self.open_expected = true;
                 self.files.open(ctx);
@@ -963,7 +1071,9 @@ impl RicuciApp {
 
     fn draw_canvas(&mut self, ui: &mut egui::Ui) {
         self.editor.refresh();
-        let show_issues = self.editor.mode == Mode::Simple || self.panel_tab == RightTab::Check;
+        let defaults = self.settings.current().editor;
+        let show_issues = defaults.show_issues
+            && (self.editor.mode == Mode::Simple || self.panel_tab == RightTab::Check);
         let scene = Scene {
             dev: self.dev,
             cpu_s: self.cpu_s,
@@ -972,6 +1082,7 @@ impl RicuciApp {
             free: self.free_area,
             density: self.density_map,
             show_issues,
+            show_grid: defaults.show_grid,
             fabric: self.editor.document().production.fabric,
         };
         let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
@@ -1256,6 +1367,9 @@ impl RicuciApp {
                 FileEvent::SavedNative { name, path } => {
                     self.editor.set_file_name(name.clone());
                     self.editor.mark_saved();
+                    if let Some(path) = &path {
+                        self.remember_recent(path);
+                    }
                     self.file_path = path;
                     if let Some((stem, _)) = name.rsplit_once('.')
                         && !stem.is_empty()

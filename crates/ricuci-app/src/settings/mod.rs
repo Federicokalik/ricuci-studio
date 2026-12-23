@@ -23,8 +23,10 @@ use crate::stored::{Content, Names, Place};
 pub const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 /// Most folders of the Library.
 pub const MAX_LIBRARY_FOLDERS: usize = 32;
-/// Longest folder path, bytes.
+/// Longest folder or file path, bytes.
 pub const MAX_FOLDER_BYTES: usize = 4096;
+/// Most recent files (desktop).
+pub const MAX_RECENT: usize = 12;
 /// Version of the saved form.
 const VERSION: u64 = 1;
 
@@ -97,6 +99,8 @@ pub struct Settings {
     pub autosave: bool,
     /// Folders the Library reads (desktop).
     pub library_folders: Vec<String>,
+    /// Files opened or saved last, newest first (desktop paths).
+    pub recent_files: Vec<String>,
     /// Defaults of the editor.
     pub editor: EditorDefaults,
 }
@@ -111,6 +115,7 @@ impl Default for Settings {
             accent: ACCENTS[0],
             autosave: true,
             library_folders: Vec::new(),
+            recent_files: Vec::new(),
             editor: EditorDefaults::default(),
         }
     }
@@ -232,13 +237,20 @@ pub fn validate(settings: &Settings) -> Result<(), SettingsError> {
         return Err(SettingsError::Invalid("accent"));
     }
     let folders_ok = settings.library_folders.len() <= MAX_LIBRARY_FOLDERS
-        && settings.library_folders.iter().all(|f| {
-            !f.trim().is_empty() && f.len() <= MAX_FOLDER_BYTES && !f.chars().any(char::is_control)
-        });
+        && settings.library_folders.iter().all(|f| path_ok(f));
     if !folders_ok {
         return Err(SettingsError::Invalid("library_folders"));
     }
+    let recent_ok = settings.recent_files.len() <= MAX_RECENT
+        && settings.recent_files.iter().all(|f| path_ok(f));
+    if !recent_ok {
+        return Err(SettingsError::Invalid("recent_files"));
+    }
     Ok(())
+}
+
+fn path_ok(path: &str) -> bool {
+    !path.trim().is_empty() && path.len() <= MAX_FOLDER_BYTES && !path.chars().any(char::is_control)
 }
 
 fn hex(rgb: u32) -> String {
@@ -289,6 +301,7 @@ fn to_json(settings: &Settings, extra: &Map<String, Value>) -> String {
         "library_folders".into(),
         settings.library_folders.clone().into(),
     );
+    map.insert("recent_files".into(), settings.recent_files.clone().into());
     let editor = &settings.editor;
     let mut e = Map::new();
     e.insert("show_grid".into(), editor.show_grid.into());
@@ -317,6 +330,19 @@ fn parse(text: &str) -> Option<(Settings, Map<String, Value>)> {
     let word = |map: &Map<String, Value>, key: &str| {
         map.get(key).and_then(Value::as_str).map(str::to_owned)
     };
+    let paths = |map: &Map<String, Value>, key: &str, most: usize| -> Vec<String> {
+        map.get(key)
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|f| path_ok(f))
+                    .take(most)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let mut settings = Settings {
         first_start_done: flag(&map, "first_start_done", defaults.first_start_done),
         mode: match word(&map, "mode").as_deref() {
@@ -338,22 +364,8 @@ fn parse(text: &str) -> Option<(Settings, Map<String, Value>)> {
             .filter(|rgb| ACCENTS.contains(rgb))
             .unwrap_or(defaults.accent),
         autosave: flag(&map, "autosave", defaults.autosave),
-        library_folders: map
-            .get("library_folders")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .filter(|f| {
-                        !f.trim().is_empty()
-                            && f.len() <= MAX_FOLDER_BYTES
-                            && !f.chars().any(char::is_control)
-                    })
-                    .take(MAX_LIBRARY_FOLDERS)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        library_folders: paths(&map, "library_folders", MAX_LIBRARY_FOLDERS),
+        recent_files: paths(&map, "recent_files", MAX_RECENT),
         editor: defaults.editor,
     };
     if let Some(Value::Object(e)) = map.get("editor") {
@@ -374,6 +386,7 @@ fn parse(text: &str) -> Option<(Settings, Map<String, Value>)> {
         "accent",
         "autosave",
         "library_folders",
+        "recent_files",
         "editor",
     ] {
         map.remove(known);
@@ -407,6 +420,7 @@ mod tests {
                 s.accent = ACCENTS[2];
                 s.autosave = false;
                 s.library_folders = vec![r"D:\Ricami".into()];
+                s.recent_files = vec![r"D:\Ricami\rosa.ric".into()];
                 s.editor.show_grid = false;
             })
             .unwrap();

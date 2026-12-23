@@ -119,6 +119,8 @@ pub struct Scene {
     pub density: bool,
     /// Draw the numbered issue markers above the hoop.
     pub show_issues: bool,
+    /// Draw the grid of the field (setting «Griglia», ADR 0025, point 4).
+    pub show_grid: bool,
     /// Fabric under the stitches in the Realistica view (ADR 0023, point 5);
     /// `None` keeps the plain field.
     pub fabric: Option<ricuci_doc::Fabric>,
@@ -370,7 +372,14 @@ pub fn show(
             // the border, the frame and the centre marks stay above both.
             paint_base(&painter, &state.camera, viewport, hoop_mm, &palette);
         } else {
-            paint(&painter, &state.camera, viewport, hoop_mm, &palette);
+            paint(
+                &painter,
+                &state.camera,
+                viewport,
+                hoop_mm,
+                &palette,
+                scene.show_grid,
+            );
         }
 
         if !mesh.instances.is_empty() || scene.glass || fabric.is_some() {
@@ -620,12 +629,21 @@ fn field_rect(camera: &Camera, viewport: Rect, hoop_mm: [f64; 2]) -> Rect {
 }
 
 /// Paints the stage, the field, the frame, the grid and the centre marks.
-fn paint(painter: &egui::Painter, camera: &Camera, viewport: Rect, hoop_mm: [f64; 2], p: &Palette) {
+fn paint(
+    painter: &egui::Painter,
+    camera: &Camera,
+    viewport: Rect,
+    hoop_mm: [f64; 2],
+    p: &Palette,
+    grid: bool,
+) {
     paint_base(painter, camera, viewport, hoop_mm, p);
 
-    let hoop = hoop_rect(hoop_mm);
-    let field = field_rect(camera, viewport, hoop_mm);
-    paint_grid(painter, camera, viewport, hoop, field, p);
+    if grid {
+        let hoop = hoop_rect(hoop_mm);
+        let field = field_rect(camera, viewport, hoop_mm);
+        paint_grid(painter, camera, viewport, hoop, field, p);
+    }
 
     paint_frame_and_marks(painter, camera, viewport, hoop_mm, p);
 }
