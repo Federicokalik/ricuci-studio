@@ -3012,6 +3012,7 @@ dependencies = [
  "rfd",
  "ricuci-doc",
  "ricuci-formats",
+ "ricuci-jobs",
  "ricuci-print",
  "ricuci-text",
  "rustls",
@@ -3059,6 +3060,7 @@ version = "0.1.0"
 dependencies = [
  "ricuci-doc",
  "ricuci-formats",
+ "ricuci-text",
 ]
 
 [[package]]
@@ -3092,6 +3094,16 @@ dependencies = [
 [[package]]
 name = "ricuci-threads"
 version = "0.1.0"
+
+[[package]]
+name = "ricuci-worker"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "ricuci-jobs",
+ "wasm-bindgen",
+ "web-sys",
+]
 
 [[package]]
 name = "ring"
