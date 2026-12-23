@@ -79,7 +79,7 @@ Il disegno mostrato viene dal corpus pubblico di test dei formati.
 - **Produzione**: divisione di un disegno grande su più intelaiature,
   simulazione sul tessuto, scheda di lavoro e stampa di posizionamento 1:1,
   invio dei file su chiavetta USB, coda di produzione.
-- **Gestione**: primo avvio con 171 modelli di macchina, libreria di 21 138
+- **Gestione**: primo avvio con 179 modelli di macchina, libreria di 21 138
   fili da 77 cataloghi con gli equivalenti fra marchi, conversione in blocco
   con rapporto, cronologia delle versioni con confronto e ripristino, import
   SVG.

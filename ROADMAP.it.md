@@ -39,7 +39,7 @@ flowchart LR
 | P6 | Geometria booleana, fori sotto le sovrapposizioni, controllo cucitura, mappa densità | 2026-12-19 |
 | P7 | Lettering e monogrammi, librerie di font online, appliqué guidato | 2026-12-22 |
 | P8 | Divisione su più telai, simulazione, schede di lavoro e stampa 1:1, invio alla macchina, coda di produzione | 2026-12-23 |
-| P9 | Primo avvio con 171 modelli di macchina, libreria di fili e disegni, conversione in blocco, cronologia delle versioni, impostazioni, import SVG, lavoro fuori dal thread dell'interfaccia | 2026-12-23 |
+| P9 | Primo avvio con 179 modelli di macchina, libreria di fili e disegni, conversione in blocco, cronologia delle versioni, impostazioni, import SVG, lavoro fuori dal thread dell'interfaccia | 2026-12-23 |
 
 ## Ora
 

@@ -78,7 +78,7 @@ comes from the public test corpus of the formats.
 - **Production**: split a large design over several hoopings, simulate it on
   fabric, print a work sheet and a 1:1 placement sheet, send the files to a USB
   stick, and keep a production queue.
-- **Management**: first start with 171 machine models, a library of 21,138
+- **Management**: first start with 179 machine models, a library of 21,138
   threads from 77 catalogues with cross-brand equivalents, batch conversion with
   a report, version history with compare and restore, SVG import.
 - **Desktop and web** from the same code; the heavy work runs off the
