@@ -5,18 +5,25 @@
 //! colore», the detail of the selected job with pieces made, machine, threads,
 //! notes, «Sagoma» and «Invia».
 //!
-//! The page derives the lanes from the store on each frame; 200 jobs take well
+//! The page derives the lanes from the store on each frame; 2000 jobs take
 //! under a frame in release. Writes go through [`QueueStore`]: a failed save
 //! rolls the store back and shows the message.
+//!
+//! «Invia» writes only the frozen design, checked as the Send page does
+//! ([`prepare`]): everything that stops it is known before the click and is
+//! checked again after it. Names come from a file: each is drawn on one line,
+//! cut to its place.
+
+mod prepare;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Modal,
     Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
     Vec2, WidgetInfo,
 };
-use ricuci_doc::{Hoop, StitchCache};
 use ricuci_print::{Garment, PlacementOptions, placement_sheet, to_pdf};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::app::RicuciApp;
 use crate::files;
@@ -24,14 +31,16 @@ use crate::fonts;
 use crate::format::LocalNow;
 use crate::format::{self, Counted};
 use crate::i18n::{tr, tr_args};
+use crate::machines::MachineProfile;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::machines::PreferredDestination;
-use crate::machines::{MachineProfile, OwnedHoop};
 use crate::pages::Page;
 use crate::panels::widgets;
 use crate::queue::{JOB_CHANGE_MIN, Job, Order, QueueError, QueueStore};
 use crate::send::{self, Destination, SendError, SendEvent};
 use crate::theme::{self, Palette};
+
+use prepare::{Block as SendBlock, JobCopy, Preparation, Prepared};
 
 const LEFT_WIDTH: f32 = 300.0;
 const RIGHT_WIDTH: f32 = 330.0;
@@ -41,6 +50,35 @@ const DAY_START_MIN: f64 = 8.0 * 60.0;
 const DAY_END_MIN: f64 = 19.0 * 60.0;
 const DAY_SPAN_MIN: f64 = DAY_END_MIN - DAY_START_MIN;
 const DEFAULT_SPEED: f64 = 700.0;
+/// Designs named on the card of an order.
+const CARD_DESIGNS: usize = 3;
+/// Threads listed in the detail of a job.
+const MAX_THREAD_ROWS: usize = 48;
+/// Characters of a name laid out on one line: more never fit.
+const MAX_LINE_CHARS: usize = 80;
+/// Seconds without typing after which the notes are saved.
+const NOTES_PAUSE_S: f64 = 1.0;
+
+/// `text` cut to [`MAX_LINE_CHARS`], so that a long one costs no layout.
+fn short(text: &str) -> String {
+    match text.char_indices().nth(MAX_LINE_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// Paints `text` on one line from `left`, centred on its height, cut with
+/// «…» at `width`.
+fn line(painter: &egui::Painter, left: Pos2, width: f32, text: &str, font: FontId, color: Color32) {
+    if width < 4.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(short(text), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let galley = painter.layout_job(job);
+    let top = left.y - galley.size().y * 0.5;
+    painter.galley(Pos2::new(left.x, top), galley, color);
+}
 
 /// Order colours of the form, in the order of the swatches.
 const ORDER_COLORS: [u32; 6] = [
@@ -236,7 +274,7 @@ fn build_lane(
     orders: &HashMap<u64, &Order>,
     speed: f64,
     group: bool,
-    copy_marks: &HashMap<u64, bool>,
+    copies: &HashSet<u64>,
 ) -> (Vec<Block>, f64, usize) {
     let mut lane_jobs: Vec<&Job> = jobs.to_vec();
     if group {
@@ -254,7 +292,7 @@ fn build_lane(
         let color = orders
             .get(&job.order)
             .map_or(0x5A_57_4F, |order| order.color & 0x00FF_FFFF);
-        let missing = !copy_marks.get(&job.id).copied().unwrap_or(true);
+        let missing = !copies.contains(&job.id);
         blocks.push(Block {
             job_id: job.id,
             design: job.design.clone(),
@@ -274,7 +312,7 @@ fn build_schedule(
     machines: &[MachineProfile],
     group: bool,
     now: LocalNow,
-    copy_marks: &HashMap<u64, bool>,
+    copies: &HashSet<u64>,
 ) -> Schedule {
     let jobs = queue.jobs();
     let mut orders: HashMap<u64, &Order> = HashMap::new();
@@ -322,7 +360,7 @@ fn build_schedule(
             .filter(|job| assigned_machine(job, machines) == machine_id)
             .collect();
         let ungrouped = lane_changes(&lane_jobs);
-        let (blocks, end_min, changes) = build_lane(&lane_jobs, &orders, speed, group, copy_marks);
+        let (blocks, end_min, changes) = build_lane(&lane_jobs, &orders, speed, group, copies);
         out.ungrouped_changes += ungrouped;
         out.changes += changes;
         out.total_minutes += end_min;
@@ -425,15 +463,56 @@ struct State {
     selected_order: Option<u64>,
     group_by_color: bool,
     dialog: Option<Dialog>,
-    notes_edit: Option<(u64, String)>,
+    notes_edit: Option<NotesEdit>,
     machine_menu: Option<u64>,
-    copy_marks: Option<(u64, HashMap<u64, bool>)>,
-    selected_copy: Option<(u64, u64, bool)>,
+    /// The jobs with a copy, for a copy revision of the store.
+    copies: Option<(u64, Arc<HashSet<u64>>)>,
+    preparation: Preparation,
+}
+
+/// Notes typed and not saved, or refused by the last save.
+#[derive(Clone, Debug)]
+struct NotesEdit {
+    job: u64,
+    text: String,
+    /// Time of the last key, s; `None` once a save was tried.
+    typed: Option<f64>,
 }
 
 impl State {
     fn fresh() -> Self {
         Self::default()
+    }
+
+    /// The copy of `job` turned out missing or changed.
+    fn mark_missing(&mut self, job: u64) {
+        if let Some((_, copies)) = &mut self.copies
+            && copies.contains(&job)
+        {
+            Arc::make_mut(copies).remove(&job);
+        }
+    }
+
+    /// Saves the notes that wait. Refused ones stay in the field, saved at
+    /// the next change.
+    fn save_notes(&mut self, app: &mut RicuciApp) {
+        let Some(edit) = &mut self.notes_edit else {
+            return;
+        };
+        if edit.typed.take().is_none() {
+            return;
+        }
+        match app.queue.set_job_notes(edit.job, &edit.text) {
+            Ok(()) => self.notes_edit = None,
+            Err(error) => app.show_notice(queue_error_text(&error), true),
+        }
+    }
+
+    fn select_job(&mut self, app: &mut RicuciApp, job: Option<u64>) {
+        self.save_notes(app);
+        self.selected_job = job;
+        self.notes_edit = None;
+        self.machine_menu = None;
     }
 }
 
@@ -448,7 +527,7 @@ enum Action {
     SetDone(u64, u32),
     SetPieces(u64, u32),
     SetMachine(u64, Option<u64>),
-    SetNotes(u64, String),
+    SaveNotes,
     MoveJob(u64, i32),
     ConfirmSaveOrder { id: Option<u64>, form: OrderForm },
     ConfirmDeleteOrder(u64),
@@ -464,6 +543,8 @@ fn queue_error_text(error: &QueueError) -> String {
         QueueError::Unknown(_) => tr("queue.error_unknown").to_owned(),
         QueueError::MissingCopy(_) => tr("queue.copy_missing").to_owned(),
         QueueError::Write => tr("queue.error_write").to_owned(),
+        QueueError::Changed => tr("queue.error_changed").to_owned(),
+        QueueError::Unreadable => tr("queue.unreadable").to_owned(),
     }
 }
 
@@ -496,13 +577,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         .data(|data| data.get_temp::<State>(id))
         .unwrap_or_else(State::fresh);
     if state.last_frame != 0 && frame > state.last_frame.saturating_add(1) {
+        // The page was left some other way: its last notes are still here.
+        state.save_notes(app);
         state = State::fresh();
     }
     state.last_frame = frame;
     app.queue.bind_context(&ctx);
     app.machines.ensure_loaded();
     app.queue.ensure_loaded();
-    app.queue.poll();
     if let Some(error) = app.queue.take_error() {
         app.show_notice(queue_error_text(&error), true);
     }
@@ -521,7 +603,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
     }
 
     let now = crate::format::local_now();
-    let loaded = app.queue.is_loaded();
+    let unreadable = app.queue.is_unreadable();
+    let loaded = app.queue.is_loaded() && !unreadable;
     let mut new_order_clicked = false;
     let mut toggle_group = false;
     let dialog_open = state.dialog.is_some();
@@ -563,15 +646,33 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(palette.bg))
             .show(ui, |ui| {
-                ui.centered_and_justified(|ui| {
+                ui.add_space((ui.available_height() * 0.5 - 40.0).max(0.0));
+                ui.vertical_centered(|ui| {
+                    let (text, color) = if unreadable {
+                        (tr("queue.unreadable"), palette.err)
+                    } else {
+                        (tr("queue.loading"), palette.ink2)
+                    };
                     ui.add(
                         egui::Label::new(
-                            RichText::new(tr("queue.loading"))
+                            RichText::new(text)
                                 .font(fonts::sans_medium(15.0))
-                                .color(palette.ink2),
+                                .color(color),
                         )
                         .selectable(false),
                     );
+                    if unreadable {
+                        ui.add_space(12.0);
+                        let label = tr("queue.retry");
+                        if ui
+                            .add(primary_button(palette, label))
+                            .accessible_name(label)
+                            .clicked()
+                        {
+                            app.queue.retry();
+                            ctx.request_repaint();
+                        }
+                    }
                 });
             });
         if leave {
@@ -590,9 +691,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         .iter()
         .any(|job| Some(job.id) == state.selected_job)
     {
-        state.selected_job = app.queue.jobs().first().map(|job| job.id);
+        // The job of the notes is gone too.
         state.notes_edit = None;
-        state.machine_menu = None;
+        let first = app.queue.jobs().first().map(|job| job.id);
+        state.select_job(app, first);
     }
     if !app
         .queue
@@ -605,14 +707,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
 
     // Copy availability changes only when a copy changes.
     let copy_rev = app.queue.copy_revision();
-    if state.copy_marks.as_ref().map(|(rev, _)| *rev) != Some(copy_rev) {
-        let marks: HashMap<u64, bool> = app
-            .queue
-            .jobs()
-            .iter()
-            .map(|job| (job.id, app.queue.has_copy(job.id)))
-            .collect();
-        state.copy_marks = Some((copy_rev, marks));
+    if state.copies.as_ref().map(|(rev, _)| *rev) != Some(copy_rev) {
+        state.copies = Some((copy_rev, Arc::new(app.queue.jobs_with_copy())));
     }
     let selected_job = state
         .selected_job
@@ -630,35 +726,20 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
     if let Some(job) = &selected_job {
         app.queue.request_copy(job.id);
     }
-    let copy_ok = selected_job
+    let copy = match &selected_job {
+        Some(job) => state.preparation.update(&ctx, app, job),
+        None => JobCopy::Missing,
+    };
+    if let (JobCopy::Missing, Some(job)) = (&copy, &selected_job) {
+        state.mark_missing(job.id);
+    }
+    let copies = state
+        .copies
         .as_ref()
-        .map(|job| {
-            let key = (job.id, copy_rev);
-            if state.selected_copy.as_ref().map(|(id, rev, _)| (*id, *rev)) != Some(key) {
-                let ok = app.queue.design(job.id).is_ok();
-                state.selected_copy = Some((job.id, copy_rev, ok));
-            }
-            state
-                .selected_copy
-                .as_ref()
-                .map(|(_, _, ok)| *ok)
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-
-    let copy_marks = state
-        .copy_marks
-        .as_ref()
-        .map(|(_, marks)| marks.clone())
+        .map(|(_, copies)| Arc::clone(copies))
         .unwrap_or_default();
     let machines = app.machines.machines().to_vec();
-    let schedule = build_schedule(
-        &app.queue,
-        &machines,
-        state.group_by_color,
-        now,
-        &copy_marks,
-    );
+    let schedule = build_schedule(&app.queue, &machines, state.group_by_color, now, &copies);
     let mut totals: HashMap<u64, (u64, u64)> = HashMap::new();
     for order in app.queue.orders() {
         totals.insert(order.id, (0, 0));
@@ -715,7 +796,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
                 selected_order.as_ref(),
                 &app.queue,
                 &machines,
-                copy_ok,
+                &copy,
                 app.sender.is_busy(),
                 &mut actions,
             );
@@ -735,7 +816,16 @@ pub fn show(ui: &mut egui::Ui, app: &mut RicuciApp, palette: &Palette) {
         dialog_contents(ui, palette, &app.queue, &mut state, dialog, &mut actions);
     }
 
+    if state
+        .notes_edit
+        .as_ref()
+        .and_then(|edit| edit.typed)
+        .is_some_and(|typed| ctx.input(|i| i.time) - typed >= NOTES_PAUSE_S)
+    {
+        actions.push(Action::SaveNotes);
+    }
     if leave && state.dialog.is_none() {
+        state.save_notes(app);
         ctx.data_mut(|data| data.remove::<State>(id));
         app.page = Page::Editor;
         return;
@@ -827,6 +917,15 @@ fn left_contents(
     actions: &mut Vec<Action>,
 ) {
     let orders = queue.orders();
+    // The first designs of each order, and how many it has.
+    let mut designs: HashMap<u64, (Vec<String>, usize)> = HashMap::new();
+    for job in queue.jobs() {
+        let (names, count) = designs.entry(job.order).or_default();
+        if names.len() < CARD_DESIGNS {
+            names.push(short(&job.design));
+        }
+        *count += 1;
+    }
     ui.add(
         egui::Label::new(
             RichText::new(tr_args(
@@ -854,17 +953,14 @@ fn left_contents(
                 for order in orders {
                     let (done, total) = totals.get(&order.id).copied().unwrap_or((0, 0));
                     let remaining = total.saturating_sub(done);
-                    let caption = {
-                        let designs: Vec<&str> = queue
-                            .jobs()
-                            .iter()
-                            .filter(|job| job.order == order.id)
-                            .map(|job| job.design.as_str())
-                            .collect();
-                        if designs.is_empty() {
-                            tr("queue.order_jobs_none").to_owned()
-                        } else {
-                            designs.join(" · ")
+                    let (caption, more) = match designs.get(&order.id) {
+                        None => (tr("queue.order_jobs_none").to_owned(), String::new()),
+                        Some((names, count)) => {
+                            let more = match count.saturating_sub(names.len()) {
+                                0 => String::new(),
+                                rest => tr_args("queue.more", &[("n", &format::count(rest))]),
+                            };
+                            (names.join(" · "), more)
                         }
                     };
                     let response = order_card(
@@ -877,6 +973,7 @@ fn left_contents(
                         now,
                         remaining,
                         &caption,
+                        &more,
                     );
                     if response.clicked() {
                         actions.push(Action::SelectOrder(order.id));
@@ -940,6 +1037,7 @@ fn order_card(
     now: LocalNow,
     remaining: u64,
     caption: &str,
+    more: &str,
 ) -> Response {
     let width = ui.available_width();
     let height = 78.0;
@@ -988,16 +1086,12 @@ fn order_card(
         badge.chars().count() as f32 * 6.2 + 14.0
     };
     let badge_x = rect.right() - 10.0 - badge_w;
-    let name_right = badge_x - 8.0;
-    let name = clip.layout_no_wrap(order.client.clone(), fonts::sans_medium(13.5), p.ink);
-    let _ = name_right;
-    clip.with_clip_rect(Rect::from_min_max(
-        Pos2::new(left + 18.0, rect.top()),
-        Pos2::new(badge_x - 4.0, rect.bottom()),
-    ))
-    .galley(
-        Pos2::new(left + 18.0, top - name.size().y * 0.5 + 8.0),
-        name,
+    line(
+        &clip,
+        Pos2::new(left + 18.0, top + 8.0),
+        badge_x - 4.0 - (left + 18.0),
+        &order.client,
+        fonts::sans_medium(13.5),
         p.ink,
     );
     if !badge.is_empty() {
@@ -1017,11 +1111,25 @@ fn order_card(
             ink,
         );
     }
-    clip.text(
+    // The count of the other designs keeps its place: the names are cut.
+    let caption_font = FontId::new(12.0, FontFamily::Proportional);
+    let mut caption_right = rect.right() - 12.0;
+    if !more.is_empty() {
+        let drawn = clip.text(
+            Pos2::new(caption_right, top + 24.0),
+            Align2::RIGHT_CENTER,
+            more,
+            caption_font.clone(),
+            p.ink2,
+        );
+        caption_right = drawn.left() - 6.0;
+    }
+    line(
+        &clip,
         Pos2::new(left, top + 24.0),
-        Align2::LEFT_CENTER,
+        caption_right - left,
         caption,
-        FontId::new(12.0, FontFamily::Proportional),
+        caption_font,
         p.ink2,
     );
     let bar_left = left;
@@ -1312,16 +1420,18 @@ fn lane_row(
         4.0,
         dot,
     );
-    painter.text(
+    line(
+        &painter,
         Pos2::new(label_rect.left() + 24.0, rect.top() + 22.0),
-        Align2::LEFT_CENTER,
+        LANE_LABEL_WIDTH - 30.0,
         &lane.name,
         fonts::sans_medium(13.0),
         p.ink,
     );
-    painter.text(
+    line(
+        &painter,
         Pos2::new(label_rect.left() + 14.0, rect.top() + 43.0),
-        Align2::LEFT_CENTER,
+        LANE_LABEL_WIDTH - 20.0,
         &lane.meta,
         FontId::new(10.5, FontFamily::Monospace),
         p.ink2,
@@ -1331,10 +1441,11 @@ fn lane_row(
         "queue.lane_load",
         &[("end", &end_text(lane.end_min)), ("changes", &changes)],
     );
-    painter.text(
+    line(
+        &painter,
         Pos2::new(label_rect.left() + 14.0, rect.top() + 60.0),
-        Align2::LEFT_CENTER,
-        load,
+        LANE_LABEL_WIDTH - 20.0,
+        &load,
         FontId::new(10.5, FontFamily::Monospace),
         p.ink2,
     );
@@ -1442,17 +1553,20 @@ fn lane_row(
             );
         }
         let text_clip = painter.with_clip_rect(block_rect.shrink(6.0));
-        text_clip.text(
+        let text_width = block_rect.width() - 14.0;
+        line(
+            &text_clip,
             Pos2::new(block_rect.left() + 8.0, block_rect.top() + 14.0),
-            Align2::LEFT_CENTER,
+            text_width,
             &block.design,
             fonts::sans_medium(11.5),
             fg,
         );
-        text_clip.text(
+        line(
+            &text_clip,
             Pos2::new(block_rect.left() + 8.0, block_rect.top() + 30.0),
-            Align2::LEFT_CENTER,
-            meta,
+            text_width,
+            &meta,
             FontId::new(10.0, FontFamily::Monospace),
             fg,
         );
@@ -1482,7 +1596,7 @@ fn right_contents(
     order: Option<&Order>,
     queue: &QueueStore,
     machines: &[MachineProfile],
-    copy_ok: bool,
+    copy: &JobCopy,
     sender_busy: bool,
     actions: &mut Vec<Action>,
 ) {
@@ -1494,6 +1608,19 @@ fn right_contents(
         });
         return;
     };
+    let copy_ok = !matches!(copy, JobCopy::Missing);
+    let selected_machine = job
+        .machine
+        .and_then(|id| machines.iter().find(|m| m.id == id));
+    // What the design itself says about its machine, once it is ready.
+    let checked = match (copy, selected_machine) {
+        (JobCopy::Ready(prepared), Some(machine)) => {
+            Some(state.preparation.check(prepared, job, machine))
+        }
+        _ => None,
+    };
+    let block = checked.and_then(Result::err);
+    let unfaithful = matches!(copy, JobCopy::Ready(prepared) if !prepared.is_faithful(job));
     let footer_h = 58.0;
     let body_height = (ui.available_height() - footer_h).max(80.0);
     ScrollArea::vertical()
@@ -1527,7 +1654,8 @@ fn right_contents(
                                 .font(fonts::sans_medium(10.5))
                                 .color(p.ink2),
                         )
-                        .selectable(false),
+                        .selectable(false)
+                        .truncate(),
                     );
                     ui.add(
                         egui::Label::new(
@@ -1535,7 +1663,8 @@ fn right_contents(
                                 .font(fonts::sans_medium(20.0))
                                 .color(p.ink),
                         )
-                        .selectable(false),
+                        .selectable(false)
+                        .truncate(),
                     );
                     let meta = tr_args(
                         "queue.job_meta",
@@ -1669,18 +1798,17 @@ fn right_contents(
                         )
                         .selectable(false),
                     );
-                    let selected_machine = job
-                        .machine
-                        .and_then(|id| machines.iter().find(|m| m.id == id));
                     let selected_name = selected_machine
                         .map_or_else(|| tr("queue.machine_none").to_owned(), |m| m.name.clone());
                     let choice_label = tr_args("queue.machine_choice", &[("name", &selected_name)]);
                     let choice = ui
                         .add(
-                            theme::small_button(selected_name.clone()).min_size(Vec2::new(
-                                ui.available_width(),
-                                theme::SMALL_BUTTON_HEIGHT,
-                            )),
+                            theme::small_button(selected_name.clone())
+                                .truncate()
+                                .min_size(Vec2::new(
+                                    ui.available_width(),
+                                    theme::SMALL_BUTTON_HEIGHT,
+                                )),
                         )
                         .accessible_name(choice_label);
                     if choice.clicked() {
@@ -1717,6 +1845,7 @@ fn right_contents(
                                         .add(
                                             theme::small_button(machine.name.clone())
                                                 .selected(selected)
+                                                .truncate()
                                                 .min_size(Vec2::new(
                                                     ui.available_width(),
                                                     theme::SMALL_BUTTON_HEIGHT,
@@ -1732,11 +1861,17 @@ fn right_contents(
                             });
                     }
                     if let Some(machine) = selected_machine
-                        && !fits_machine(job.summary.size_mm, machine)
+                        && let Some(warning) = match (copy, block) {
+                            // The box below says it, machine or not.
+                            (_, Some(SendBlock::Stitches)) => None,
+                            (_, Some(block)) => Some(block.text(machine)),
+                            (JobCopy::Ready(_), None) => None,
+                            // Not ready yet: the summary knows the size.
+                            _ => (!fits_machine(job.summary.size_mm, machine))
+                                .then(|| SendBlock::Hoop.text(machine)),
+                        }
                     {
                         ui.add_space(4.0);
-                        let warning =
-                            tr_args("queue.machine_warning", &[("machine", &machine.name)]);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(warning)
@@ -1760,7 +1895,7 @@ fn right_contents(
                     if job.summary.threads.is_empty() {
                         widgets::muted_text(ui, p, tr("queue.no_threads"));
                     } else {
-                        for thread in &job.summary.threads {
+                        for thread in job.summary.threads.iter().take(MAX_THREAD_ROWS) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 let (rect, _) =
@@ -1776,16 +1911,22 @@ fn right_contents(
                                     Stroke::new(1.0, p.line2),
                                     StrokeKind::Inside,
                                 );
-                                let name = widgets::thread_display_name(Some(thread));
+                                let name = short(&widgets::thread_display_name(Some(thread)));
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(name)
                                             .font(FontId::new(12.5, FontFamily::Proportional))
                                             .color(p.ink),
                                     )
-                                    .selectable(false),
+                                    .selectable(false)
+                                    .truncate(),
                                 );
                             });
+                        }
+                        let rest = job.summary.threads.len().saturating_sub(MAX_THREAD_ROWS);
+                        if rest > 0 {
+                            let more = tr_args("queue.more", &[("n", &format::count(rest))]);
+                            widgets::muted_text(ui, p, &more);
                         }
                     }
                     ui.add_space(12.0);
@@ -1796,8 +1937,8 @@ fn right_contents(
                             .font(fonts::sans_medium(10.5))
                             .color(p.ink2),
                     );
-                    let mut buffer = match state.notes_edit.take() {
-                        Some((id, text)) if id == job.id => text,
+                    let mut buffer = match &state.notes_edit {
+                        Some(edit) if edit.job == job.id => edit.text.clone(),
                         _ => job.notes.clone(),
                     };
                     let response = ui
@@ -1809,12 +1950,22 @@ fn right_contents(
                         )
                         .labelled_by(label.id);
                     if response.changed() {
-                        actions.push(Action::SetNotes(job.id, buffer.clone()));
+                        state.notes_edit = Some(NotesEdit {
+                            job: job.id,
+                            text: buffer,
+                            typed: Some(ui.input(|i| i.time)),
+                        });
+                        ui.request_repaint_after(std::time::Duration::from_secs_f64(NOTES_PAUSE_S));
                     }
-                    state.notes_edit = Some((job.id, buffer));
+                    if response.lost_focus() {
+                        actions.push(Action::SaveNotes);
+                    }
                     if !copy_ok {
                         ui.add_space(10.0);
                         widgets::error_box(ui, p, tr("queue.copy_missing"));
+                    } else if unfaithful {
+                        ui.add_space(10.0);
+                        widgets::error_box(ui, p, tr("queue.reason_stitches"));
                     }
                 });
         });
@@ -1830,44 +1981,38 @@ fn right_contents(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let sagoma_label = tr("queue.sagoma");
-            let sagoma_reason = if !copy_ok {
-                tr("queue.reason_copy_missing")
-            } else {
-                ""
+            let copy_reason = match copy {
+                JobCopy::Missing => Some(tr("queue.reason_copy_missing")),
+                JobCopy::Waiting => Some(tr("queue.reason_preparing")),
+                JobCopy::Ready(_) if unfaithful => Some(tr("queue.reason_stitches")),
+                JobCopy::Ready(_) => None,
             };
             let sagoma = ui
                 .add_enabled(
-                    copy_ok,
+                    copy_reason.is_none(),
                     theme::button(sagoma_label).min_size(Vec2::new(button_w, theme::BUTTON_HEIGHT)),
                 )
                 .accessible_name(sagoma_label);
-            let sagoma = if copy_ok {
-                sagoma
-            } else {
-                sagoma.on_disabled_hover_text(sagoma_reason)
+            let sagoma = match copy_reason {
+                Some(reason) => sagoma.on_disabled_hover_text(reason),
+                None => sagoma,
             };
-            if sagoma.clicked() && copy_ok {
+            if sagoma.clicked() && copy_reason.is_none() {
                 actions.push(Action::GenerateSagoma(job.id));
             }
             let send_label = tr("queue.send");
-            let machine_missing =
-                job.machine.is_none() || !machines.iter().any(|m| Some(m.id) == job.machine);
-            let (send_enabled, send_reason) = if !copy_ok {
-                (false, tr("queue.reason_copy_missing"))
+            let send_reason = if let Some(reason) = copy_reason {
+                Some(reason.to_owned())
             } else if sender_busy {
-                (false, tr("queue.reason_sender_busy"))
-            } else if machine_missing {
-                (
-                    false,
-                    if job.machine.is_some() {
-                        tr("queue.reason_machine_missing")
-                    } else {
-                        tr("queue.reason_no_machine")
-                    },
-                )
+                Some(tr("queue.reason_sender_busy").to_owned())
+            } else if let Some(machine) = selected_machine {
+                block.map(|block| block.text(machine))
+            } else if job.machine.is_some() {
+                Some(tr("queue.reason_machine_missing").to_owned())
             } else {
-                (true, "")
+                Some(tr("queue.reason_no_machine").to_owned())
             };
+            let send_enabled = send_reason.is_none();
             let send = ui
                 .add_enabled(
                     send_enabled,
@@ -1875,10 +2020,9 @@ fn right_contents(
                         .min_size(Vec2::new(button_w, theme::BUTTON_HEIGHT)),
                 )
                 .accessible_name(send_label);
-            let send = if send_enabled {
-                send
-            } else {
-                send.on_disabled_hover_text(send_reason)
+            let send = match send_reason {
+                Some(reason) => send.on_disabled_hover_text(reason),
+                None => send,
             };
             if send.clicked() && send_enabled {
                 actions.push(Action::SendJob(job.id));
@@ -1935,7 +2079,10 @@ fn dialog_contents(
                     ui.add_space(8.0);
                     let body = tr_args(
                         "queue.confirm_delete_order_body",
-                        &[("client", &order.client), ("n", &format::count(count))],
+                        &[
+                            ("client", &short(&order.client)),
+                            ("n", &format::count(count)),
+                        ],
                     );
                     ui.add(
                         egui::Label::new(
@@ -1978,7 +2125,7 @@ fn dialog_contents(
                 state.dialog = None;
                 return;
             };
-            let design = job.design.clone();
+            let design = short(&job.design);
             let mut confirm = false;
             let mut cancel = false;
             Modal::new(egui::Id::unique("queue_delete_job_modal"))
@@ -2167,22 +2314,19 @@ fn apply_action(
 ) {
     let _ = palette;
     match action {
-        Action::SelectJob(id) => {
-            state.selected_job = Some(id);
-            state.notes_edit = None;
-            state.machine_menu = None;
-        }
+        Action::SelectJob(id) => state.select_job(app, Some(id)),
         Action::SelectOrder(id) => {
             state.selected_order = Some(id);
         }
         Action::AddOpenJob(order) => {
             let name = app.document_name().to_owned();
-            let doc = app.editor.document().clone();
-            match app.queue.add_job(order, &name, &doc, 1) {
-                Ok(job) => {
-                    state.selected_job = Some(job);
-                    state.notes_edit = None;
-                }
+            let added = {
+                let editor = &app.editor;
+                app.queue
+                    .add_job(order, &name, editor.document(), editor.fonts(), 1)
+            };
+            match added {
+                Ok(job) => state.select_job(app, Some(job)),
                 Err(error) => app.show_notice(queue_error_text(&error), true),
             }
         }
@@ -2220,12 +2364,7 @@ fn apply_action(
                 app.show_notice(queue_error_text(&error), true);
             }
         }
-        Action::SetNotes(id, notes) => {
-            if let Err(error) = app.queue.set_job_notes(id, &notes) {
-                state.notes_edit = None;
-                app.show_notice(queue_error_text(&error), true);
-            }
-        }
+        Action::SaveNotes => state.save_notes(app),
         Action::MoveJob(id, delta) => {
             if let Err(error) = app.queue.move_job(id, delta) {
                 app.show_notice(queue_error_text(&error), true);
@@ -2306,8 +2445,8 @@ fn apply_action(
                 app.show_notice(queue_error_text(&error), true);
             }
         },
-        Action::GenerateSagoma(id) => generate_sagoma(id, app, ctx),
-        Action::SendJob(id) => send_job(id, app, ctx),
+        Action::GenerateSagoma(id) => generate_sagoma(id, app, state, ctx),
+        Action::SendJob(id) => send_job(id, app, state, ctx),
     }
 }
 
@@ -2324,29 +2463,54 @@ fn pdf_name(design: &str) -> String {
     format!("{stem}.pdf")
 }
 
-fn generate_sagoma(job_id: u64, app: &mut RicuciApp, ctx: &egui::Context) {
-    let Some(job) = app
+/// The job `job_id` with its frozen design, checked again right before it is
+/// used: the copy is still the one of the job and gives its stitches. The
+/// error is the message to show.
+fn ready_design(
+    job_id: u64,
+    app: &mut RicuciApp,
+    state: &mut State,
+    ctx: &egui::Context,
+) -> Result<(Job, Arc<Prepared>), &'static str> {
+    let job = app
         .queue
         .jobs()
         .iter()
         .find(|job| job.id == job_id)
         .cloned()
-    else {
-        app.show_notice(tr("queue.error_unknown").to_owned(), true);
-        return;
-    };
-    let document = match app.queue.design(job_id) {
-        Ok(document) => document,
-        Err(error) => {
-            app.show_notice(queue_error_text(&error), true);
+        .ok_or_else(|| tr("queue.error_unknown"))?;
+    let intact = app
+        .queue
+        .copy_source(job_id)
+        .is_some_and(|source| source.is_intact());
+    #[cfg(target_arch = "wasm32")]
+    // The bytes were checked when the database gave them; since then they
+    // may have left the memory, not changed.
+    let intact = intact || app.queue.has_copy(job_id);
+    if !intact {
+        state.preparation.forget(&job, app.queue.copy_revision());
+        state.mark_missing(job_id);
+        return Err(tr("queue.copy_missing"));
+    }
+    match state.preparation.update(ctx, app, &job) {
+        JobCopy::Ready(prepared) if prepared.is_faithful(&job) => Ok((job, prepared)),
+        JobCopy::Ready(_) => Err(tr("queue.reason_stitches")),
+        JobCopy::Waiting => Err(tr("queue.reason_preparing")),
+        JobCopy::Missing => Err(tr("queue.copy_missing")),
+    }
+}
+
+fn generate_sagoma(job_id: u64, app: &mut RicuciApp, state: &mut State, ctx: &egui::Context) {
+    let (job, prepared) = match ready_design(job_id, app, state, ctx) {
+        Ok(ready) => ready,
+        Err(reason) => {
+            app.show_notice(reason.to_owned(), true);
             return;
         }
     };
-    let mut cache = StitchCache::default();
-    let output = document.to_machine(&mut cache);
     let input = crate::pages::print::placement_input(
-        &document,
-        &output.design,
+        &prepared.document,
+        &prepared.output.design,
         &job.design,
         PlacementOptions::default(),
         Garment::Free,
@@ -2366,32 +2530,6 @@ fn generate_sagoma(job_id: u64, app: &mut RicuciApp, ctx: &egui::Context) {
         }
     };
     app.save_pdf(ctx, pdf_name(&job.design), bytes);
-}
-
-fn hoop_for(hoops: &[OwnedHoop], size: [f64; 2]) -> Option<Hoop> {
-    let fits = |hoop: &OwnedHoop| {
-        (size[0] <= hoop.width_mm && size[1] <= hoop.height_mm)
-            || (size[0] <= hoop.height_mm && size[1] <= hoop.width_mm)
-    };
-    let chosen = hoops
-        .iter()
-        .filter(|hoop| fits(hoop))
-        .min_by(|a, b| (a.width_mm * a.height_mm).total_cmp(&(b.width_mm * b.height_mm)))
-        .or_else(|| hoops.first());
-    chosen.map(|hoop| {
-        let to_u32 = |mm: f64| -> u32 {
-            if mm.is_finite() && mm > 0.0 {
-                (mm * 10.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
-            } else {
-                0
-            }
-        };
-        Hoop {
-            width: to_u32(hoop.width_mm),
-            height: to_u32(hoop.height_mm),
-            name: Some(hoop.name.clone()),
-        }
-    })
 }
 
 fn destination_for(machine: &MachineProfile) -> Option<Destination> {
@@ -2416,16 +2554,13 @@ fn destination_for(machine: &MachineProfile) -> Option<Destination> {
     }
 }
 
-fn send_job(job_id: u64, app: &mut RicuciApp, ctx: &egui::Context) {
-    let Some(job) = app
-        .queue
-        .jobs()
-        .iter()
-        .find(|job| job.id == job_id)
-        .cloned()
-    else {
-        app.show_notice(tr("queue.error_unknown").to_owned(), true);
-        return;
+fn send_job(job_id: u64, app: &mut RicuciApp, state: &mut State, ctx: &egui::Context) {
+    let (job, prepared) = match ready_design(job_id, app, state, ctx) {
+        Ok(ready) => ready,
+        Err(reason) => {
+            app.show_notice(reason.to_owned(), true);
+            return;
+        }
     };
     let Some(machine) = job
         .machine
@@ -2434,19 +2569,21 @@ fn send_job(job_id: u64, app: &mut RicuciApp, ctx: &egui::Context) {
         app.show_notice(tr("queue.reason_no_machine").to_owned(), true);
         return;
     };
-    let document = match app.queue.design(job_id) {
-        Ok(document) => document,
-        Err(error) => {
-            app.show_notice(queue_error_text(&error), true);
+    let hoop = match state.preparation.check(&prepared, &job, &machine) {
+        Ok(hoop) => hoop,
+        Err(block) => {
+            app.show_notice(block.text(&machine), true);
             return;
         }
     };
-    let mut cache = StitchCache::default();
-    let output = document.to_machine(&mut cache);
-    let hoop = hoop_for(&machine.hoops, job.summary.size_mm);
     let date = files::now_stamp();
-    let file = match send::machine_file(&output, &job.design, &date, machine.format, hoop.as_ref())
-    {
+    let file = match send::machine_file(
+        &prepared.output,
+        &job.design,
+        &date,
+        machine.format,
+        Some(&hoop),
+    ) {
         Ok(file) => file,
         Err(_) => {
             app.show_notice(tr("queue.error_send_file").to_owned(), true);

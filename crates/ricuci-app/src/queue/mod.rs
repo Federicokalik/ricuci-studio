@@ -15,8 +15,18 @@
 //!   jobs without the copies) and one `<job id>.ric` per job; in the browser
 //!   IndexedDB (database `ricuci-queue`). The store loads on first use
 //!   ([`QueueStore::ensure_loaded`]). Writes are atomic.
+//! - A copy belongs to its job: the job keeps the SHA-256 of the bytes and
+//!   every read checks it. A new copy is never written over another file.
+//! - Two windows: a save first compares the archive with the one this store
+//!   read or wrote last. When it changed nothing is written, the store reads
+//!   it again and the change is refused with [`QueueError::Changed`].
+//! - An archive that does not parse is put aside (`queue.json.bad`, `.bad.1`,
+//!   …) and the copies stay. An archive the disk does not let read is left
+//!   alone: the store is read only ([`QueueStore::is_unreadable`]) until
+//!   [`QueueStore::retry`] reads it.
 //! - Untrusted input: at most [`MAX_ORDERS`] orders, [`MAX_JOBS`] jobs,
-//!   [`MAX_QUEUE_BYTES`] for `queue.json`, texts within [`MAX_TEXT_BYTES`];
+//!   [`MAX_QUEUE_BYTES`] for `queue.json`, names within
+//!   [`MAX_NAME_BYTES`], notes within [`MAX_TEXT_BYTES`];
 //!   a copy is read with the `.ric` limits only when it is used. A job whose
 //!   copy is missing stays in the list, marked, and cannot be sent.
 //! - Lanes: per machine, the jobs in queue order; time of a job = pieces
@@ -28,22 +38,22 @@
 mod archive;
 #[cfg(target_arch = "wasm32")]
 mod browser;
+#[cfg(any(target_arch = "wasm32", test))]
+mod outbox;
 mod place;
 
-use std::collections::HashMap;
-
-#[cfg(target_arch = "wasm32")]
 use std::collections::HashSet;
+use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use ricuci_doc::stats::{Rates, ThreadUse, sew_time_s, stats};
-use ricuci_doc::{Document, MachineDesign, StitchCache, Thread};
+use ricuci_doc::{Document, FontLibrary, MachineDesign, StitchCache, Thread};
 
 use archive::StoreData;
-#[cfg(not(target_arch = "wasm32"))]
-use place::ArchiveRead;
 use place::Place;
+#[cfg(not(target_arch = "wasm32"))]
+use place::{ArchiveRead, NewCopy};
 
 /// Most orders.
 pub const MAX_ORDERS: usize = 500;
@@ -51,7 +61,9 @@ pub const MAX_ORDERS: usize = 500;
 pub const MAX_JOBS: usize = 2000;
 /// Largest `queue.json`, bytes.
 pub const MAX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
-/// Longest client name, design name or note, bytes.
+/// Longest client or design name, bytes.
+pub const MAX_NAME_BYTES: usize = 200;
+/// Longest note, bytes.
 pub const MAX_TEXT_BYTES: usize = 2000;
 /// Minutes between two jobs on a machine (our value, ADR 0023).
 pub const JOB_CHANGE_MIN: f64 = 10.0;
@@ -99,6 +111,9 @@ pub struct Job {
     pub machine: Option<u64>,
     /// Notes for whoever sews it.
     pub notes: String,
+    /// SHA-256 of the bytes of the frozen copy, 64 lowercase hexadecimal
+    /// digits. A job of an archive without it has no usable copy.
+    pub copy_sha256: Option<String>,
     /// Summary of the frozen copy.
     pub summary: JobSummary,
 }
@@ -116,19 +131,60 @@ pub enum QueueError {
     MissingCopy(u64),
     /// The disk or the browser refused the write.
     Write,
+    /// Another window changed the queue: it was read again, nothing was
+    /// written.
+    Changed,
+    /// The saved queue cannot be read now: the store is read only.
+    Unreadable,
 }
 
-/// State of the store, kept for a rollback of a failed browser write.
+/// Copies the browser store keeps in memory once they are saved or read.
 #[cfg(target_arch = "wasm32")]
-#[derive(Clone, Debug, Default)]
-struct Snapshot {
-    orders: Vec<Order>,
-    jobs: Vec<Job>,
-    next_order: u64,
-    next_job: u64,
-    copies: HashMap<u64, Vec<u8>>,
+const KEPT_COPIES: usize = 4;
+
+/// The bytes of a frozen copy, or where they are. It can go to another
+/// thread: reading and checking a large copy takes a while.
+#[derive(Clone, Debug)]
+pub struct CopySource {
+    bytes: CopyBytes,
+    sha256: String,
 }
 
+#[derive(Clone, Debug)]
+enum CopyBytes {
+    Memory(Arc<[u8]>),
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::path::PathBuf),
+}
+
+impl CopySource {
+    /// The bytes, when they are the ones of the job.
+    fn read(&self) -> Option<Arc<[u8]>> {
+        let bytes = match &self.bytes {
+            CopyBytes::Memory(bytes) => Arc::clone(bytes),
+            #[cfg(not(target_arch = "wasm32"))]
+            CopyBytes::File(path) => place::read_capped(path, place::MAX_FILE_BYTES)
+                .ok()
+                .flatten()?
+                .into(),
+        };
+        (archive::copy_hash(&bytes) == self.sha256).then_some(bytes)
+    }
+
+    /// The bytes are there and are still the ones of the job.
+    #[must_use]
+    pub fn is_intact(&self) -> bool {
+        self.read().is_some()
+    }
+
+    /// The design; `None` when the copy is missing, changed or unreadable.
+    #[must_use]
+    pub fn document(&self) -> Option<Document> {
+        ricuci_doc::native::load(&self.read()?).ok()
+    }
+}
+
+/// What the browser store needs besides the orders and the jobs.
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug)]
 struct Web {
@@ -136,9 +192,7 @@ struct Web {
     rx: Receiver<browser::BrowserEvent>,
     waker: browser::Waker,
     requested: bool,
-    pending: HashMap<u64, Snapshot>,
-    persisted: Snapshot,
-    persisted_rev: u64,
+    outbox: outbox::Outbox,
     requested_copies: HashSet<u64>,
     known_missing: HashSet<u64>,
 }
@@ -152,70 +206,33 @@ impl Default for Web {
             rx,
             waker: browser::Waker::default(),
             requested: false,
-            pending: HashMap::new(),
-            persisted: Snapshot::default(),
-            persisted_rev: 0,
+            outbox: outbox::Outbox::default(),
             requested_copies: HashSet::new(),
             known_missing: HashSet::new(),
         }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
-struct Web;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn new_web() -> Web {
-    Web
-}
-
-#[cfg(target_arch = "wasm32")]
-fn new_web() -> Web {
-    Web::default()
-}
-
 /// The orders and the jobs.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct QueueStore {
-    orders: Vec<Order>,
-    jobs: Vec<Job>,
+    data: StoreData,
     loaded: bool,
-    session: bool,
-    next_order: u64,
-    next_job: u64,
     place: Place,
-    /// The saved store does not read and could not be put aside yet: a save
-    /// would lose it.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// The saved archive could not be read, or put aside: a save would lose
+    /// it.
     unreadable: bool,
-    /// Copies kept in memory: the session store, and the copies added or
-    /// read in the browser.
-    copies: HashMap<u64, Vec<u8>>,
+    /// The archive this store read or wrote last.
+    #[cfg(not(target_arch = "wasm32"))]
+    seen: archive::Seen,
+    /// Copies in memory, the most recent last: all of them in a session
+    /// store, the last few in the browser, none on the desktop.
+    copies: Vec<(u64, Arc<[u8]>)>,
     revision: u64,
     copy_revision: u64,
     error: Option<QueueError>,
+    #[cfg(target_arch = "wasm32")]
     web: Web,
-}
-
-impl Default for QueueStore {
-    fn default() -> Self {
-        Self {
-            orders: Vec::new(),
-            jobs: Vec::new(),
-            loaded: false,
-            session: false,
-            next_order: 1,
-            next_job: 1,
-            place: Place::default(),
-            unreadable: false,
-            copies: HashMap::new(),
-            revision: 0,
-            copy_revision: 0,
-            error: None,
-            web: new_web(),
-        }
-    }
 }
 
 impl QueueStore {
@@ -224,7 +241,6 @@ impl QueueStore {
     pub fn session() -> Self {
         Self {
             loaded: true,
-            session: true,
             place: Place::Session,
             ..Self::default()
         }
@@ -242,48 +258,74 @@ impl QueueStore {
 
     /// Loads the store on first use (module rules).
     pub fn ensure_loaded(&mut self) {
-        if self.loaded {
-            self.poll();
-            return;
-        }
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if !self.loaded {
             self.place.resolve();
-            let read = self.place.read_archive();
             self.loaded = true;
-            match read {
-                ArchiveRead::Nothing => self.clear_data(),
-                ArchiveRead::Text(text) => match archive::decode(&text) {
-                    Some(data) => self.adopt(data),
-                    None => {
-                        self.fail_read();
-                        self.clear_data();
+            let mut read = self.place.read_archive();
+            // Kept until the end: only one window puts the archive aside.
+            let mut _lock = None;
+            if matches!(read, ArchiveRead::Invalid) {
+                read = match self.place.lock() {
+                    Ok(lock) => {
+                        _lock = lock;
+                        self.place.read_archive()
                     }
-                },
-                ArchiveRead::Unreadable => {
-                    self.fail_read();
-                    self.clear_data();
-                }
+                    Err(_) => ArchiveRead::Failed,
+                };
             }
+            self.take_in(read);
         }
         #[cfg(target_arch = "wasm32")]
         {
-            if self.session {
-                self.loaded = true;
-                self.poll();
-                return;
-            }
-            if !self.web.requested {
-                self.web.requested = true;
+            if !self.loaded && !self.web.requested {
                 self.place.resolve();
                 if matches!(self.place, Place::Browser) {
+                    self.web.requested = true;
                     browser::load(self.web.tx.clone(), self.web.waker.clone());
                 } else {
                     self.loaded = true;
-                    self.clear_data();
                 }
             }
             self.poll();
+        }
+    }
+
+    /// Replaces the store with what was read. The caller holds the lock when
+    /// the archive is not valid.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_in(&mut self, read: ArchiveRead) {
+        self.unreadable = false;
+        match read {
+            ArchiveRead::Data(data, seen) => {
+                self.adopt(data);
+                self.seen = Some(seen);
+            }
+            ArchiveRead::Failed => self.unreadable = true,
+            ArchiveRead::Invalid if !self.place.set_aside_archive() => self.unreadable = true,
+            ArchiveRead::Nothing | ArchiveRead::Invalid => {
+                self.adopt(StoreData {
+                    next_job: archive::id_after(self.place.copy_ids().into_iter()),
+                    ..StoreData::default()
+                });
+                self.seen = None;
+            }
+        }
+    }
+
+    /// The saved queue could not be read: the store is read only and
+    /// [`Self::retry`] tries again.
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// Reads the saved queue again after [`Self::is_unreadable`].
+    pub fn retry(&mut self) {
+        if self.unreadable {
+            self.unreadable = false;
+            self.loaded = false;
+            self.ensure_loaded();
         }
     }
 
@@ -295,67 +337,83 @@ impl QueueStore {
             let events: Vec<_> = self.web.rx.try_iter().collect();
             for event in events {
                 match event {
-                    browser::BrowserEvent::Loaded(result) => {
-                        self.loaded = true;
-                        self.web.requested = false;
-                        match result {
-                            browser::LoadResult::Nothing => {
-                                self.clear_data();
-                                self.snapshot_persisted();
-                            }
-                            browser::LoadResult::Text(text) => match archive::decode(&text) {
-                                Some(data) => {
-                                    self.adopt(data);
-                                    self.snapshot_persisted();
-                                }
-                                None => {
-                                    browser::set_aside(text, self.web.waker.clone());
-                                    self.clear_data();
-                                    self.snapshot_persisted();
-                                }
-                            },
-                            browser::LoadResult::Unreadable => {
-                                self.clear_data();
-                                self.snapshot_persisted();
-                            }
-                        }
-                    }
-                    browser::BrowserEvent::Saved { revision, ok } => {
-                        if ok {
-                            if let Some(state) = self.web.pending.remove(&revision)
-                                && revision > self.web.persisted_rev
-                            {
-                                self.web.persisted = state;
-                                self.web.persisted_rev = revision;
-                            }
-                            self.web.pending.retain(|key, _| *key > revision);
-                        } else {
-                            self.web.pending.retain(|key, _| *key > revision);
-                            self.error = Some(QueueError::Write);
-                            if revision == self.revision {
-                                let persisted = self.web.persisted.clone();
-                                self.restore(persisted);
-                                self.revision = self.revision.wrapping_add(1);
-                            }
-                        }
-                    }
-                    browser::BrowserEvent::Copy { job, bytes } => {
-                        self.web.requested_copies.remove(&job);
-                        match bytes {
-                            Some(bytes) => {
-                                self.copies.insert(job, bytes);
-                                self.web.known_missing.remove(&job);
-                            }
-                            None => {
-                                self.copies.remove(&job);
-                                self.web.known_missing.insert(job);
-                            }
-                        }
-                        self.revision = self.revision.wrapping_add(1);
-                        self.copy_revision = self.copy_revision.wrapping_add(1);
-                    }
+                    browser::BrowserEvent::Loaded(result) => self.take_loaded(result),
+                    browser::BrowserEvent::Saved(result) => self.take_saved(result),
+                    browser::BrowserEvent::Copy { job, bytes } => self.take_copy(job, bytes),
                 }
             }
+            self.send_next();
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn take_loaded(&mut self, result: browser::LoadResult) {
+        self.web.requested = false;
+        self.loaded = true;
+        let (data, seen) = match result {
+            browser::LoadResult::Data(data, seen) => (data, Some(seen)),
+            browser::LoadResult::Empty { used } => {
+                let data = StoreData {
+                    next_job: archive::id_after(used.into_iter()),
+                    ..StoreData::default()
+                };
+                (data, None)
+            }
+            browser::LoadResult::Failed => {
+                self.unreadable = true;
+                return;
+            }
+        };
+        self.web.outbox.reset(data.clone(), seen);
+        self.adopt(data);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn take_saved(&mut self, result: outbox::SaveResult) {
+        let renumbered = match &result {
+            outbox::SaveResult::Taken { job, .. } => Some(*job),
+            _ => None,
+        };
+        match self.web.outbox.answer(result, &mut self.data) {
+            outbox::Outcome::Continue => {
+                if let Some(job) = renumbered {
+                    // The bytes under the old id are of another job.
+                    self.copies.retain(|(id, _)| *id != job);
+                    self.changed(true);
+                }
+            }
+            outbox::Outcome::Restore(data) => {
+                self.adopt(data);
+                self.error = Some(QueueError::Write);
+            }
+            outbox::Outcome::Reload => {
+                self.loaded = false;
+                self.error = Some(QueueError::Changed);
+                self.ensure_loaded();
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn take_copy(&mut self, job: u64, bytes: Option<Arc<[u8]>>) {
+        self.web.requested_copies.remove(&job);
+        let expected = self.job(job).and_then(|j| j.copy_sha256.clone());
+        match bytes {
+            Some(bytes) if expected == Some(archive::copy_hash(&bytes)) => {
+                self.keep_copy(job, bytes);
+            }
+            _ => {
+                self.web.known_missing.insert(job);
+            }
+        }
+        self.changed(true);
+    }
+
+    /// Starts the next save, when one waits and none runs.
+    #[cfg(target_arch = "wasm32")]
+    fn send_next(&mut self) {
+        if let Some(request) = self.web.outbox.next(&self.data) {
+            browser::save(request, self.web.tx.clone(), self.web.waker.clone());
         }
     }
 
@@ -369,14 +427,9 @@ impl QueueStore {
     /// desktop).
     pub fn bind_context(&mut self, ctx: &eframe::egui::Context) {
         #[cfg(target_arch = "wasm32")]
-        let _ = &self.web.waker;
-        #[cfg(target_arch = "wasm32")]
         self.web.waker.set(ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = ctx;
-            let _ = &self.web;
-        }
+        let _ = ctx;
     }
 
     /// Counter that changes at every change of the store; the page caches
@@ -400,73 +453,53 @@ impl QueueStore {
     /// The orders.
     #[must_use]
     pub fn orders(&self) -> &[Order] {
-        &self.orders
+        &self.data.orders
     }
 
     /// The jobs, in queue order.
     #[must_use]
     pub fn jobs(&self) -> &[Job] {
-        &self.jobs
+        &self.data.jobs
     }
 
-    fn clear_data(&mut self) {
-        self.orders.clear();
-        self.jobs.clear();
-        self.next_order = 1;
-        self.next_job = 1;
-        self.copies.clear();
+    fn job(&self, id: u64) -> Option<&Job> {
+        self.data.jobs.iter().find(|job| job.id == id)
+    }
+
+    fn changed(&mut self, copies: bool) {
         self.revision = self.revision.wrapping_add(1);
-        self.copy_revision = self.copy_revision.wrapping_add(1);
-    }
-
-    fn adopt(&mut self, data: StoreData) {
-        self.orders = data.orders;
-        self.jobs = data.jobs;
-        self.next_order = data.next_order.max(1);
-        self.next_job = data.next_job.max(1);
-        self.copies.clear();
-        self.revision = self.revision.wrapping_add(1);
-        self.copy_revision = self.copy_revision.wrapping_add(1);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn fail_read(&mut self) {
-        self.unreadable = !self.place.set_aside_archive();
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn snapshot_persisted(&mut self) {
-        self.web.persisted = self.snapshot();
-        self.web.persisted_rev = self.revision;
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            orders: self.orders.clone(),
-            jobs: self.jobs.clone(),
-            next_order: self.next_order,
-            next_job: self.next_job,
-            copies: self.copies.clone(),
+        if copies {
+            self.copy_revision = self.copy_revision.wrapping_add(1);
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn restore(&mut self, snapshot: Snapshot) {
-        self.orders = snapshot.orders;
-        self.jobs = snapshot.jobs;
-        self.next_order = snapshot.next_order;
-        self.next_job = snapshot.next_job;
-        self.copies = snapshot.copies;
+    /// Replaces the orders and the jobs; copies are read again when needed.
+    fn adopt(&mut self, data: StoreData) {
+        self.data = data;
+        self.copies.clear();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web.requested_copies.clear();
+            self.web.known_missing.clear();
+        }
+        self.changed(true);
     }
 
-    fn memory_copies(&self) -> bool {
-        self.session || self.place.is_session()
+    /// Keeps a copy in memory as the most recent one.
+    fn keep_copy(&mut self, job: u64, bytes: Arc<[u8]>) {
+        self.copies.retain(|(id, _)| *id != job);
+        self.copies.push((job, bytes));
+        #[cfg(target_arch = "wasm32")]
+        if !self.place.is_session() && self.copies.len() > KEPT_COPIES {
+            self.copies.remove(0);
+        }
     }
 
     fn ready_for_change(&mut self) -> Result<(), QueueError> {
         self.ensure_loaded();
-        if self.loaded {
+        if self.unreadable {
+            Err(QueueError::Unreadable)
+        } else if self.loaded {
             Ok(())
         } else {
             Err(QueueError::Write)
@@ -485,10 +518,10 @@ impl QueueStore {
         color: u32,
     ) -> Result<u64, QueueError> {
         self.ready_for_change()?;
-        if self.orders.len() >= MAX_ORDERS {
+        if self.data.orders.len() >= MAX_ORDERS {
             return Err(QueueError::Full);
         }
-        let id = self.next_order.max(1);
+        let id = self.data.next_order.max(1);
         if id > archive::MAX_ID {
             return Err(QueueError::Full);
         }
@@ -502,15 +535,10 @@ impl QueueStore {
             color,
         };
         archive::validate_order(&order)?;
-        let mut orders = self.orders.clone();
-        orders.push(order);
-        self.commit(
-            orders,
-            self.jobs.clone(),
-            id.saturating_add(1),
-            self.next_job,
-            Vec::new(),
-        )?;
+        let mut data = self.data.clone();
+        data.orders.push(order);
+        data.next_order = id.saturating_add(1);
+        self.commit(data, None, &[])?;
         Ok(id)
     }
 
@@ -528,7 +556,7 @@ impl QueueStore {
         color: u32,
     ) -> Result<(), QueueError> {
         self.ready_for_change()?;
-        let Some(index) = self.orders.iter().position(|o| o.id == id) else {
+        let Some(index) = self.data.orders.iter().position(|o| o.id == id) else {
             return Err(QueueError::Unknown(id));
         };
         let order = Order {
@@ -541,15 +569,9 @@ impl QueueStore {
             color,
         };
         archive::validate_order(&order)?;
-        let mut orders = self.orders.clone();
-        orders[index] = order;
-        self.commit(
-            orders,
-            self.jobs.clone(),
-            self.next_order,
-            self.next_job,
-            Vec::new(),
-        )
+        let mut data = self.data.clone();
+        data.orders[index] = order;
+        self.commit(data, None, &[])
     }
 
     /// Removes the order `id` together with its jobs and their copies, then
@@ -560,27 +582,24 @@ impl QueueStore {
     /// [`QueueError`] for an unknown order or a failed write.
     pub fn remove_order(&mut self, id: u64) -> Result<(), QueueError> {
         self.ready_for_change()?;
-        if !self.orders.iter().any(|o| o.id == id) {
+        if !self.data.orders.iter().any(|o| o.id == id) {
             return Err(QueueError::Unknown(id));
         }
-        let orders: Vec<Order> = self.orders.iter().filter(|o| o.id != id).cloned().collect();
+        let mut data = self.data.clone();
+        data.orders.retain(|order| order.id != id);
+        data.jobs.retain(|job| job.order != id);
         let removed: Vec<u64> = self
+            .data
             .jobs
             .iter()
-            .filter(|j| j.order == id)
-            .map(|j| j.id)
+            .filter(|job| job.order == id)
+            .map(|job| job.id)
             .collect();
-        let jobs: Vec<Job> = self
-            .jobs
-            .iter()
-            .filter(|j| j.order != id)
-            .cloned()
-            .collect();
-        let copies = removed.into_iter().map(|job| (job, None)).collect();
-        self.commit(orders, jobs, self.next_order, self.next_job, copies)
+        self.commit(data, None, &removed)
     }
 
     /// Adds a job with a frozen copy of `document` under `order`, then saves.
+    /// `fonts` are the ones its texts use: the summary counts their stitches.
     ///
     /// # Errors
     ///
@@ -591,16 +610,17 @@ impl QueueStore {
         order: u64,
         design: &str,
         document: &Document,
+        fonts: &FontLibrary,
         pieces: u32,
     ) -> Result<u64, QueueError> {
         self.ready_for_change()?;
-        if self.jobs.len() >= MAX_JOBS {
+        if self.data.jobs.len() >= MAX_JOBS {
             return Err(QueueError::Full);
         }
-        if !self.orders.iter().any(|o| o.id == order) {
+        if !self.data.orders.iter().any(|o| o.id == order) {
             return Err(QueueError::Unknown(order));
         }
-        let id = self.next_job.max(1);
+        let id = self.data.next_job.max(1);
         if id > archive::MAX_ID {
             return Err(QueueError::Full);
         }
@@ -613,7 +633,7 @@ impl QueueStore {
             },
         )
         .map_err(|_| QueueError::Invalid("document"))?;
-        let summary = summarise(document);
+        let bytes: Arc<[u8]> = bytes.into();
         let job = Job {
             id,
             order,
@@ -622,81 +642,107 @@ impl QueueStore {
             done: 0,
             machine: None,
             notes: String::new(),
-            summary,
+            copy_sha256: Some(archive::copy_hash(&bytes)),
+            summary: summarise(document, fonts),
         };
         archive::validate_job(&job)?;
-        let mut jobs = self.jobs.clone();
-        jobs.push(job);
-        self.commit(
-            self.orders.clone(),
-            jobs,
-            self.next_order,
-            id.saturating_add(1),
-            vec![(id, Some(bytes))],
-        )?;
-        Ok(id)
+        let mut data = self.data.clone();
+        data.jobs.push(job);
+        data.next_job = id.saturating_add(1);
+        self.commit(data, Some(bytes), &[])?;
+        // The saved id: the first one may have had a copy already.
+        self.data
+            .jobs
+            .last()
+            .map(|job| job.id)
+            .ok_or(QueueError::Write)
     }
 
-    /// The frozen copy of a job's design.
+    /// The frozen copy of a job's design, checked against its SHA-256.
     ///
     /// # Errors
     ///
-    /// [`QueueError::MissingCopy`] when it is missing or unreadable, or
-    /// [`QueueError::Unknown`] when the job is not in the queue.
+    /// [`QueueError::MissingCopy`] when it is missing, changed or unreadable,
+    /// or [`QueueError::Unknown`] when the job is not in the queue.
     pub fn design(&self, job: u64) -> Result<Document, QueueError> {
-        if !self.jobs.iter().any(|j| j.id == job) {
+        if self.job(job).is_none() {
             return Err(QueueError::Unknown(job));
         }
-        let bytes = self.copy_bytes(job).ok_or(QueueError::MissingCopy(job))?;
-        ricuci_doc::native::load(&bytes).map_err(|_| QueueError::MissingCopy(job))
+        self.copy_source(job)
+            .and_then(|source| source.document())
+            .ok_or(QueueError::MissingCopy(job))
     }
 
-    fn copy_bytes(&self, job: u64) -> Option<Vec<u8>> {
-        if let Some(bytes) = self.copies.get(&job) {
-            return Some(bytes.clone());
-        }
+    /// Where the copy of `job` is read from; `None` when there is none, or
+    /// when the browser has not answered [`Self::request_copy`] yet.
+    #[must_use]
+    pub fn copy_source(&self, job: u64) -> Option<CopySource> {
+        let sha256 = self.job(job)?.copy_sha256.clone()?;
+        let kept = self
+            .copies
+            .iter()
+            .find(|(id, _)| *id == job)
+            .map(|(_, bytes)| Arc::clone(bytes));
+        #[cfg(target_arch = "wasm32")]
+        let kept = kept.or_else(|| self.web.outbox.copy(job));
+        let bytes = kept.map(CopyBytes::Memory);
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            if !self.memory_copies() {
-                return self.place.read_copy(job);
-            }
-        }
-        None
+        let bytes = bytes.or_else(|| self.place.copy_path(job).map(CopyBytes::File));
+        Some(CopySource {
+            bytes: bytes?,
+            sha256,
+        })
     }
 
-    /// `true` when the copy of `job` is probably there; on the browser it is
-    /// discovered when [`Self::request_copy`] answers.
+    /// `true` when the copy of `job` is probably there, without reading it;
+    /// on the browser it is discovered when [`Self::request_copy`] answers.
     #[must_use]
     pub fn has_copy(&self, job: u64) -> bool {
-        if !self.jobs.iter().any(|j| j.id == job) {
+        if self.job(job).is_none_or(|j| j.copy_sha256.is_none()) {
             return false;
         }
-        if self.copies.contains_key(&job) {
+        if self.copies.iter().any(|(id, _)| *id == job) {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.memory_copies() {
-                return false;
-            }
             self.place.copy_exists(job)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            !self.web.known_missing.contains(&job)
+            !self.place.is_session() && !self.web.known_missing.contains(&job)
         }
+    }
+
+    /// The jobs [`Self::has_copy`] is true for, in one pass over the folder.
+    #[must_use]
+    pub fn jobs_with_copy(&self) -> HashSet<u64> {
+        let mut present: HashSet<u64> = self.copies.iter().map(|(id, _)| *id).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        present.extend(self.place.copy_ids());
+        #[cfg(target_arch = "wasm32")]
+        present.extend(
+            self.data
+                .jobs
+                .iter()
+                .map(|job| job.id)
+                .filter(|id| self.has_copy(*id)),
+        );
+        self.data
+            .jobs
+            .iter()
+            .filter(|job| job.copy_sha256.is_some() && present.contains(&job.id))
+            .map(|job| job.id)
+            .collect()
     }
 
     /// Asks the browser for the copy of `job` (no-op on the desktop).
     pub fn request_copy(&mut self, job: u64) {
         #[cfg(target_arch = "wasm32")]
         {
-            if self.session || !self.jobs.iter().any(|j| j.id == job) {
-                return;
-            }
-            if self.copies.contains_key(&job)
+            if !self.has_copy(job)
+                || self.copy_source(job).is_some()
                 || self.web.requested_copies.contains(&job)
-                || self.web.known_missing.contains(&job)
             {
                 return;
             }
@@ -785,17 +831,12 @@ impl QueueStore {
     /// [`QueueError`] for an unknown job or a failed write.
     pub fn remove_job(&mut self, id: u64) -> Result<(), QueueError> {
         self.ready_for_change()?;
-        if !self.jobs.iter().any(|j| j.id == id) {
+        if self.job(id).is_none() {
             return Err(QueueError::Unknown(id));
         }
-        let jobs: Vec<Job> = self.jobs.iter().filter(|j| j.id != id).cloned().collect();
-        self.commit(
-            self.orders.clone(),
-            jobs,
-            self.next_order,
-            self.next_job,
-            vec![(id, None)],
-        )
+        let mut data = self.data.clone();
+        data.jobs.retain(|job| job.id != id);
+        self.commit(data, None, &[id])
     }
 
     /// Moves job `id` by `delta` places in the queue order and saves.
@@ -805,10 +846,10 @@ impl QueueStore {
     /// [`QueueError`] for an unknown job or a failed write.
     pub fn move_job(&mut self, id: u64, delta: i32) -> Result<(), QueueError> {
         self.ready_for_change()?;
-        let Some(index) = self.jobs.iter().position(|j| j.id == id) else {
+        let Some(index) = self.data.jobs.iter().position(|j| j.id == id) else {
             return Err(QueueError::Unknown(id));
         };
-        let last = self.jobs.len().saturating_sub(1);
+        let last = self.data.jobs.len().saturating_sub(1);
         let target = if delta >= 0 {
             index
                 .saturating_add(usize::try_from(delta).unwrap_or(usize::MAX))
@@ -819,138 +860,114 @@ impl QueueStore {
         if target == index {
             return Ok(());
         }
-        let mut jobs = self.jobs.clone();
-        let job = jobs.remove(index);
-        jobs.insert(target, job);
-        self.commit(
-            self.orders.clone(),
-            jobs,
-            self.next_order,
-            self.next_job,
-            Vec::new(),
-        )
+        let mut data = self.data.clone();
+        let job = data.jobs.remove(index);
+        data.jobs.insert(target, job);
+        self.commit(data, None, &[])
     }
 
+    /// Saves `data` and makes it the state of the store. `added` is the copy
+    /// of its last job, `removed` the jobs whose copies go.
     fn commit(
         &mut self,
-        orders: Vec<Order>,
-        jobs: Vec<Job>,
-        next_order: u64,
-        next_job: u64,
-        copies: Vec<(u64, Option<Vec<u8>>)>,
+        data: StoreData,
+        added: Option<Arc<[u8]>>,
+        removed: &[u64],
     ) -> Result<(), QueueError> {
-        let text = archive::encode(&StoreData {
-            orders: orders.clone(),
-            jobs: jobs.clone(),
-            next_order,
-            next_job,
-        })
-        .ok_or(QueueError::Write)?;
+        let copies_changed = added.is_some() || !removed.is_empty();
+        let text = archive::encode(&data).ok_or(QueueError::Write)?;
         if text.len() > MAX_QUEUE_BYTES {
             return Err(QueueError::Invalid("queue"));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let copy_changed = !copies.is_empty();
-            if self.unreadable {
-                if !self.place.set_aside_archive() {
-                    return Err(QueueError::Write);
-                }
-                self.unreadable = false;
+        if self.place.is_session() {
+            self.data = data;
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.save(data, text, added.as_deref(), removed)?;
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.data = data;
+                let put = added.clone().zip(self.data.jobs.last().map(|job| job.id));
+                self.web.outbox.change(
+                    put.map(|(bytes, id)| (id, outbox::CopyOp::Put(bytes)))
+                        .into_iter()
+                        .chain(removed.iter().map(|id| (*id, outbox::CopyOp::Delete))),
+                );
+                self.send_next();
             }
-            let memory = self.memory_copies();
-            let mut written: Vec<u64> = Vec::new();
-            for (job, op) in &copies {
-                if let Some(bytes) = op
-                    && !memory
-                {
-                    if self.place.write_copy(*job, bytes) {
-                        written.push(*job);
-                    } else {
-                        for id in &written {
-                            let _ = self.place.remove_copy(*id);
-                        }
-                        return Err(QueueError::Write);
-                    }
-                }
-            }
-            if !self.place.write_archive(&text) {
-                for id in &written {
-                    let _ = self.place.remove_copy(*id);
-                }
-                return Err(QueueError::Write);
-            }
-            for (job, op) in copies {
-                match op {
-                    Some(bytes) => {
-                        if memory {
-                            self.copies.insert(job, bytes);
-                        }
-                    }
-                    None => {
-                        if memory {
-                            self.copies.remove(&job);
-                        } else {
-                            let _ = self.place.remove_copy(job);
-                        }
-                    }
-                }
-            }
-            self.orders = orders;
-            self.jobs = jobs;
-            self.next_order = next_order;
-            self.next_job = next_job;
-            self.revision = self.revision.wrapping_add(1);
-            if copy_changed {
-                self.copy_revision = self.copy_revision.wrapping_add(1);
-            }
-            Ok(())
         }
-        #[cfg(target_arch = "wasm32")]
+        self.copies.retain(|(id, _)| !removed.contains(id));
+        // The desktop reads its copies from the folder.
+        if (cfg!(target_arch = "wasm32") || self.place.is_session())
+            && let Some(bytes) = added
+            && let Some(id) = self.data.jobs.last().map(|job| job.id)
         {
-            let memory = self.memory_copies();
-            let new_revision = self.revision.wrapping_add(1);
-            let copy_changed = !copies.is_empty();
-            let mut browser_copies = Vec::new();
-            self.orders = orders;
-            self.jobs = jobs;
-            self.next_order = next_order;
-            self.next_job = next_job;
-            self.revision = new_revision;
-            if copy_changed {
-                self.copy_revision = self.copy_revision.wrapping_add(1);
-            }
-            for (job, op) in copies {
-                match op {
-                    Some(bytes) => {
-                        self.copies.insert(job, bytes.clone());
-                        if !memory {
-                            browser_copies.push((job, Some(bytes)));
-                        }
-                    }
-                    None => {
-                        self.copies.remove(&job);
-                        self.web.known_missing.remove(&job);
-                        self.web.requested_copies.remove(&job);
-                        if !memory {
-                            browser_copies.push((job, None));
-                        }
-                    }
+            self.keep_copy(id, bytes);
+        }
+        self.changed(copies_changed);
+        Ok(())
+    }
+
+    /// Writes `data`, encoded in `text`, to the queue folder: the new copy
+    /// first, the archive next, the removed copies last. Nothing changes when
+    /// it fails, but for an archive another window wrote, which is read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save(
+        &mut self,
+        mut data: StoreData,
+        mut text: String,
+        added: Option<&[u8]>,
+        removed: &[u64],
+    ) -> Result<(), QueueError> {
+        if !self.place.create_folder() {
+            return Err(QueueError::Write);
+        }
+        let _lock = self.place.lock().map_err(|_| QueueError::Write)?;
+        if !self.place.archive_is(self.seen) {
+            let read = self.place.read_archive();
+            self.take_in(read);
+            return Err(if self.unreadable {
+                QueueError::Unreadable
+            } else {
+                QueueError::Changed
+            });
+        }
+        let mut written = None;
+        if let Some(bytes) = added {
+            let mut id = data
+                .jobs
+                .last()
+                .map(|job| job.id)
+                .ok_or(QueueError::Write)?;
+            loop {
+                match self.place.create_copy(id, bytes) {
+                    NewCopy::Written => break,
+                    NewCopy::Taken if id < archive::MAX_ID => id += 1,
+                    NewCopy::Taken => return Err(QueueError::Full),
+                    NewCopy::Failed => return Err(QueueError::Write),
                 }
             }
-            if memory {
-                return Ok(());
+            written = Some(id);
+            if let Some(job) = data.jobs.last_mut()
+                && job.id != id
+            {
+                job.id = id;
+                data.next_job = id.saturating_add(1);
+                text = archive::encode(&data).unwrap_or_default();
             }
-            self.web.pending.insert(new_revision, self.snapshot());
-            browser::save(
-                new_revision,
-                text,
-                browser_copies,
-                self.web.tx.clone(),
-                self.web.waker.clone(),
-            );
-            Ok(())
         }
+        if text.is_empty() || !self.place.write_archive(&text) {
+            if let Some(id) = written {
+                self.place.remove_copy(id);
+            }
+            return Err(QueueError::Write);
+        }
+        self.seen = Some(archive::fingerprint(text.as_bytes()));
+        for id in removed {
+            self.place.remove_copy(*id);
+        }
+        self.data = data;
+        Ok(())
     }
 }
 
@@ -959,26 +976,21 @@ fn edit_job(
     id: u64,
     change: impl FnOnce(&mut Job) -> Result<(), QueueError>,
 ) -> Result<(), QueueError> {
-    let Some(index) = store.jobs.iter().position(|j| j.id == id) else {
-        return Err(QueueError::Unknown(id));
-    };
-    let mut jobs = store.jobs.clone();
-    let job = jobs.get_mut(index).ok_or(QueueError::Unknown(id))?;
+    let mut data = store.data.clone();
+    let job = data
+        .jobs
+        .iter_mut()
+        .find(|job| job.id == id)
+        .ok_or(QueueError::Unknown(id))?;
     change(job)?;
     archive::validate_job(job)?;
-    store.commit(
-        store.orders.clone(),
-        jobs,
-        store.next_order,
-        store.next_job,
-        Vec::new(),
-    )
+    store.commit(data, None, &[])
 }
 
 /// Summary of a design: size, stitches, threads and time of one piece at
 /// 700 stitches per minute.
-fn summarise(document: &Document) -> JobSummary {
-    let mut cache = StitchCache::default();
+fn summarise(document: &Document, fonts: &FontLibrary) -> JobSummary {
+    let mut cache = StitchCache::with_fonts(fonts.clone());
     let output = document.to_machine(&mut cache);
     let design: &MachineDesign = &output.design;
     let counts = stats(design, &ThreadUse::default());
