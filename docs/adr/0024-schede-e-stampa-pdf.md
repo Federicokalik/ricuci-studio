@@ -73,3 +73,14 @@ test controlla i numeri del file. Mockup
   visualizzatore.
 - **Stampa da SVG o HTML**: sul desktop non c'è un browser; la scala dipende
   dal programma che stampa.
+
+## Emendamento (2026-12-23, review di sicurezza della P8)
+
+Punto 7, «Stampa» sul desktop: il PDF non va in una cartella temporanea
+condivisa. Va in `<cartella dati>/stampe/` (permessi 0700 su Unix, file 0600),
+con un nome nuovo per ogni stampa (`<nome> <n>.pdf`, creato con `create_new`);
+senza cartella dati, nella cartella temporanea dell'utente su Windows e macOS
+e in `$XDG_RUNTIME_DIR` su Linux, altrimenti la stampa si rifiuta. Le stampe
+più vecchie di un giorno si tolgono. Su Windows il visualizzatore è
+`%SystemRoot%\explorer.exe`, con il percorso assoluto; virgole e punti e
+virgola del nome diventano spazi.
