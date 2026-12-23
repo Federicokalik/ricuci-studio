@@ -1537,7 +1537,8 @@ fn controls_contents(ui: &mut Ui, state: &mut State, palette: &Palette, info: &C
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 10))
                         .show(column, |ui| {
-                            ui.set_width(cell_width);
+                            // The frame adds its margins (12 on each side).
+                            ui.set_width((cell_width - 24.0).max(0.0));
                             ui.add(
                                 Label::new(
                                     RichText::new(label)
@@ -1614,27 +1615,25 @@ fn controls_contents(ui: &mut Ui, state: &mut State, palette: &Palette, info: &C
                         .margin(Margin::symmetric(7, 5)),
                 )
                 .accessible_name(tr("production.rate"));
-                let quote = quote_summary(
-                    &info.quote_stats,
-                    &info.rates,
-                    state.pieces,
-                    parse_rate(&state.rate_text),
+            });
+            // The result on its own line: a row does not wrap its labels, and
+            // a long one would run under the work sheet column.
+            let quote = quote_summary(
+                &info.quote_stats,
+                &info.rates,
+                state.pieces,
+                parse_rate(&state.rate_text),
+            );
+            ui.with_layout(Layout::top_down(egui::Align::Max), |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(quote)
+                            .font(FontId::new(12.5, FontFamily::Monospace))
+                            .color(palette.ink),
+                    )
+                    .wrap()
+                    .selectable(false),
                 );
-                // The rest of the row, top-down so the result wraps rather than
-                // run under the work sheet column (a horizontal row does not
-                // wrap its labels).
-                let rest = Vec2::new(ui.available_width().max(0.0), 0.0);
-                ui.allocate_ui_with_layout(rest, Layout::top_down(egui::Align::Max), |ui| {
-                    ui.add(
-                        Label::new(
-                            RichText::new(quote)
-                                .font(FontId::new(12.5, FontFamily::Monospace))
-                                .color(palette.ink),
-                        )
-                        .wrap()
-                        .selectable(false),
-                    );
-                });
             });
         },
     );
