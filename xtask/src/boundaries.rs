@@ -8,6 +8,8 @@
 //!   depends only on `ricuci-geom`. This covers normal, build and dev
 //!   dependencies.
 //! - No core crate depends on `ricuci-app` or `xtask`.
+//! - The browser worker (`ricuci-worker`) reaches neither a UI crate nor
+//!   `ricuci-app`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -28,6 +30,10 @@ pub const CORE: [&str; 8] = [
 
 /// Name prefixes of the UI crates a core crate must not reach.
 const UI_PREFIXES: [&str; 4] = ["egui", "eframe", "wgpu", "winit"];
+
+/// Crates outside the core that must not reach a UI crate either: the
+/// browser worker loads only the core (ADR 0029, point 6).
+const UI_FREE: [&str; 1] = ["ricuci-worker"];
 
 /// Allowed dependencies of the crates that use only `std`.
 const STD_ONLY: [(&str, &[&str]); 3] = [
@@ -148,6 +154,17 @@ pub fn violations(graph: &Graph) -> Vec<String> {
                 }
                 if ABOVE_CORE.contains(&name.as_str()) {
                     out.push(format!("{core} depends on `{name}` ({core} -> {via})"));
+                }
+            }
+        }
+    }
+
+    for krate in UI_FREE {
+        for id in ids_named(graph, krate) {
+            for (name, path) in reachable(graph, id) {
+                if UI_PREFIXES.iter().any(|p| name.starts_with(p)) || name == "ricuci-app" {
+                    let via = path.join(" -> ");
+                    out.push(format!("{krate} reaches `{name}` ({krate} -> {via})"));
                 }
             }
         }

@@ -39,6 +39,7 @@ fn strings(items: &[&str]) -> Vec<String> {
 fn steps() -> Vec<(&'static str, Step)> {
     let mut wasm_packages: Vec<&str> = CORE.to_vec();
     wasm_packages.push("ricuci-app");
+    wasm_packages.push("ricuci-worker");
 
     let mut clippy_wasm = with_packages(
         strings(&["clippy", "--locked", "--target", WASM_TARGET]),
