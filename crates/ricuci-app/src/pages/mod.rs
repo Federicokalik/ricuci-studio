@@ -104,20 +104,3 @@ pub(crate) fn page_header(
     leave |= !typing && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     leave
 }
-
-/// The body of a page that its slice has not written yet (W0 of the P8):
-/// the header and an empty stage.
-pub(crate) fn placeholder(
-    ui: &mut egui::Ui,
-    app: &mut RicuciApp,
-    palette: &Palette,
-    id: &'static str,
-    title: &str,
-) {
-    if page_header(ui, app, palette, id, title, |_| {}) {
-        app.page = Page::Editor;
-    }
-    egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(palette.stage))
-        .show(ui, |_| {});
-}
