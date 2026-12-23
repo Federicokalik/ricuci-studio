@@ -28,7 +28,6 @@ fn a_cancelled_job_stops() {
 }
 
 #[test]
-#[ignore = "P9 J"]
 fn a_job_and_its_output_survive_the_bytes() {
     let job = convert_job();
     assert_eq!(decode_job(&encode_job(&job)).unwrap(), job);
@@ -38,7 +37,6 @@ fn a_job_and_its_output_survive_the_bytes() {
 }
 
 #[test]
-#[ignore = "P9 J"]
 fn malformed_bytes_are_refused_without_panic() {
     assert!(decode_job(&[]).is_err());
     assert!(decode_job(&[0xFF; 64]).is_err());

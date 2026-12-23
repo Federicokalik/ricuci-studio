@@ -1263,3 +1263,9 @@ auto_merge_hint = "Stesso filo e stesso punto che si toccano"
 [density]
 chip = "Densità"
 legend = "Ambra da {dense} · rosso da {too} punti per mm²"
+
+[jobs]
+# Work off the interface thread (P9, ADR 0029).
+checking = "In calcolo\u2026"
+checking_hint = "Il disegno è cambiato: i problemi qui sotto sono quelli di prima."
+no_worker = "Calcoli in primo piano: il browser non ha avviato il lavoro in sottofondo."

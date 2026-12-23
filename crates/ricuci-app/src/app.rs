@@ -32,6 +32,7 @@ use crate::fonts_online::FontsOnline;
 use crate::format;
 use crate::i18n::{tr, tr_args};
 use crate::icons::{self, data, extra};
+use crate::jobs::{self, Runner};
 use crate::pages::{self, Page};
 use crate::palette::{self, PaletteState};
 use crate::panels::check;
@@ -302,6 +303,10 @@ pub struct RicuciApp {
     message: Option<MessageState>,
     /// What the window shows: the editor or a page (P7).
     pub(crate) page: Page,
+    /// The work off the interface thread (ADR 0029).
+    pub jobs: Runner,
+    /// Until when the status bar says that the browser worker is missing.
+    worker_notice: Option<f64>,
     /// The fonts of the libraries and of the computer (ADR 0021).
     pub fonts_online: FontsOnline,
     /// The user's machines (ADR 0023, point 2), loaded on first use.
@@ -374,7 +379,6 @@ impl RicuciApp {
             editor.panels = PanelStyle::Floating;
         }
         canvas.bench = options.bench.clone().map(BenchRun::new);
-        #[allow(unused_mut)]
         let mut app = Self {
             smoke_frames_left: options.smoke_frames,
             canvas,
@@ -406,6 +410,8 @@ impl RicuciApp {
             files: Files::new(),
             message: None,
             page: Page::Editor,
+            jobs: Runner::new(),
+            worker_notice: None,
             fonts_online: FontsOnline::new(),
             machines: crate::machines::MachineStore::default(),
             queue: crate::queue::QueueStore::default(),
@@ -413,6 +419,11 @@ impl RicuciApp {
             split: None,
             picked_folder: None,
         };
+        // The real app, which draws on wgpu; the interface tests start the
+        // jobs themselves when they want them off the thread.
+        if render.is_some() {
+            app.jobs.start(ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
             let name = files::file_name_of_path(&path);
@@ -472,6 +483,7 @@ impl RicuciApp {
                 // The downloaded and local fonts of its texts first: the
                 // message counts their stitches too.
                 self.fonts_online.load_cached(&mut editor);
+                editor.set_check_in_job(self.jobs.is_started());
                 editor.refresh();
                 let stats = editor.mesh().stats;
                 let stitches = format::counted(stats.stitches, format::Counted::Stitches);
@@ -832,6 +844,11 @@ impl RicuciApp {
             self.fonts_online.redownload(&font);
         }
         self.fonts_online.poll(&ctx, &mut self.editor);
+        self.worker_notice = jobs::frame(&ctx, &mut self.jobs, self.worker_notice);
+        jobs::check(&mut self.jobs, &mut self.editor);
+        if self.page != Page::Editor {
+            self.editor.note_issues_read();
+        }
 
         match self.page {
             Page::Editor => {
@@ -869,6 +886,10 @@ impl RicuciApp {
             self.paint_drop_hint(&ctx, &palette);
         }
         self.show_message(&ctx, &palette);
+        if self.editor.check_waits() {
+            // The check of this frame's design leaves at the next one.
+            ctx.request_repaint();
+        }
     }
 
     fn draw_canvas(&mut self, ui: &mut egui::Ui) {
@@ -1646,6 +1667,13 @@ impl RicuciApp {
             if let Some(cursor) = self.cursor_mm {
                 ui.label(
                     RichText::new(cursor_text(cursor))
+                        .font(mono.clone())
+                        .color(p.ink2),
+                );
+            }
+            if self.worker_notice.is_some() {
+                ui.label(
+                    RichText::new(tr("jobs.no_worker"))
                         .font(mono.clone())
                         .color(p.ink2),
                 );
