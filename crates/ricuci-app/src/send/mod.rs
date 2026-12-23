@@ -33,7 +33,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod drives;
-mod names;
+pub(crate) mod names;
 #[cfg(not(target_arch = "wasm32"))]
 mod write;
 

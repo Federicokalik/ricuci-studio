@@ -35,12 +35,12 @@ pub(super) fn check_names(files: &[OutFile]) -> Result<(), SendError> {
 
 /// The key under which two names are the same file: lower case, then
 /// composed (NFC).
-fn same_file_key(name: &str) -> String {
+pub(crate) fn same_file_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization as _;
     name.to_lowercase().nfc().collect()
 }
 
-fn is_safe_name(name: &str) -> bool {
+pub(crate) fn is_safe_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_FILE_NAME_BYTES
         && !name.chars().any(is_forbidden_in_name)
