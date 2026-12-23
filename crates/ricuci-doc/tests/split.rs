@@ -127,10 +127,13 @@ fn records_of(output: &MachineOutput, id: ObjectId) -> &[ricuci_doc::Record] {
     &output.design.records[span.records.clone()]
 }
 
-/// A part's record position, back in design 0.1 mm (y down).
+/// A part's record position, back in design 0.1 mm (y down): undo the turn
+/// of a turned part (90° clockwise, y up), then the offset.
 fn back(part: &Part, x: f64, y: f64) -> (f64, f64) {
     let [ox, oy] = part.offset_01mm;
-    (x + ox as f64, y - oy as f64)
+    // The record in the part, 0.1 mm, y up, with the turn undone.
+    let (px, py) = if part.turned { (y, x) } else { (x, -y) };
+    (px + ox as f64, -(py + oy as f64))
 }
 
 fn rounded(p: (f64, f64)) -> (i64, i64) {
@@ -199,9 +202,15 @@ fn every_part_fits_its_hoop_and_its_offset_is_exact() {
         assert!(((c.y * 10.0) - (c.y * 10.0).round()).abs() < 1e-9);
         let output = part.document.to_machine(&mut StitchCache::new());
         assert!(output.skipped.is_empty());
+        // Turned into the 130 × 180 hoop as the machine holds it.
+        assert!(part.turned);
+        assert_eq!(
+            (part.document.hoop.width_mm, part.document.hoop.height_mm),
+            (130.0, 180.0)
+        );
         let e = output.design.extents();
-        assert!(e.min_x >= -900.0 && e.max_x <= 900.0, "{e:?}");
-        assert!(e.min_y >= -650.0 && e.max_y <= 650.0, "{e:?}");
+        assert!(e.min_x >= -650.0 && e.max_x <= 650.0, "{e:?}");
+        assert!(e.min_y >= -900.0 && e.max_y <= 900.0, "{e:?}");
     }
     assert_eq!(plan.parts[0].move_from_previous_mm, Vec2::new(0.0, 0.0));
 }
@@ -387,9 +396,19 @@ fn assert_sound(name: &str, plan: &split::SplitPlan) {
         .collect();
     let indices: Vec<usize> = plan.parts.iter().map(|p| p.cell.index).collect();
     assert_eq!(indices, full.into_iter().collect::<Vec<_>>(), "{name}");
-    let half = layout.field_mm.map(|side| side * 5.0 + 0.5);
     let mut previous: Option<&Part> = None;
     for part in &plan.parts {
+        // The hoop as the machine holds it: the field of the layout, turned
+        // back for a turned part.
+        assert_eq!(part.turned, layout.turned, "{name}");
+        let [fw, fh] = layout.field_mm;
+        let hoop = if part.turned { [fh, fw] } else { [fw, fh] };
+        assert_eq!(
+            [part.document.hoop.width_mm, part.document.hoop.height_mm],
+            hoop,
+            "{name}"
+        );
+        let half = hoop.map(|side| side * 5.0 + 0.5);
         assert_eq!(part.cell, layout.cells[part.cell.index], "{name}");
         let ids: BTreeSet<_> = part.document.objects.iter().map(|o| o.id).collect();
         assert_eq!(ids.len(), part.document.objects.len(), "{name}");
@@ -921,7 +940,7 @@ fn the_parts_do_not_change() {
     assert_eq!(h, PARTS, "{h:#x}");
 }
 
-const PARTS: u64 = 0xdaf9_ef92_b599_abbf;
+const PARTS: u64 = 0x11c9_3823_fa5b_4557;
 
 /// The best of five: other tests share the processor.
 fn best(mut run: impl FnMut()) -> Duration {

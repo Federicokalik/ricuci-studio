@@ -88,3 +88,16 @@ per riallineare il tessuto, non ci sono istruzioni per chi cuce.
   per oggetto risolve il caso comune senza interazione.
 - **Segni come soli salti, senza punti**: nessun segno visibile sul tessuto
   per riallineare il telaio.
+
+## Emendamento (2026-12-23, run live della P8)
+
+Punto 2, telaio ruotato. Quando la griglia usa il telaio ruotato di 90°
+rispetto alla sua misura di catalogo (orientamento Auto, Orizzontale o
+Verticale), ogni parte si ruota di 90° in senso orario dentro il telaio come
+lo tiene la macchina, e il suo documento ha il telaio nella misura di
+catalogo. Prima la parte restava nel campo ruotato (per esempio 180 × 130 su
+un telaio 130 × 180) e contava sulla macchina per ruotarla: non tutte lo
+fanno. La rotazione scambia le coordinate e un segno, quindi è esatta;
+`Part::turned` la dichiara e `Part::to_design` la annulla. La prima
+istruzione dice di intelaiare il tessuto con l'alto del disegno verso destra
+del telaio. Gli spostamenti del telaio restano nel verso del disegno.

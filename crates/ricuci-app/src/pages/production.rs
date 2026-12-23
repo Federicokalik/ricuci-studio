@@ -635,7 +635,7 @@ fn part_direction(
 fn part_instruction(index: usize, part: &Part) -> String {
     let [x, y] = [part.move_from_previous_mm.x, part.move_from_previous_mm.y];
     if index == 0 || (x.abs() <= 0.05 && y.abs() <= 0.05) {
-        return tr("production.part_first").to_owned();
+        return crate::pages::multi_hoop::with_turn_note(tr("production.part_first"), part.turned);
     }
     let dx = part_direction(
         x,

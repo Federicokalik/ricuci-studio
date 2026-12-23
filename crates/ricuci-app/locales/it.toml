@@ -242,6 +242,8 @@ how_first_basting_marks = "Intelaia al centro del tessuto. Cuce prima l'imbastit
 how_first_basting = "Intelaia al centro del tessuto. Cuce prima l'imbastitura."
 how_first_marks = "Intelaia al centro del tessuto. Cuce prima i segni."
 how_first_plain = "Intelaia al centro del tessuto."
+# The layout turns the hoop: the files are turned by 90° clockwise.
+turned_note = "Telaio ruotato: intelaia il tessuto con l'alto del disegno verso destra del telaio."
 how_move_mark = "Sposta il telaio {moves} e fai combaciare l'ago con i segni {mark} cuciti nella parte {part}."
 how_move_plain = "Sposta il telaio {moves} e allinea il ricamo alla parte {part}."
 move_one = "di {n} mm verso {dir}"

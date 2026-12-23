@@ -17,6 +17,12 @@
 //!   from 1 in sewing order, whatever [`Document::next_id`] of the design
 //!   is; [`Part::sources`] says where each object comes from.
 //!   [`Part::document`]`.to_machine` gives the file of the part.
+//! - **Turned hoop**: when the layout turns the hoop by 90° against its
+//!   catalogue size ([`SplitLayout::turned`]), each part is turned by 90°
+//!   clockwise into the hoop as the machine holds it, with the catalogue
+//!   size as its hoop: the fabric is hooped with the top of the design
+//!   towards the right of the hoop. The turn swaps the coordinates and one
+//!   sign, so it is exact; [`Part::to_design`] undoes it.
 //! - **Smart cut** (point 3): an object goes whole to the part holding the
 //!   centre of its box, if it fits the hoop field there, otherwise to a
 //!   neighbour where it fits; a text that fits nowhere is divided by letters;
@@ -273,19 +279,45 @@ pub struct Part {
     /// The cell of the part: `cell.index` says which one it is.
     pub cell: Cell,
     /// From design coordinates to the part's: subtract this, in 0.1 mm
-    /// (`hoop_center × 10`, exact).
+    /// (`hoop_center × 10`, exact), then turn when [`Self::turned`].
     pub offset_01mm: [i64; 2],
+    /// The part is turned by 90° clockwise into the hoop as the machine
+    /// holds it (the layout turned the hoop).
+    pub turned: bool,
     /// How far the hoop moves from the previous part of
     /// [`SplitPlan::parts`], mm (x right, y up);
     /// zero for the first.
     pub move_from_previous_mm: Vec2,
-    /// The part, centred on its hoop, with the hoop of the options.
+    /// The part, centred on its hoop, with the hoop of the options in its
+    /// catalogue orientation.
     pub document: Document,
     /// The marks this part sews, in sewing order.
     pub marks: Vec<Mark>,
     /// For each object of [`Self::document`], in order: its id there and
     /// where it comes from.
     pub sources: Vec<(ObjectId, Source)>,
+}
+
+impl Part {
+    /// A point of the part, mm (y up), back in design coordinates: exact.
+    #[must_use]
+    pub fn to_design(&self, p: Vec2) -> Vec2 {
+        let p = if self.turned { unturn(p) } else { p };
+        Vec2::new(
+            p.x + self.offset_01mm[0] as f64 / 10.0,
+            p.y + self.offset_01mm[1] as f64 / 10.0,
+        )
+    }
+}
+
+/// Turns a point of a part by 90° clockwise (y up): exact.
+fn turn(p: Vec2) -> Vec2 {
+    Vec2::new(p.y, -p.x)
+}
+
+/// Undoes [`turn`]: exact.
+fn unturn(p: Vec2) -> Vec2 {
+    Vec2::new(-p.y, p.x)
 }
 
 /// A division with its parts.
@@ -2360,9 +2392,28 @@ impl<'a> Builder<'a> {
             sources.push((object.id, source));
             self.document.objects.push(object);
         }
+        if layout.turned {
+            let [width, height] = layout.field_mm;
+            let mut hoop = HoopSize::new(height, width);
+            hoop.name = self.document.hoop.name.take();
+            self.document.hoop = hoop;
+            for object in &mut self.document.objects {
+                if let ObjectBody::StitchBlock {
+                    points,
+                    color_change_at,
+                } = &mut object.body
+                {
+                    for p in points.iter_mut() {
+                        p.pos = turn(p.pos);
+                    }
+                    *color_change_at = color_change_at.map(turn);
+                }
+            }
+        }
         Ok(Part {
             cell: self.cell.clone(),
             offset_01mm: self.offset,
+            turned: layout.turned,
             move_from_previous_mm: Vec2::ZERO,
             document: self.document,
             marks,

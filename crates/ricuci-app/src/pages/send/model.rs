@@ -546,10 +546,12 @@ fn thread_rows(design: &MachineDesign, stats: &DesignStats) -> Vec<ThreadRow> {
 }
 
 fn part_instruction(index: usize, parts: &[split::Part]) -> String {
+    let Some(part) = parts.get(index) else {
+        return String::new();
+    };
     if index == 0 {
-        return tr("send.sheet_part_first").to_owned();
+        return crate::pages::multi_hoop::with_turn_note(tr("send.sheet_part_first"), part.turned);
     }
-    let part = &parts[index];
     let moves = move_phrase(part.move_from_previous_mm.x, part.move_from_previous_mm.y);
     tr_args("send.sheet_part_move", &[("moves", &moves)])
 }

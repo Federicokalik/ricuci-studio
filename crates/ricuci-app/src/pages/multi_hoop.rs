@@ -779,12 +779,13 @@ fn build_division_data(
             ],
         );
         let how = if number == 1 {
-            match (options.basting, options.marks) {
-                (true, true) => tr("multi_hoop.how_first_basting_marks").to_owned(),
-                (true, false) => tr("multi_hoop.how_first_basting").to_owned(),
-                (false, true) => tr("multi_hoop.how_first_marks").to_owned(),
-                (false, false) => tr("multi_hoop.how_first_plain").to_owned(),
-            }
+            let first = match (options.basting, options.marks) {
+                (true, true) => tr("multi_hoop.how_first_basting_marks"),
+                (true, false) => tr("multi_hoop.how_first_basting"),
+                (false, true) => tr("multi_hoop.how_first_marks"),
+                (false, false) => tr("multi_hoop.how_first_plain"),
+            };
+            with_turn_note(first, layout.turned)
         } else {
             let previous = part_cells[index - 1];
             let dx = cell.hoop_center.x - previous.hoop_center.x;
@@ -1877,4 +1878,15 @@ fn center_contents(
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Image, true, preview_name));
     let _ = response.accessible_name(preview_name.to_owned());
+}
+
+/// The instruction of the first part, with how to hoop the fabric when the
+/// layout turns the hoop (ADR 0022, amendment of 2026-12-23): the files are
+/// turned by 90° clockwise into the hoop as the machine holds it.
+pub(crate) fn with_turn_note(first: &str, turned: bool) -> String {
+    if turned {
+        format!("{first} {}", tr("multi_hoop.turned_note"))
+    } else {
+        first.to_owned()
+    }
 }
