@@ -299,6 +299,7 @@ impl<'a> Importer<'a> {
                     {
                         set_in(first, handle_in(last));
                     }
+                    split_short_closed(&mut shape);
                     shapes.push(std::mem::take(&mut shape));
                 }
             }
@@ -308,87 +309,105 @@ impl<'a> Importer<'a> {
         }
         if let Some(fill) = path.fill() {
             let mut rings = Vec::new();
+            let mut needs_fallback = false;
             for shape in shapes.iter().filter(|s| s.closed) {
                 match self.outline(shape)? {
-                    Some(points)
-                        if points.len() >= 3 && ricuci_geom::signed_area(&points) != 0.0 =>
-                    {
-                        rings.push((shape.clone(), points))
+                    Some(mut points) if points.len() >= 3 => {
+                        needs_fallback |= crate::validate::shape(shape).is_err();
+                        points.dedup();
+                        if points.first() == points.last() {
+                            points.pop();
+                        }
+                        rings.push((shape.clone(), points));
                     }
                     _ => self.skipped += 1,
                 }
             }
-            if !rings.is_empty() {
-                rings.sort_by(|a, b| {
-                    ricuci_geom::signed_area(&b.1)
-                        .abs()
-                        .total_cmp(&ricuci_geom::signed_area(&a.1).abs())
-                });
-                let mut roles = Vec::with_capacity(rings.len());
-                let mut parents = Vec::with_capacity(rings.len());
-                for i in 0..rings.len() {
-                    let mut winding = 0i32;
-                    let mut depth = 0usize;
-                    let mut parent = None;
-                    for j in 0..i {
-                        self.charge(rings[j].1.len())?;
-                        if contains(&rings[j].1, rings[i].1[0]) {
-                            parent = Some(j);
-                            depth += 1;
-                            winding += if ricuci_geom::signed_area(&rings[j].1) > 0.0 {
-                                1
-                            } else {
-                                -1
-                            };
-                        }
+            needs_fallback |= rings.len() > crate::MAX_CONTOURS + 1
+                || rings.iter().map(|(_, p)| p.len()).sum::<usize>()
+                    > crate::validate::MAX_FLATTENED_VERTICES;
+            if needs_fallback || self.intersecting_rings(&rings)? {
+                self.intersecting_fill(path.id(), fill, &rings)?;
+            } else {
+                rings.retain(|(_, points)| {
+                    let valid = points.len() >= 3 && ricuci_geom::signed_area(points) != 0.0;
+                    if !valid {
+                        self.skipped += 1;
                     }
-                    let sign = if ricuci_geom::signed_area(&rings[i].1) > 0.0 {
-                        1
-                    } else {
-                        -1
-                    };
-                    let (before, after) = if fill.rule() == usvg::FillRule::EvenOdd {
-                        (!depth.is_multiple_of(2), depth.is_multiple_of(2))
-                    } else {
-                        (winding != 0, winding + sign != 0)
-                    };
-                    roles.push(match (before, after) {
-                        (false, true) => Some(ContourRole::Add),
-                        (true, false) => Some(ContourRole::Cut),
-                        _ => None,
+                    valid
+                });
+                if !rings.is_empty() {
+                    rings.sort_by(|a, b| {
+                        ricuci_geom::signed_area(&b.1)
+                            .abs()
+                            .total_cmp(&ricuci_geom::signed_area(&a.1).abs())
                     });
-                    parents.push(parent);
-                }
-                // Add contours are united before cuts in the document model.
-                // An island inside a cut therefore needs its own fill object.
-                let mut groups: Vec<(Shape, Vec<Contour>)> = Vec::new();
-                let mut owners: Vec<usize> = Vec::with_capacity(rings.len());
-                for (i, ((shape, _), role)) in rings.into_iter().zip(roles).enumerate() {
-                    let parent = parents[i];
-                    let owner = parent.map_or(0, |p| owners[p]);
-                    let owner = match role {
-                        Some(ContourRole::Add) if groups.is_empty() || parent.is_some() => {
-                            groups.push((shape, Vec::new()));
-                            groups.len() - 1
+                    let mut roles = Vec::with_capacity(rings.len());
+                    let mut parents = Vec::with_capacity(rings.len());
+                    for i in 0..rings.len() {
+                        let mut winding = 0i32;
+                        let mut depth = 0usize;
+                        let mut parent = None;
+                        for j in 0..i {
+                            self.charge(rings[j].1.len())?;
+                            if contains(&rings[j].1, rings[i].1[0]) {
+                                parent = Some(j);
+                                depth += 1;
+                                winding += if ricuci_geom::signed_area(&rings[j].1) > 0.0 {
+                                    1
+                                } else {
+                                    -1
+                                };
+                            }
                         }
-                        Some(role) => {
-                            groups[owner].1.push(Contour { shape, role });
-                            owner
-                        }
-                        None => owner,
-                    };
-                    owners.push(owner);
-                }
-                let rgb = self.paint(fill.paint());
-                for (main, contours) in groups {
-                    self.push(
-                        path.id(),
-                        main,
-                        StitchSpec::Fill(FillParams::default()),
-                        contours,
-                        rgb,
-                        true,
-                    );
+                        let sign = if ricuci_geom::signed_area(&rings[i].1) > 0.0 {
+                            1
+                        } else {
+                            -1
+                        };
+                        let (before, after) = if fill.rule() == usvg::FillRule::EvenOdd {
+                            (!depth.is_multiple_of(2), depth.is_multiple_of(2))
+                        } else {
+                            (winding != 0, winding + sign != 0)
+                        };
+                        roles.push(match (before, after) {
+                            (false, true) => Some(ContourRole::Add),
+                            (true, false) => Some(ContourRole::Cut),
+                            _ => None,
+                        });
+                        parents.push(parent);
+                    }
+                    // Add contours are united before cuts in the document model.
+                    // An island inside a cut therefore needs its own fill object.
+                    let mut groups: Vec<(Shape, Vec<Contour>)> = Vec::new();
+                    let mut owners: Vec<usize> = Vec::with_capacity(rings.len());
+                    for (i, ((shape, _), role)) in rings.into_iter().zip(roles).enumerate() {
+                        let parent = parents[i];
+                        let owner = parent.map_or(0, |p| owners[p]);
+                        let owner = match role {
+                            Some(ContourRole::Add) if groups.is_empty() || parent.is_some() => {
+                                groups.push((shape, Vec::new()));
+                                groups.len() - 1
+                            }
+                            Some(role) => {
+                                groups[owner].1.push(Contour { shape, role });
+                                owner
+                            }
+                            None => owner,
+                        };
+                        owners.push(owner);
+                    }
+                    let rgb = self.paint(fill.paint());
+                    for (main, contours) in groups {
+                        self.push(
+                            path.id(),
+                            main,
+                            StitchSpec::Fill(FillParams::default()),
+                            contours,
+                            rgb,
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -415,9 +434,113 @@ impl<'a> Importer<'a> {
         }
         Ok(())
     }
+    fn intersecting_rings(&mut self, rings: &[(Shape, Vec<Vec2>)]) -> Result<bool, SvgError> {
+        let mut edges = Vec::new();
+        for (ring, (_, points)) in rings.iter().enumerate() {
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                if a != b {
+                    edges.push(Edge {
+                        a,
+                        b,
+                        ring,
+                        index: i,
+                        count: points.len(),
+                    });
+                }
+            }
+        }
+        let sorting = edges
+            .len()
+            .saturating_mul(edges.len().max(1).ilog2() as usize + 1);
+        self.charge(sorting)?;
+        edges.sort_by(|a, b| {
+            a.a.x
+                .min(a.b.x)
+                .total_cmp(&b.a.x.min(b.b.x))
+                .then_with(|| a.ring.cmp(&b.ring))
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        let mut active: Vec<Edge> = Vec::new();
+        for edge in edges {
+            self.charge(active.len())?;
+            active.retain(|other| other.a.x.max(other.b.x) >= edge.a.x.min(edge.b.x));
+            for other in &active {
+                self.charge(1)?;
+                if edge.ring == other.ring
+                    && (edge.index + 1 == other.index
+                        || other.index + 1 == edge.index
+                        || (edge.index == 0 && other.index + 1 == edge.count)
+                        || (other.index == 0 && edge.index + 1 == edge.count))
+                {
+                    if segments_overlap(edge.a, edge.b, other.a, other.b) {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                if segments_meet(edge.a, edge.b, other.a, other.b) {
+                    return Ok(true);
+                }
+            }
+            active.push(edge);
+        }
+        Ok(false)
+    }
+    fn intersecting_fill(
+        &mut self,
+        name: &str,
+        fill: &usvg::Fill,
+        rings: &[(Shape, Vec<Vec2>)],
+    ) -> Result<(), SvgError> {
+        let input: Vec<_> = rings.iter().map(|(_, points)| points.clone()).collect();
+        let rule = if fill.rule() == usvg::FillRule::EvenOdd {
+            ricuci_geom::FillRule::EvenOdd
+        } else {
+            ricuci_geom::FillRule::NonZero
+        };
+        let mut work = ricuci_geom::Work::new(self.work as u64);
+        let area = ricuci_geom::Area::from_rings_within(&input, rule, &mut work);
+        self.charge(usize::try_from(work.spent()).unwrap_or(usize::MAX))?;
+        let area = match area {
+            Ok(area) => area,
+            Err(ricuci_geom::BooleanError::TooComplex) => return Err(SvgError::TooMuchWork),
+            Err(_) => {
+                self.skipped += 1;
+                return Ok(());
+            }
+        };
+        if area.pieces.is_empty() {
+            self.skipped += 1;
+            return Ok(());
+        }
+        let rgb = self.paint(fill.paint());
+        for piece in area.pieces {
+            let shape = polygon_shape(piece.outer);
+            let contours = piece
+                .holes
+                .into_iter()
+                .map(|ring| Contour {
+                    shape: polygon_shape(ring),
+                    role: ContourRole::Cut,
+                })
+                .collect();
+            self.push(
+                name,
+                shape,
+                StitchSpec::Fill(FillParams::default()),
+                contours,
+                rgb,
+                true,
+            );
+        }
+        Ok(())
+    }
     fn outline(&mut self, shape: &Shape) -> Result<Option<Vec<Vec2>>, SvgError> {
-        if crate::validate::shape(shape).is_err() {
-            return Ok(None);
+        match crate::validate::shape(shape) {
+            Ok(()) => {}
+            Err(crate::CommandError::TooManyNodes) if shape.nodes.iter().all(node_in_range) => {}
+            Err(_) => return Ok(None),
         }
         let Some(path) = shape.to_path() else {
             return Ok(None);
@@ -572,6 +695,15 @@ fn handle_in(node: Node) -> Vec2 {
         _ => Vec2::ZERO,
     }
 }
+fn node_in_range(node: &Node) -> bool {
+    let within = |point: Vec2| {
+        point.x.is_finite()
+            && point.y.is_finite()
+            && point.x.abs() <= ricuci_stitch::MAX_COORDINATE_MM
+            && point.y.abs() <= ricuci_stitch::MAX_COORDINATE_MM
+    };
+    within(node.pos) && within(node.pos + handle_in(*node)) && within(node.pos + handle_out(*node))
+}
 fn set_in(node: &mut Node, incoming: Vec2) {
     let outgoing = match node.kind {
         NodeKind::Curve { handle_out, .. } => handle_out,
@@ -582,6 +714,102 @@ fn set_in(node: &mut Node, incoming: Vec2) {
         handle_out: outgoing,
     };
 }
+fn set_out(node: &mut Node, outgoing: Vec2) {
+    let incoming = handle_in(*node);
+    node.kind = NodeKind::Curve {
+        handle_in: incoming,
+        handle_out: outgoing,
+    };
+}
+fn handle_out(node: Node) -> Vec2 {
+    match node.kind {
+        NodeKind::Curve { handle_out, .. } => handle_out,
+        _ => Vec2::ZERO,
+    }
+}
+
+// Subdivide a short closed path without changing its cubic segments.
+fn split_short_closed(shape: &mut Shape) {
+    while !shape.nodes.is_empty() && shape.nodes.len() < Shape::MIN_CLOSED_NODES {
+        let n = shape.nodes.len();
+        let Some(i) = (0..n).find(|&i| {
+            let j = (i + 1) % n;
+            handle_out(shape.nodes[i]) != Vec2::ZERO || handle_in(shape.nodes[j]) != Vec2::ZERO
+        }) else {
+            break;
+        };
+        let j = (i + 1) % n;
+        let a = shape.nodes[i].pos;
+        let b = a + handle_out(shape.nodes[i]);
+        let d = shape.nodes[j].pos;
+        let c = d + handle_in(shape.nodes[j]);
+        let ab = (a + b) * 0.5;
+        let bc = (b + c) * 0.5;
+        let cd = (c + d) * 0.5;
+        let abc = (ab + bc) * 0.5;
+        let bcd = (bc + cd) * 0.5;
+        let mid = (abc + bcd) * 0.5;
+        set_out(&mut shape.nodes[i], ab - a);
+        set_in(&mut shape.nodes[j], cd - d);
+        shape.nodes.insert(
+            i + 1,
+            Node::new(
+                mid,
+                NodeKind::Curve {
+                    handle_in: abc - mid,
+                    handle_out: bcd - mid,
+                },
+            ),
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    a: Vec2,
+    b: Vec2,
+    ring: usize,
+    index: usize,
+    count: usize,
+}
+
+fn segments_meet(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    if a.x.min(b.x) > c.x.max(d.x)
+        || c.x.min(d.x) > a.x.max(b.x)
+        || a.y.min(b.y) > c.y.max(d.y)
+        || c.y.min(d.y) > a.y.max(b.y)
+    {
+        return false;
+    }
+    let ab_c = (b - a).cross(c - a);
+    let ab_d = (b - a).cross(d - a);
+    let cd_a = (d - c).cross(a - c);
+    let cd_b = (d - c).cross(b - c);
+    ((ab_c <= 0.0 && ab_d >= 0.0) || (ab_c >= 0.0 && ab_d <= 0.0))
+        && ((cd_a <= 0.0 && cd_b >= 0.0) || (cd_a >= 0.0 && cd_b <= 0.0))
+}
+
+fn segments_overlap(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    if (b - a).cross(c - a) != 0.0 || (b - a).cross(d - a) != 0.0 {
+        return false;
+    }
+    if a.x != b.x {
+        a.x.min(b.x).max(c.x.min(d.x)) < a.x.max(b.x).min(c.x.max(d.x))
+    } else {
+        a.y.min(b.y).max(c.y.min(d.y)) < a.y.max(b.y).min(c.y.max(d.y))
+    }
+}
+
+fn polygon_shape(points: Vec<Vec2>) -> Shape {
+    Shape {
+        nodes: points
+            .into_iter()
+            .map(|pos| Node::new(pos, NodeKind::Corner))
+            .collect(),
+        closed: true,
+    }
+}
+
 fn add_curve(shape: &mut Shape, a: Vec2, b: Vec2, end: Vec2) {
     if let Some(last) = shape.nodes.last_mut() {
         let incoming = handle_in(*last);
@@ -697,4 +925,61 @@ fn count_outline(
         count += 1;
     }
     Ok((count <= MAX_SHAPE_VERTICES).then_some(count))
+}
+
+#[cfg(test)]
+mod subdivision_tests {
+    use super::*;
+
+    fn cubic(a: Vec2, b: Vec2, c: Vec2, d: Vec2, t: f64) -> Vec2 {
+        let ab = a.lerp(b, t);
+        let bc = b.lerp(c, t);
+        let cd = c.lerp(d, t);
+        ab.lerp(bc, t).lerp(bc.lerp(cd, t), t)
+    }
+
+    #[test]
+    fn short_closed_curve_keeps_the_same_points() {
+        let a = Vec2::new(0.0, 0.0);
+        let b = Vec2::new(8.0, 0.0);
+        let mut shape = Shape {
+            closed: true,
+            nodes: vec![
+                Node::new(
+                    a,
+                    NodeKind::Curve {
+                        handle_in: Vec2::new(0.0, -8.0),
+                        handle_out: Vec2::new(0.0, 8.0),
+                    },
+                ),
+                Node::new(
+                    b,
+                    NodeKind::Curve {
+                        handle_in: Vec2::new(0.0, 8.0),
+                        handle_out: Vec2::new(0.0, -8.0),
+                    },
+                ),
+            ],
+        };
+        split_short_closed(&mut shape);
+        assert_eq!(shape.nodes.len(), 3);
+        for t in [0.0, 0.125, 0.25, 0.5, 0.75, 0.875, 1.0] {
+            let expected = cubic(a, a + Vec2::new(0.0, 8.0), b + Vec2::new(0.0, 8.0), b, t);
+            let (i, local) = if t <= 0.5 {
+                (0, t * 2.0)
+            } else {
+                (1, (t - 0.5) * 2.0)
+            };
+            let start = shape.nodes[i];
+            let end = shape.nodes[i + 1];
+            let actual = cubic(
+                start.pos,
+                start.pos + handle_out(start),
+                end.pos + handle_in(end),
+                end.pos,
+                local,
+            );
+            assert!((actual - expected).length_squared() < 1e-20);
+        }
+    }
 }

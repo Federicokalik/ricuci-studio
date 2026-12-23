@@ -202,3 +202,122 @@ fn nested_use_expansion_is_bounded() {
         Err(SvgError::TooMuchWork)
     );
 }
+
+fn covered(result: &ricuci_doc::svg::SvgImport, point: ricuci_geom::Vec2) -> bool {
+    result.objects.iter().any(|o| {
+        o.coverage()
+            .unwrap()
+            .is_some_and(|area| area.contains(point))
+    })
+}
+
+#[test]
+fn two_cubics_and_two_arcs_make_closed_curves() {
+    for path in [
+        "M10 50 C10 -5 90 -5 90 50 C90 105 10 105 10 50 Z",
+        "M10 50 A40 40 0 1 0 90 50 A40 40 0 1 0 10 50 Z",
+        "M50 50 C0 0 100 0 50 50 Z",
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><path d="{path}"/></svg>"#
+        );
+        let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+        assert_eq!(result.objects.len(), 1);
+        let ObjectBody::Shape { shape, .. } = &result.objects[0].body else {
+            panic!("expected shape")
+        };
+        assert!(shape.nodes.len() >= 3);
+        assert!(
+            shape
+                .nodes
+                .iter()
+                .all(|n| matches!(n.kind, ricuci_doc::NodeKind::Curve { .. }))
+        );
+        assert!(result.objects[0].coverage().unwrap().unwrap().area() > 0.0);
+    }
+}
+
+#[test]
+fn self_intersecting_star_respects_fill_rule() {
+    for (rule, center_filled) in [("evenodd", false), ("nonzero", true)] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><path fill-rule="{rule}" d="M50 0 L79 91 L2 35 L98 35 L21 91 Z"/></svg>"#
+        );
+        let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+        assert_eq!(
+            covered(&result, ricuci_geom::Vec2::ZERO),
+            center_filled,
+            "{rule}"
+        );
+        assert!(result.objects.iter().all(|o| {
+            match &o.body {
+                ObjectBody::Shape { shape, .. } => shape
+                    .nodes
+                    .iter()
+                    .all(|n| matches!(n.kind, ricuci_doc::NodeKind::Corner)),
+                _ => false,
+            }
+        }));
+    }
+}
+
+#[test]
+fn overlapping_subpaths_respect_fill_rule() {
+    for (rule, overlap_filled) in [("evenodd", false), ("nonzero", true)] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><path fill-rule="{rule}" d="M10 10 H60 V90 H10 Z M40 10 H90 V90 H40 Z"/></svg>"#
+        );
+        let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+        assert_eq!(
+            covered(&result, ricuci_geom::Vec2::ZERO),
+            overlap_filled,
+            "{rule}"
+        );
+        assert!(covered(&result, ricuci_geom::Vec2::new(-30.0, 0.0)));
+        assert!(covered(&result, ricuci_geom::Vec2::new(30.0, 0.0)));
+    }
+}
+
+#[test]
+fn figure_eight_keeps_both_lobes() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><path d="M10 10 L90 90 L10 90 L90 10 Z"/></svg>"#;
+    let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+    assert!(covered(&result, ricuci_geom::Vec2::new(0.0, 25.0)));
+    assert!(covered(&result, ricuci_geom::Vec2::new(0.0, -25.0)));
+}
+
+#[test]
+fn ordinary_curves_are_not_flattened() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M10 10 C20 0 30 0 40 10 C50 20 50 30 40 40 C30 50 20 50 10 40 C0 30 0 20 10 10 Z"/></svg>"#;
+    let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+    let ObjectBody::Shape { shape, .. } = &result.objects[0].body else {
+        panic!("expected shape")
+    };
+    assert_eq!(shape.nodes.len(), 4);
+    assert!(
+        shape
+            .nodes
+            .iter()
+            .all(|n| matches!(n.kind, ricuci_doc::NodeKind::Curve { .. }))
+    );
+}
+
+#[test]
+fn invalid_node_count_uses_bounded_polygon_fallback() {
+    let mut path = String::from("M0 0");
+    for i in 1..=5001 {
+        path.push_str(&format!(" L{} 0", f64::from(i) / 100.0));
+    }
+    path.push_str(" V30 H0 Z");
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><path d="{path}"/></svg>"#
+    );
+    let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+    assert!(covered(&result, ricuci_geom::Vec2::ZERO));
+    assert!(
+        result
+            .objects
+            .iter()
+            .all(|o| ricuci_doc::validate::object(o).is_ok())
+    );
+}
