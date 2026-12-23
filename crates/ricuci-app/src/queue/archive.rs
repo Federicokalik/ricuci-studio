@@ -4,13 +4,17 @@
 //!
 //! `queue.json` holds the orders, the jobs with their summaries and the next
 //! ids; the copies of the designs live in one `.ric` per job (desktop) or in
-//! the copies store of the browser. Reading is untrusted input: entries out of
-//! the limits are dropped, never a panic.
+//! the copies store of the browser, tied to its job by the SHA-256 of its
+//! bytes. Reading is untrusted input: entries out of the limits are dropped,
+//! never a panic.
 
 use ricuci_doc::Thread;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
-use super::{Job, JobSummary, MAX_JOBS, MAX_ORDERS, MAX_TEXT_BYTES, Order, QueueError};
+use super::{
+    Job, JobSummary, MAX_JOBS, MAX_NAME_BYTES, MAX_ORDERS, MAX_TEXT_BYTES, Order, QueueError,
+};
 
 /// Largest id: every JSON reader keeps it exact.
 pub(super) const MAX_ID: u64 = 1 << 53;
@@ -25,13 +29,61 @@ const MAX_PIECE_S: f64 = 366.0 * 24.0 * 3600.0;
 /// Most stitches in one summary.
 const MAX_STITCHES: usize = 100_000_000;
 
+/// SHA-256 of an archive text; `None` when there is no archive.
+pub(super) type Seen = Option<[u8; 32]>;
+
+/// SHA-256 of an archive text.
+pub(super) fn fingerprint(text: &[u8]) -> [u8; 32] {
+    Sha256::digest(text).into()
+}
+
+/// SHA-256 of a copy, 64 lowercase hexadecimal digits.
+pub(super) fn copy_hash(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn is_copy_hash(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// First job id past every copy in `used`: a fresh archive never takes over
+/// the copies an earlier one left. Past the largest id it starts again from
+/// 1, and saving a copy skips the ids that are taken.
+pub(super) fn id_after(used: impl Iterator<Item = u64>) -> u64 {
+    match used.max() {
+        Some(top) if top < MAX_ID => top + 1,
+        _ => 1,
+    }
+}
+
 /// The store in memory as it is saved.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct StoreData {
     pub(super) orders: Vec<Order>,
     pub(super) jobs: Vec<Job>,
     pub(super) next_order: u64,
     pub(super) next_job: u64,
+}
+
+impl Default for StoreData {
+    fn default() -> Self {
+        Self {
+            orders: Vec::new(),
+            jobs: Vec::new(),
+            next_order: 1,
+            next_job: 1,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -61,6 +113,8 @@ struct SavedJob<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     machine: Option<u64>,
     notes: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_sha256: Option<&'a str>,
     summary: SavedSummary<'a>,
 }
 
@@ -117,6 +171,9 @@ struct SavedJobIn {
     machine: Option<u64>,
     #[serde(default)]
     notes: String,
+    /// Anything but a hash reads as a missing copy.
+    #[serde(default)]
+    copy_sha256: serde_json::Value,
     summary: SavedSummaryIn,
 }
 
@@ -164,6 +221,7 @@ pub(super) fn encode(data: &StoreData) -> Option<String> {
             done: j.done,
             machine: j.machine,
             notes: &j.notes,
+            copy_sha256: j.copy_sha256.as_deref(),
             summary: SavedSummary {
                 size_mm: j.summary.size_mm,
                 stitches: j.summary.stitches,
@@ -257,6 +315,11 @@ fn job_from_saved(saved: SavedJobIn) -> Job {
         done: saved.done,
         machine: saved.machine,
         notes: saved.notes,
+        copy_sha256: saved
+            .copy_sha256
+            .as_str()
+            .filter(|hash| is_copy_hash(hash))
+            .map(str::to_owned),
         summary: JobSummary {
             size_mm: saved.summary.size_mm,
             stitches: saved.summary.stitches,
@@ -287,7 +350,7 @@ pub(super) fn validate_order(order: &Order) -> Result<(), QueueError> {
     if !id_ok {
         return Err(QueueError::Invalid("id"));
     }
-    if !text(&order.client, MAX_TEXT_BYTES, false) || order.client.trim().is_empty() {
+    if !text(&order.client, MAX_NAME_BYTES, false) || order.client.trim().is_empty() {
         return Err(QueueError::Invalid("client"));
     }
     if let Some(due) = &order.due
@@ -309,7 +372,7 @@ pub(super) fn validate_job(job: &Job) -> Result<(), QueueError> {
     if !(1..=MAX_ID).contains(&job.order) {
         return Err(QueueError::Invalid("order"));
     }
-    if !text(&job.design, MAX_TEXT_BYTES, false) || job.design.trim().is_empty() {
+    if !text(&job.design, MAX_NAME_BYTES, false) || job.design.trim().is_empty() {
         return Err(QueueError::Invalid("design"));
     }
     if job.pieces == 0 || job.pieces > MAX_PIECES {
@@ -325,6 +388,9 @@ pub(super) fn validate_job(job: &Job) -> Result<(), QueueError> {
     }
     if !text(&job.notes, MAX_TEXT_BYTES, true) {
         return Err(QueueError::Invalid("notes"));
+    }
+    if job.copy_sha256.as_deref().is_some_and(|h| !is_copy_hash(h)) {
+        return Err(QueueError::Invalid("copy_sha256"));
     }
     validate_summary(&job.summary)
 }
