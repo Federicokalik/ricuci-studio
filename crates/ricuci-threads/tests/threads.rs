@@ -148,7 +148,6 @@ fn user_catalogues_are_read_as_untrusted_data() {
 }
 
 #[test]
-#[ignore = "P9 T"]
 fn the_shipped_catalogues_are_complete_and_cited() {
     assert!(!CATALOGS.is_empty());
     let mut ids = BTreeSet::new();
