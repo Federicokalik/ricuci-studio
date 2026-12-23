@@ -25,6 +25,7 @@ pub mod frame_stats;
 pub mod i18n;
 pub mod icons;
 pub mod jobs;
+pub mod library;
 pub mod machines;
 pub mod mesh;
 pub mod pages;

@@ -3015,6 +3015,7 @@ dependencies = [
  "ricuci-jobs",
  "ricuci-print",
  "ricuci-text",
+ "ricuci-threads",
  "rustls",
  "serde",
  "serde_json",

@@ -333,6 +333,9 @@ pub struct RicuciApp {
     /// When the last version was recorded: `ctx` time in seconds and the
     /// editor generation it saw.
     version_clock: (f64, u64),
+    /// The Library of threads and designs (ADR 0026). In memory until
+    /// [`Self::start_with_saved_settings`].
+    pub library: crate::library::Library,
 }
 
 impl RicuciApp {
@@ -433,6 +436,7 @@ impl RicuciApp {
             settings: crate::settings::SettingsStore::session(crate::settings::Settings::default()),
             versions: crate::versions::VersionStore::session(),
             version_clock: (0.0, 0),
+            library: crate::library::Library::session(),
         };
         // The real app, which draws on wgpu; the interface tests start the
         // jobs themselves when they want them off the thread.
@@ -1058,6 +1062,7 @@ impl RicuciApp {
         store.ensure_loaded();
         self.settings = store;
         self.versions = crate::versions::VersionStore::platform();
+        self.library = crate::library::Library::platform(&self.settings.current().library_folders);
         self.apply_settings(ctx);
         let opened = self.file_path.is_some()
             || self.canvas.bench.is_some()
@@ -1113,6 +1118,7 @@ impl RicuciApp {
         let ctx = ui.ctx().clone();
         self.sync_settings(&ctx);
         self.autosave(&ctx);
+        self.library.poll(&ctx);
         let palette = theme::palette_of(ui);
         self.theme_is_dark = ctx.theme() == egui::Theme::Dark;
         self.smooth_zoom = canvas::smooth_zoom(ui);

@@ -23,6 +23,7 @@ ricuci-doc.workspace = true
 ricuci-formats.workspace = true
 ricuci-jobs.workspace = true
 ricuci-print.workspace = true
+ricuci-threads.workspace = true
 ricuci-text.workspace = true
 toml.workspace = true
 unicode-normalization.workspace = true
