@@ -199,7 +199,7 @@ fn new_order_add_the_open_drawing_and_pieces() {
 
     click(&mut harness, tr("queue.new_order"));
     fill(&mut harness, tr("queue.order_client"), "Pro Loco");
-    fill(&mut harness, tr("queue.order_due"), "2026-12-24");
+    fill(&mut harness, tr("queue.order_due"), "24/12/2026");
     click(&mut harness, tr("queue.order_save"));
 
     let orders = harness.state().queue.orders();

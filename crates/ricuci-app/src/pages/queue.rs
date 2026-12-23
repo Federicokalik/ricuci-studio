@@ -120,6 +120,33 @@ impl LocalNow {
 }
 
 /// A calendar day `YYYY-MM-DD` as `(year, month, day)`.
+/// The delivery day as the form writes it, `GG/MM/AAAA` (also with `.` or
+/// `-`, and one-digit day or month), as the store keeps it, `AAAA-MM-GG`.
+/// Any other text goes on as it is: the store refuses it.
+fn due_from_form(text: &str) -> String {
+    let text = text.trim();
+    let parts: Vec<&str> = text.split(['/', '.', '-']).collect();
+    if let [day, month, year] = parts[..]
+        && (1..=2).contains(&day.len())
+        && (1..=2).contains(&month.len())
+        && year.len() == 4
+        && [day, month, year]
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return format!("{year}-{month:0>2}-{day:0>2}");
+    }
+    text.to_owned()
+}
+
+/// The stored day `AAAA-MM-GG` as the form writes it, `GG/MM/AAAA`.
+fn due_to_form(day: &str) -> String {
+    match parse_date(day) {
+        Some((year, month, day)) => format!("{day:02}/{month:02}/{year:04}"),
+        None => day.to_owned(),
+    }
+}
+
 fn parse_date(day: &str) -> Option<(i32, u32, u32)> {
     let bytes = day.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -2354,7 +2381,7 @@ fn apply_action(
                     id,
                     OrderForm {
                         client: order.client.clone(),
-                        due: order.due.clone().unwrap_or_default(),
+                        due: order.due.as_deref().map(due_to_form).unwrap_or_default(),
                         color: order.color,
                         error: None,
                     },
@@ -2389,10 +2416,11 @@ fn apply_action(
             }
         }
         Action::ConfirmSaveOrder { id, mut form } => {
-            let due = if form.due.trim().is_empty() {
+            let due_text = due_from_form(&form.due);
+            let due = if due_text.is_empty() {
                 None
             } else {
-                Some(form.due.trim())
+                Some(due_text.as_str())
             };
             let result = match id {
                 Some(id) => app
@@ -2613,4 +2641,26 @@ fn send_job(job_id: u64, app: &mut RicuciApp, state: &mut State, ctx: &egui::Con
         return;
     };
     app.sender.start(ctx, vec![file], destination, false);
+}
+
+#[cfg(test)]
+mod due_tests {
+    use super::{due_from_form, due_to_form};
+
+    #[test]
+    fn the_form_writes_days_as_the_interface_does() {
+        assert_eq!(due_from_form("24/12/2026"), "2026-12-24");
+        assert_eq!(due_from_form(" 1.2.2027 "), "2027-02-01");
+        assert_eq!(due_from_form("3-4-2027"), "2027-04-03");
+        assert_eq!(
+            due_from_form("2026-12-24"),
+            "2026-12-24",
+            "already stored form"
+        );
+        assert_eq!(due_from_form(""), "");
+        assert_eq!(due_from_form("domani"), "domani", "the store refuses it");
+        assert_eq!(due_from_form("24/12/26"), "24/12/26");
+        assert_eq!(due_to_form("2026-12-24"), "24/12/2026");
+        assert_eq!(due_to_form(&due_from_form("7/1/2027")), "07/01/2027");
+    }
 }
