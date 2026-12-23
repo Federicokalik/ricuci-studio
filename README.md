@@ -35,6 +35,30 @@
 Ricuci Studio grows out of [Ricuci](https://ricuci.app), the universal
 embroidery file converter.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td><img src="docs/assets/screenshots/editor.png" alt="The editor in the realistic view, with a design on the hoop of a Brother PE900"></td>
+    <td><img src="docs/assets/screenshots/simulate.png" alt="Simulation on denim, with the A4 work sheet and a quick quote"></td>
+  </tr>
+  <tr>
+    <td align="center">Editor, realistic view</td>
+    <td align="center">Simulation on fabric and work sheet</td>
+  </tr>
+  <tr>
+    <td><img src="docs/assets/screenshots/library.png" alt="The thread library: 21,138 threads with equivalents across brands"></td>
+    <td><img src="docs/assets/screenshots/lettering.png" alt="Lettering on an arc in a script font"></td>
+  </tr>
+  <tr>
+    <td align="center">Thread library with cross-brand equivalents</td>
+    <td align="center">Lettering on an arc</td>
+  </tr>
+</table>
+
+The interface is in Italian for now (see the note above). The design shown
+comes from the public test corpus of the formats.
+
 ## What it does
 
 - **Design**: vector objects (lines, satin columns, fills, shapes) with their

@@ -36,6 +36,29 @@
 Ricuci Studio nasce da [Ricuci](https://ricuci.app), il convertitore
 universale di file da ricamo.
 
+## Screenshot
+
+<table>
+  <tr>
+    <td><img src="docs/assets/screenshots/editor.png" alt="L'editor in vista realistica, con un disegno nel telaio di una Brother PE900"></td>
+    <td><img src="docs/assets/screenshots/simulate.png" alt="Simulazione sul denim, con la scheda di lavoro A4 e il preventivo veloce"></td>
+  </tr>
+  <tr>
+    <td align="center">Editor, vista realistica</td>
+    <td align="center">Simulazione sul tessuto e scheda di lavoro</td>
+  </tr>
+  <tr>
+    <td><img src="docs/assets/screenshots/library.png" alt="La libreria dei fili: 21 138 fili con gli equivalenti fra marchi"></td>
+    <td><img src="docs/assets/screenshots/lettering.png" alt="Lettering ad arco con un carattere corsivo"></td>
+  </tr>
+  <tr>
+    <td align="center">Libreria dei fili con gli equivalenti fra marchi</td>
+    <td align="center">Lettering ad arco</td>
+  </tr>
+</table>
+
+Il disegno mostrato viene dal corpus pubblico di test dei formati.
+
 ## Che cosa fa
 
 - **Disegno**: oggetti vettoriali (linee, colonne satin, riempimenti, forme)
