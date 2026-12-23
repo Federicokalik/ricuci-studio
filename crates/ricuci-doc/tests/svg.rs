@@ -17,7 +17,6 @@ const LOGO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" hei
 </svg>"##;
 
 #[test]
-#[ignore = "P9 S"]
 fn shapes_strokes_and_units_become_objects() {
     let result = import(LOGO.as_bytes(), &SvgOptions::default()).unwrap();
     assert!(
@@ -62,7 +61,7 @@ fn shapes_strokes_and_units_become_objects() {
 }
 
 #[test]
-#[ignore = "P9 S"]
+#[ignore = "P9 T: nearest"]
 fn colours_go_to_the_nearest_thread_of_the_palette() {
     let options = SvgOptions {
         palette: vec![0x00FF_0000, 0x0000_0000],
@@ -74,7 +73,6 @@ fn colours_go_to_the_nearest_thread_of_the_palette() {
 }
 
 #[test]
-#[ignore = "P9 S"]
 fn hostile_files_are_refused_without_panic() {
     assert_eq!(
         import(&vec![b' '; MAX_SVG_BYTES + 1], &SvgOptions::default()),
@@ -96,5 +94,90 @@ fn hostile_files_are_refused_without_panic() {
     assert_eq!(
         import(external.as_bytes(), &SvgOptions::default()),
         Err(SvgError::Empty)
+    );
+}
+
+#[test]
+fn viewbox_units_transforms_use_and_css() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2in" height="2.54cm" viewBox="0 0 200 100"><style>.red {fill:#f00}</style><defs><rect id="box" width="100" height="100"/></defs><g transform="translate(100 0)"><g><use href="#box" class="red"/></g></g></svg>"##;
+    let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+    assert!(
+        (result.size_mm.0 - 25.4).abs() < 0.001,
+        "{:?}",
+        result.size_mm
+    );
+    assert!(
+        (result.size_mm.1 - 25.4).abs() < 0.001,
+        "{:?}",
+        result.size_mm
+    );
+    assert_eq!(result.objects[0].thread.as_ref().unwrap().rgb, 0xff0000);
+}
+
+#[test]
+fn curves_and_nonzero_islands_are_preserved() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="M0 0 H100 V100 H0 Z M20 20 V80 H80 V20 Z M30 30 H70 V70 H30 Z"/><path fill="none" stroke="black" d="M0 0 Q30 80 50 20 A20 20 0 0 1 80 40"/></svg>"#;
+    let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+    match &result.objects[0].body {
+        ObjectBody::Shape { contours, .. } => {
+            assert_eq!(contours.len(), 2);
+            assert_eq!(contours[0].role, ricuci_doc::ContourRole::Cut);
+            assert_eq!(contours[1].role, ricuci_doc::ContourRole::Add);
+        }
+        _ => panic!("expected fill"),
+    }
+    match &result.objects[1].body {
+        ObjectBody::Shape { shape, .. } => assert!(
+            shape
+                .nodes
+                .iter()
+                .any(|n| matches!(n.kind, ricuci_doc::NodeKind::Curve { .. }))
+        ),
+        _ => panic!("expected line"),
+    }
+}
+
+#[test]
+fn many_small_elements() {
+    let mut svg =
+        String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">"#);
+    for i in 0..5000 {
+        svg.push_str(&format!(
+            r#"<rect x="{}" y="{}" width="1" height="1"/>"#,
+            i % 100,
+            i / 100
+        ));
+    }
+    svg.push_str("</svg>");
+    let start = std::time::Instant::now();
+    let result = import(svg.as_bytes(), &SvgOptions::default()).unwrap();
+    eprintln!("5000 elements: {:?}", start.elapsed());
+    assert_eq!(result.objects.len(), 5000);
+}
+
+#[test]
+fn nested_use_expansion_is_bounded() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><defs><rect id="a" width="1" height="1"/><g id="b"><use href="#a"/><use href="#a"/></g></defs><use href="#b"/></svg>"##;
+    assert_eq!(
+        import(svg.as_bytes(), &SvgOptions::default())
+            .unwrap()
+            .objects
+            .len(),
+        2
+    );
+    let mut bomb = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><rect id="a0" width="1" height="1"/>"#,
+    );
+    for i in 1..20 {
+        bomb.push_str(&format!(
+            r##"<g id="a{i}"><use href="#a{}"/><use href="#a{}"/></g>"##,
+            i - 1,
+            i - 1
+        ));
+    }
+    bomb.push_str(r##"</defs><use href="#a19"/></svg>"##);
+    assert_eq!(
+        import(bomb.as_bytes(), &SvgOptions::default()),
+        Err(SvgError::TooMuchWork)
     );
 }

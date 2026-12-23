@@ -113,10 +113,568 @@ impl std::error::Error for SvgError {}
 ///
 /// [`SvgError`] for a file too large, unreadable, empty or too heavy.
 pub fn import(bytes: &[u8], options: &SvgOptions) -> Result<SvgImport, SvgError> {
-    // W0 skeleton (slice S).
-    let _ = options;
     if bytes.len() > MAX_SVG_BYTES {
         return Err(SvgError::TooLarge);
     }
-    Err(SvgError::NotImplemented)
+    let text = std::str::from_utf8(bytes).map_err(|e| SvgError::Parse(e.to_string()))?;
+    let xml = usvg::roxmltree::Document::parse(text).map_err(|e| SvgError::Parse(e.to_string()))?;
+    check_references(&xml)?;
+    let texts = xml.descendants().filter(|n| n.has_tag_name("text")).count();
+    let images = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("image"))
+        .count();
+    let resolver = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+    };
+    let parser_options = usvg::Options {
+        max_depth: 64,
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_xmltree(&xml, &parser_options, &resolver)
+        .map_err(|e| SvgError::Parse(e.to_string()))?;
+    let origin = tree.root().abs_bounding_box().map_or(Vec2::ZERO, |b| {
+        Vec2::new(
+            (f64::from(b.x()) + f64::from(b.width()) / 2.0) * MM_PER_PX,
+            -(f64::from(b.y()) + f64::from(b.height()) / 2.0) * MM_PER_PX,
+        )
+    });
+    let mut state = Importer::new(options, origin);
+    state.walk(tree.root())?;
+    if state.objects.is_empty() {
+        return Err(SvgError::Empty);
+    }
+    if texts > 0 {
+        state.warnings.push(SvgWarning::TextSkipped(texts));
+    }
+    if images > 0 {
+        state.warnings.push(SvgWarning::ImageSkipped(images));
+    }
+    state.finish()
+}
+
+use crate::machine::Thread;
+use crate::object::{
+    Contour, ContourRole, Node, NodeKind, ObjectBody, ObjectId, Shape, StitchSpec,
+};
+use ricuci_geom::Vec2;
+use ricuci_stitch::{FillParams, RunningParams, SatinParams};
+use usvg::tiny_skia_path::{PathSegment, Point};
+
+const MM_PER_PX: f64 = 25.4 / 96.0;
+const IMPORT_WORK: usize = 10_000_000;
+
+// Bound use expansion before usvg constructs its normalized tree.
+fn check_references(xml: &usvg::roxmltree::Document<'_>) -> Result<(), SvgError> {
+    let mut ids = std::collections::HashMap::new();
+    let mut remaining = 200_000usize;
+    for node in xml.descendants().filter(|n| n.is_element()) {
+        remaining = remaining.checked_sub(1).ok_or(SvgError::TooMuchWork)?;
+        if let Some(id) = node.attribute("id") {
+            ids.entry(id).or_insert(node);
+        }
+    }
+    let mut pending = vec![(xml.root_element(), 0usize)];
+    while let Some((node, depth)) = pending.pop() {
+        remaining = remaining.checked_sub(1).ok_or(SvgError::TooMuchWork)?;
+        if depth > 64 {
+            return Err(SvgError::TooMuchWork);
+        }
+        pending.extend(
+            node.children()
+                .filter(|n| n.is_element())
+                .map(|n| (n, depth + 1)),
+        );
+        if node.has_tag_name("use") {
+            let href = node
+                .attributes()
+                .find(|a| a.name() == "href")
+                .map(|a| a.value());
+            if let Some(target) = href
+                .and_then(|h| h.strip_prefix('#'))
+                .and_then(|id| ids.get(id))
+            {
+                pending.push((*target, depth + 1));
+            }
+        }
+        if pending.len() > remaining {
+            return Err(SvgError::TooMuchWork);
+        }
+    }
+    Ok(())
+}
+
+struct Importer<'a> {
+    options: &'a SvgOptions,
+    objects: Vec<Object>,
+    warnings: Vec<SvgWarning>,
+    work: usize,
+    skipped: usize,
+    extra: usize,
+    simplified: usize,
+    origin: Vec2,
+}
+
+impl<'a> Importer<'a> {
+    fn new(options: &'a SvgOptions, origin: Vec2) -> Self {
+        Self {
+            options,
+            objects: Vec::new(),
+            warnings: Vec::new(),
+            work: IMPORT_WORK,
+            skipped: 0,
+            extra: 0,
+            simplified: 0,
+            origin,
+        }
+    }
+    fn charge(&mut self, n: usize) -> Result<(), SvgError> {
+        self.work = self.work.checked_sub(n).ok_or(SvgError::TooMuchWork)?;
+        Ok(())
+    }
+    fn walk(&mut self, group: &usvg::Group) -> Result<(), SvgError> {
+        for child in group.children() {
+            self.charge(1)?;
+            match child {
+                usvg::Node::Group(g) => self.walk(g)?,
+                usvg::Node::Path(p) => self.path(p)?,
+                usvg::Node::Image(_) => {}
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn path(&mut self, path: &usvg::Path) -> Result<(), SvgError> {
+        let transform = path.abs_transform();
+        let origin = self.origin;
+        let point = |p: Point| {
+            Vec2::new(
+                (f64::from(transform.sx) * f64::from(p.x)
+                    + f64::from(transform.kx) * f64::from(p.y)
+                    + f64::from(transform.tx))
+                    * MM_PER_PX,
+                -(f64::from(transform.ky) * f64::from(p.x)
+                    + f64::from(transform.sy) * f64::from(p.y)
+                    + f64::from(transform.ty))
+                    * MM_PER_PX,
+            ) - origin
+        };
+        let mut shapes = Vec::new();
+        let mut shape = Shape::default();
+        for segment in path.data().segments() {
+            self.charge(1)?;
+            match segment {
+                PathSegment::MoveTo(p) => {
+                    if !shape.nodes.is_empty() {
+                        shapes.push(std::mem::take(&mut shape));
+                    }
+                    shape.nodes.push(Node::new(point(p), NodeKind::Corner));
+                }
+                PathSegment::LineTo(p) => shape.nodes.push(Node::new(point(p), NodeKind::Corner)),
+                PathSegment::QuadTo(c, p) => {
+                    if let Some(last) = shape.nodes.last() {
+                        let a = last.pos;
+                        let b = point(c);
+                        let end = point(p);
+                        add_curve(
+                            &mut shape,
+                            a + (b - a) * (2.0 / 3.0),
+                            end + (b - end) * (2.0 / 3.0),
+                            end,
+                        );
+                    }
+                }
+                PathSegment::CubicTo(a, b, p) => {
+                    add_curve(&mut shape, point(a), point(b), point(p))
+                }
+                PathSegment::Close => {
+                    shape.closed = true;
+                    if shape.nodes.len() > 1
+                        && shape.nodes.first().map(|n| n.pos) == shape.nodes.last().map(|n| n.pos)
+                        && let Some(last) = shape.nodes.pop()
+                        && let Some(first) = shape.nodes.first_mut()
+                    {
+                        set_in(first, handle_in(last));
+                    }
+                    shapes.push(std::mem::take(&mut shape));
+                }
+            }
+        }
+        if !shape.nodes.is_empty() {
+            shapes.push(shape);
+        }
+        if let Some(fill) = path.fill() {
+            let mut rings = Vec::new();
+            for shape in shapes.iter().filter(|s| s.closed) {
+                match self.outline(shape)? {
+                    Some(points)
+                        if points.len() >= 3 && ricuci_geom::signed_area(&points) != 0.0 =>
+                    {
+                        rings.push((shape.clone(), points))
+                    }
+                    _ => self.skipped += 1,
+                }
+            }
+            if !rings.is_empty() {
+                rings.sort_by(|a, b| {
+                    ricuci_geom::signed_area(&b.1)
+                        .abs()
+                        .total_cmp(&ricuci_geom::signed_area(&a.1).abs())
+                });
+                let mut roles = Vec::with_capacity(rings.len());
+                for i in 0..rings.len() {
+                    let mut winding = 0i32;
+                    let mut depth = 0usize;
+                    for j in 0..i {
+                        self.charge(rings[j].1.len())?;
+                        if contains(&rings[j].1, rings[i].1[0]) {
+                            depth += 1;
+                            winding += if ricuci_geom::signed_area(&rings[j].1) > 0.0 {
+                                1
+                            } else {
+                                -1
+                            };
+                        }
+                    }
+                    let sign = if ricuci_geom::signed_area(&rings[i].1) > 0.0 {
+                        1
+                    } else {
+                        -1
+                    };
+                    let (before, after) = if fill.rule() == usvg::FillRule::EvenOdd {
+                        (!depth.is_multiple_of(2), depth.is_multiple_of(2))
+                    } else {
+                        (winding != 0, winding + sign != 0)
+                    };
+                    roles.push(match (before, after) {
+                        (false, true) => Some(ContourRole::Add),
+                        (true, false) => Some(ContourRole::Cut),
+                        _ => None,
+                    });
+                }
+                let (main, _) = rings.remove(0);
+                let contours = rings
+                    .into_iter()
+                    .zip(roles.into_iter().skip(1))
+                    .filter_map(|((shape, _), role)| role.map(|role| Contour { shape, role }))
+                    .collect();
+                let rgb = self.paint(fill.paint());
+                self.push(
+                    path.id(),
+                    main,
+                    StitchSpec::Fill(FillParams::default()),
+                    contours,
+                    rgb,
+                    true,
+                );
+            }
+        }
+        if let Some(stroke) = path.stroke() {
+            let sx = f64::from(transform.sx);
+            let sy = f64::from(transform.ky);
+            let width = f64::from(stroke.width().get()) * (sx * sx + sy * sy).sqrt() * MM_PER_PX;
+            let stitch = if width < self.options.satin_from_mm {
+                StitchSpec::Running(RunningParams::default())
+            } else {
+                StitchSpec::Satin(SatinParams {
+                    width: width.min(crate::validate::MAX_SATIN_WIDTH_MM),
+                    ..SatinParams::default()
+                })
+            };
+            let rgb = self.paint(stroke.paint());
+            for shape in shapes {
+                if self.outline(&shape)?.is_none() {
+                    self.skipped += 1;
+                    continue;
+                }
+                self.push(path.id(), shape, stitch, Vec::new(), rgb, false);
+            }
+        }
+        Ok(())
+    }
+    fn outline(&mut self, shape: &Shape) -> Result<Option<Vec<Vec2>>, SvgError> {
+        if crate::validate::shape(shape).is_err() {
+            return Ok(None);
+        }
+        let Some(path) = shape.to_path() else {
+            return Ok(None);
+        };
+        let mut total = 0;
+        if crate::validate::count_path(&path, &mut total).is_err() {
+            self.charge(crate::validate::MAX_FLATTENED_VERTICES)?;
+            return Ok(None);
+        }
+        self.charge(total)?;
+        let tolerance = self.options.tolerance_mm;
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return Ok(None);
+        }
+        let Some(count) = count_outline(&path, tolerance, &mut self.work)? else {
+            return Ok(None);
+        };
+        self.charge(count)?;
+        let points = shape.outline(tolerance);
+        Ok(points.filter(|p| p.len() <= MAX_SHAPE_VERTICES))
+    }
+    fn paint(&mut self, paint: &usvg::Paint) -> u32 {
+        let color = match paint {
+            usvg::Paint::Color(c) => *c,
+            usvg::Paint::LinearGradient(g) => {
+                self.simplified += 1;
+                g.stops()
+                    .first()
+                    .map_or(usvg::Color::black(), |s| s.color())
+            }
+            usvg::Paint::RadialGradient(g) => {
+                self.simplified += 1;
+                g.stops()
+                    .first()
+                    .map_or(usvg::Color::black(), |s| s.color())
+            }
+            usvg::Paint::Pattern(p) => {
+                self.simplified += 1;
+                first_pattern_color(p.root()).unwrap_or_else(usvg::Color::black)
+            }
+        };
+        let rgb =
+            (u32::from(color.red) << 16) | (u32::from(color.green) << 8) | u32::from(color.blue);
+        ricuci_threads::nearest(rgb, &self.options.palette)
+            .and_then(|(i, _)| self.options.palette.get(i).copied())
+            .unwrap_or(rgb)
+    }
+    fn push(
+        &mut self,
+        name: &str,
+        shape: Shape,
+        stitch: StitchSpec,
+        contours: Vec<Contour>,
+        rgb: u32,
+        fill: bool,
+    ) {
+        if self.objects.len() >= MAX_ELEMENTS {
+            self.extra += 1;
+            return;
+        }
+        let id = self.objects.len() as u64 + 1;
+        let object = Object {
+            id: ObjectId(id),
+            name: if name.is_empty() {
+                format!("{} {id}", if fill { "Riempimento" } else { "Linea" })
+            } else {
+                name.to_owned()
+            },
+            thread: Some(Thread::rgb(rgb)),
+            body: ObjectBody::Shape {
+                shape,
+                stitch,
+                contours,
+                knockouts: Vec::new(),
+            },
+        };
+        if crate::validate::object(&object).is_ok() {
+            self.objects.push(object);
+        } else {
+            self.skipped += 1;
+        }
+    }
+    fn finish(mut self) -> Result<SvgImport, SvgError> {
+        let mut min = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut max = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for object in &self.objects {
+            if let ObjectBody::Shape {
+                shape, contours, ..
+            } = &object.body
+            {
+                for shape in std::iter::once(shape).chain(contours.iter().map(|c| &c.shape)) {
+                    if let Some(points) = shape.outline(self.options.tolerance_mm) {
+                        for p in points {
+                            min.x = min.x.min(p.x);
+                            min.y = min.y.min(p.y);
+                            max.x = max.x.max(p.x);
+                            max.y = max.y.max(p.y);
+                        }
+                    }
+                }
+            }
+        }
+        let center = (min + max) / 2.0;
+        for object in &mut self.objects {
+            if let ObjectBody::Shape {
+                shape, contours, ..
+            } = &mut object.body
+            {
+                for shape in std::iter::once(shape).chain(contours.iter_mut().map(|c| &mut c.shape))
+                {
+                    for node in &mut shape.nodes {
+                        node.pos -= center;
+                    }
+                }
+            }
+        }
+        self.objects.retain(|object| {
+            if crate::validate::object(object).is_ok() {
+                true
+            } else {
+                self.skipped += 1;
+                false
+            }
+        });
+        if self.objects.is_empty() {
+            return Err(SvgError::Empty);
+        }
+        for (index, object) in self.objects.iter_mut().enumerate() {
+            object.id = ObjectId(index as u64 + 1);
+        }
+        if self.skipped > 0 {
+            self.warnings.push(SvgWarning::ShapeSkipped(self.skipped));
+        }
+        if self.extra > 0 {
+            self.warnings.push(SvgWarning::TooManyElements(self.extra));
+        }
+        if self.simplified > 0 {
+            self.warnings
+                .push(SvgWarning::PaintSimplified(self.simplified));
+        }
+        Ok(SvgImport {
+            objects: self.objects,
+            size_mm: (max.x - min.x, max.y - min.y),
+            warnings: self.warnings,
+        })
+    }
+}
+
+fn handle_in(node: Node) -> Vec2 {
+    match node.kind {
+        NodeKind::Curve { handle_in, .. } => handle_in,
+        _ => Vec2::ZERO,
+    }
+}
+fn set_in(node: &mut Node, incoming: Vec2) {
+    let outgoing = match node.kind {
+        NodeKind::Curve { handle_out, .. } => handle_out,
+        _ => Vec2::ZERO,
+    };
+    node.kind = NodeKind::Curve {
+        handle_in: incoming,
+        handle_out: outgoing,
+    };
+}
+fn add_curve(shape: &mut Shape, a: Vec2, b: Vec2, end: Vec2) {
+    if let Some(last) = shape.nodes.last_mut() {
+        let incoming = handle_in(*last);
+        last.kind = NodeKind::Curve {
+            handle_in: incoming,
+            handle_out: a - last.pos,
+        };
+        shape.nodes.push(Node::new(
+            end,
+            NodeKind::Curve {
+                handle_in: b - end,
+                handle_out: Vec2::ZERO,
+            },
+        ));
+    }
+}
+fn contains(points: &[Vec2], p: Vec2) -> bool {
+    let mut inside = false;
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn first_pattern_color(group: &usvg::Group) -> Option<usvg::Color> {
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(g) => {
+                if let Some(color) = first_pattern_color(g) {
+                    return Some(color);
+                }
+            }
+            usvg::Node::Path(p) => {
+                let paint = p
+                    .fill()
+                    .map(usvg::Fill::paint)
+                    .or_else(|| p.stroke().map(usvg::Stroke::paint));
+                match paint {
+                    Some(usvg::Paint::Color(c)) => return Some(*c),
+                    Some(usvg::Paint::LinearGradient(g)) => {
+                        return g.stops().first().map(|s| s.color());
+                    }
+                    Some(usvg::Paint::RadialGradient(g)) => {
+                        return g.stops().first().map(|s| s.color());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn count_outline(
+    path: &ricuci_geom::Path,
+    tolerance: f64,
+    work: &mut usize,
+) -> Result<Option<usize>, SvgError> {
+    fn near(p: Vec2, a: Vec2, b: Vec2, tolerance: f64) -> bool {
+        let d = b - a;
+        let length = d.length_squared();
+        let nearest = if length == 0.0 {
+            a
+        } else {
+            a + d * ((p - a).dot(d) / length).clamp(0.0, 1.0)
+        };
+        p.distance(nearest) <= tolerance
+    }
+    fn cubic(
+        [a, b, c, d]: [Vec2; 4],
+        tolerance: f64,
+        count: &mut usize,
+        work: &mut usize,
+        depth: u8,
+    ) -> Result<(), SvgError> {
+        *work = work.checked_sub(1).ok_or(SvgError::TooMuchWork)?;
+        if *count > MAX_SHAPE_VERTICES {
+            return Ok(());
+        }
+        if depth >= 32 || (near(b, a, d, tolerance) && near(c, a, d, tolerance)) {
+            *count += 1;
+            return Ok(());
+        }
+        let ab = a.lerp(b, 0.5);
+        let bc = b.lerp(c, 0.5);
+        let cd = c.lerp(d, 0.5);
+        let abc = ab.lerp(bc, 0.5);
+        let bcd = bc.lerp(cd, 0.5);
+        let mid = abc.lerp(bcd, 0.5);
+        cubic([a, ab, abc, mid], tolerance, count, work, depth + 1)?;
+        cubic([mid, bcd, cd, d], tolerance, count, work, depth + 1)
+    }
+    let mut count = 1;
+    let mut a = path.start;
+    for seg in &path.segs {
+        match *seg {
+            ricuci_geom::Seg::Line(_) => count += 1,
+            ricuci_geom::Seg::Cubic(b, c, d) => {
+                cubic([a, b, c, d], tolerance, &mut count, work, 0)?
+            }
+        }
+        if count > MAX_SHAPE_VERTICES {
+            return Ok(None);
+        }
+        a = seg.end();
+    }
+    if path.closed && a != path.start {
+        count += 1;
+    }
+    Ok((count <= MAX_SHAPE_VERTICES).then_some(count))
 }
