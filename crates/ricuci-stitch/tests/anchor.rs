@@ -14,7 +14,7 @@ use common::cases::{
 use ricuci_geom::{Area, FillRule, Path, Region, Seg, Vec2, ring_from_path, sin_cos_deg};
 use ricuci_stitch::{
     FillParams, Kind, REGION_WORK, StitchError, StitchPoint, fill, fill_anchored_within,
-    fill_row_anchor,
+    fill_row_anchor, fill_row_anchor_within,
 };
 
 fn v(x: f64, y: f64) -> Vec2 {
@@ -258,9 +258,24 @@ fn invalid_input_and_budget() {
         fill_anchored_within(&rect, &params, anchor, spent - 1).0,
         Err(StitchError::TooLarge)
     );
+    let (result, spent) = fill_row_anchor_within(&rect, &params, REGION_WORK);
+    assert_eq!(result, Ok(anchor));
+    assert!(spent > 0);
+    assert_eq!(
+        fill_row_anchor_within(&rect, &params, spent),
+        (Ok(anchor), spent)
+    );
+    assert_eq!(
+        fill_row_anchor_within(&rect, &params, spent - 1),
+        (Err(StitchError::TooLarge), spent - 1)
+    );
     let open = Region::new(Path::polyline(&[v(0.0, 0.0), v(5.0, 0.0), v(5.0, 5.0)]));
     assert_eq!(
         fill_row_anchor(&open, &params),
         Err(StitchError::OpenRegion)
+    );
+    assert_eq!(
+        fill_row_anchor_within(&open, &params, REGION_WORK),
+        (Err(StitchError::OpenRegion), 0)
     );
 }
