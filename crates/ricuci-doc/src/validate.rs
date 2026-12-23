@@ -448,6 +448,28 @@ pub fn settings(s: &DocSettings) -> Result<(), CommandError> {
     within("overlap_mm", s.overlap_mm, 0.0, DocSettings::MAX_OVERLAP_MM)
 }
 
+/// Production data: texts within their limits (ADR 0023, point 6).
+///
+/// # Errors
+///
+/// [`CommandError::InvalidParameter`] naming the field that is too long.
+pub fn production(p: &crate::production::Production) -> Result<(), CommandError> {
+    use crate::production::{MAX_FIELD_BYTES, MAX_NOTES_BYTES};
+    for (name, text) in [
+        ("stabilizer", &p.stabilizer),
+        ("needle", &p.needle),
+        ("bobbin", &p.bobbin),
+    ] {
+        if text.len() > MAX_FIELD_BYTES {
+            return Err(CommandError::InvalidParameter(name));
+        }
+    }
+    if p.notes.len() > MAX_NOTES_BYTES {
+        return Err(CommandError::InvalidParameter("notes"));
+    }
+    Ok(())
+}
+
 fn info(i: &DesignInfo) -> Result<(), CommandError> {
     optional_text(i.name.as_ref())?;
     optional_text(i.category.as_ref())?;
@@ -498,6 +520,7 @@ pub fn document(doc: &Document) -> Result<(), CommandError> {
         2.0 * MAX_COORDINATE_MM,
     )?;
     optional_text(doc.hoop.name.as_ref())?;
+    production(&doc.production)?;
     settings(&doc.settings)?;
     info(&doc.info)
 }

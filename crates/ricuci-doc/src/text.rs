@@ -205,12 +205,12 @@ fn inside(p: Vec2, ring: &[Vec2]) -> bool {
 
 /// One letter of a text in the design.
 #[derive(Clone, Debug)]
-struct Letter {
+pub(crate) struct Letter {
     /// The closed outlines, with their curves.
     paths: Vec<Path>,
     /// The same outlines, flattened.
     rings: Vec<Ring>,
-    bounds: Bounds,
+    pub(crate) bounds: Bounds,
     /// Rotation in the layout frame, degrees.
     angle_deg: f64,
 }
@@ -218,7 +218,7 @@ struct Letter {
 /// The letters of a text in the design (module contract).
 #[derive(Clone, Debug)]
 pub(crate) struct Outline {
-    letters: Vec<Letter>,
+    pub(crate) letters: Vec<Letter>,
     /// Box of every letter; `None` without letters.
     pub(crate) bounds: Option<Bounds>,
     /// Characters the font does not have, in order.

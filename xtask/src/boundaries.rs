@@ -14,12 +14,13 @@ use std::path::Path;
 use cargo_metadata::{CargoOpt, DependencyKind, MetadataCommand};
 
 /// The crates without UI and without platform I/O.
-pub const CORE: [&str; 5] = [
+pub const CORE: [&str; 6] = [
     "ricuci-geom",
     "ricuci-stitch",
     "ricuci-text",
     "ricuci-formats",
     "ricuci-doc",
+    "ricuci-print",
 ];
 
 /// Name prefixes of the UI crates a core crate must not reach.

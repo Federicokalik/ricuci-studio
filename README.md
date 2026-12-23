@@ -5,10 +5,11 @@ disegno vettoriale, lettering, generazione dei punti, tutte le marche. Nasce da
 [Ricuci](https://ricuci.app), il convertitore universale. Rust, desktop e web
 dallo stesso codice.
 
-> **Stato:** P7 «Lettering e appliqué» completata il 2026-12-22: testo
-> dritto, ad arco e monogrammi con cornice, sei caratteri inclusi più
-> Google Fonts, Fontsource e font dal computer, appliqué guidato con le soste
-> della macchina, sul desktop e nel browser. Prossima fase: P8, produzione
+> **Stato:** P8 «Produzione» completata il 2026-12-23: divisione su più
+> telai con segni di allineamento, simulazione sui tessuti e scheda di lavoro
+> A4, stampa di posizionamento 1:1 in PDF, invio su chiavetta o cartella con
+> il controllo di compatibilità per marca, coda di produzione. Restano da fare
+> le prove fisiche (carta, chiavetta, download). Prossima fase: P9, gestione
 > (vedi [ROADMAP](docs/ROADMAP.md)).
 
 ## Come funziona, in breve

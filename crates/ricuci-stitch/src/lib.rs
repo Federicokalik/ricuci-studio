@@ -424,10 +424,55 @@ pub fn fill_within(
 ) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
     match check_fill(region, params) {
         Ok(()) => counted(units, |budget| {
-            fill::generate_within(region, params, budget)
+            fill::generate_within(region, params, None, budget)
         }),
         Err(error) => (Err(error), 0),
     }
+}
+
+/// A point of the row grid of [`fill`] on `region`: the row through it is a
+/// row of the fill, and its penetrations are on the fill's pattern (ADR 0022,
+/// point 4). With it, [`fill_anchored_within`] on `region` gives the stitches
+/// of [`fill`]; on a piece of `region`, the rows of the whole.
+///
+/// # Errors
+///
+/// As [`fill`].
+pub fn fill_row_anchor(region: &Region, params: &FillParams) -> Result<Vec2, StitchError> {
+    fill_row_anchor_within(region, params, REGION_WORK).0
+}
+
+/// As [`fill_row_anchor`], within `units` of work, with the units it took:
+/// see [`applique_within`].
+pub fn fill_row_anchor_within(
+    region: &Region,
+    params: &FillParams,
+    units: u64,
+) -> (Result<Vec2, StitchError>, u64) {
+    match check_fill(region, params) {
+        Ok(()) => metered(units, |budget| fill::anchor(region, params, budget)),
+        Err(error) => (Err(error), 0),
+    }
+}
+
+/// As [`fill_within`], with the rows and their penetrations on the grid
+/// through `anchor` instead of the grid of `region` itself: the pieces of a
+/// cut fill keep the rows of the whole (ADR 0022, point 4).
+pub fn fill_anchored_within(
+    region: &Region,
+    params: &FillParams,
+    anchor: Vec2,
+    units: u64,
+) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
+    if let Err(error) = check_fill(region, params) {
+        return (Err(error), 0);
+    }
+    if !anchor.is_finite() {
+        return (Err(StitchError::NonFinite), 0);
+    }
+    counted(units, |budget| {
+        fill::generate_within(region, params, Some(anchor), budget)
+    })
 }
 
 /// Runs `generate` on a budget of `units`, up to [`REGION_WORK`].
@@ -435,9 +480,18 @@ fn counted(
     units: u64,
     generate: impl FnOnce(&mut zones::Budget) -> Result<Vec<StitchPoint>, StitchError>,
 ) -> (Result<Vec<StitchPoint>, StitchError>, u64) {
+    metered(units, |budget| generate(budget).and_then(check_result))
+}
+
+/// Runs `task` on a budget of `units`, up to [`REGION_WORK`], and returns the
+/// units it took.
+fn metered<T>(
+    units: u64,
+    task: impl FnOnce(&mut zones::Budget) -> Result<T, StitchError>,
+) -> (Result<T, StitchError>, u64) {
     let units = units.min(REGION_WORK) as usize;
     let mut budget = zones::Budget::new(units);
-    let result = generate(&mut budget).and_then(check_result);
+    let result = task(&mut budget);
     (result, (units - budget.left()) as u64)
 }
 

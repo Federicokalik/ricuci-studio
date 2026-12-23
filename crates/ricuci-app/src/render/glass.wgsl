@@ -12,7 +12,9 @@
 //   its rounded corners, written into the main target.
 //
 // The uniforms are the Rust `GlassUniforms` in `render/glass.rs`:
-//   a, b, c, d, e, f, g, h: eight vec4<f32> values.
+//   a, b, c, d, e, f, g, h, i: nine vec4<f32> values; `h.x` is the fabric id
+//   (`0` none) and `i.rgb` its mean colour. The weave functions come from
+//   `fabric.wgsl`, prepended to this source.
 
 struct GlassUniforms {
     a: vec4<f32>,
@@ -23,6 +25,7 @@ struct GlassUniforms {
     f: vec4<f32>,
     g: vec4<f32>,
     h: vec4<f32>,
+    i: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: GlassUniforms;
@@ -50,33 +53,15 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> FullscreenOut {
     return out;
 }
 
-// Coverage of the grid on one axis, as `(fine, coarse)`.
-fn grid_axis(coord_mm: f32, scale: f32, fine_visible: bool, feather_pt: f32) -> vec2<f32> {
-    let step_mm: f32 = 2.5;
-    let index = i32(round(coord_mm / step_mm));
-    let dist_pt = abs(coord_mm - f32(index) * step_mm) * scale;
-    let half_w: f32 = 0.5;
-    let cov = 1.0 - smoothstep(
-        half_w - 0.5 * feather_pt,
-        half_w + 0.5 * feather_pt,
-        dist_pt
-    );
-    if (index % 4) == 0 {
-        return vec2<f32>(0.0, cov);
-    }
-    if fine_visible {
-        return vec2<f32>(cov, 0.0);
-    }
-    return vec2<f32>(0.0, 0.0);
-}
-
-// The canvas background: stage, hoop field and grid, with the canvas camera.
+// The canvas background: stage, hoop field, fabric and grid, with the canvas
+// camera.
 @fragment
 fn fs_background(in: FullscreenOut) -> @location(0) vec4<f32> {
     // a: (screen_w_pt, screen_h_pt, canvas_min_x_pt, canvas_min_y_pt)
     // b: (canvas_w_pt, canvas_h_pt, camera_center_x_mm, camera_center_y_mm)
     // c: (points_per_mm, hoop_w_mm, hoop_h_mm, feather_pt_half_res)
     // d: stage, e: field, f: fine line, g: coarse line (sRGB normalised).
+    // h: (fabric_id, 0, 0, 0), i: mean colour of the fabric.
     let screen_pt = in.uv * u.a.xy;
     let canvas_min = u.a.zw;
     let canvas_size = u.b.xy;
@@ -92,20 +77,26 @@ fn fs_background(in: FullscreenOut) -> @location(0) vec4<f32> {
         cam.x + (local.x - 0.5 * canvas_size.x) / scale,
         cam.y - (local.y - 0.5 * canvas_size.y) / scale
     );
-    let in_field = in_canvas
+    let fabric_on = u.h.x > 0.5;
+    let in_hoop = in_canvas
         && abs(model.x) <= half_hoop.x
         && abs(model.y) <= half_hoop.y;
+    let in_field = select(in_canvas, in_hoop, fabric_on);
 
     var color = u.d.rgb;
     if in_field {
         var base = u.e.rgb;
-        let fine_visible = 2.5 * scale >= 6.0;
-        let gx = grid_axis(model.x, scale, fine_visible, feather);
-        let gy = grid_axis(model.y, scale, fine_visible, feather);
+        if fabric_on {
+            base = fabric_weave(u.h.x, model, scale, feather, u.i.rgb);
+        }
+        let fine_visible = select(0.0, 1.0, 2.5 * scale >= 6.0);
+        let gx = fabric_grid_axis(model.x, scale, fine_visible, feather);
+        let gy = fabric_grid_axis(model.y, scale, fine_visible, feather);
         let fine_cov = max(gx.x, gy.x);
         let coarse_cov = max(gx.y, gy.y);
-        base = mix(base, u.f.rgb, u.f.a * fine_cov);
-        base = mix(base, u.g.rgb, u.g.a * coarse_cov);
+        let gain = select(1.0, 0.62, fabric_on);
+        base = mix(base, u.f.rgb, clamp(u.f.a * gain * fine_cov, 0.0, 1.0));
+        base = mix(base, u.g.rgb, clamp(u.g.a * gain * coarse_cov, 0.0, 1.0));
         color = base;
     }
     return vec4<f32>(color, 1.0);

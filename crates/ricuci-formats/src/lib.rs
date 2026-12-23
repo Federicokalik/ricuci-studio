@@ -40,6 +40,10 @@ mod transforms;
 pub mod geometry;
 pub mod hoops;
 
+// P8 (ADR 0023): machine presets per brand and the compatibility check.
+pub mod compat;
+pub mod machines;
+
 // One module per format family (slices B1, B2, B3 and V).
 mod dst;
 mod exp;

@@ -22,6 +22,7 @@ use crate::object::{
     BlockPoint, Contour, FontRef, Node, Object, ObjectBody, ObjectId, Shape, StitchSpec, TextSpec,
     TextStitch,
 };
+use crate::production::Production;
 use crate::transform::TransformOp;
 use std::collections::{HashMap, HashSet};
 
@@ -108,6 +109,12 @@ pub enum Command {
         /// The new settings.
         settings: DocSettings,
     },
+    /// Changes the production data: fabric and work sheet fields
+    /// (ADR 0023, point 6).
+    SetProduction {
+        /// The new data.
+        production: Production,
+    },
     /// Replaces the records of a stitch block (a trim added by the check).
     SetBlockPoints {
         /// A stitch block object.
@@ -183,6 +190,8 @@ pub enum CommandKind {
     Subtract,
     /// Document settings.
     Settings,
+    /// Fabric and work sheet fields.
+    Production,
     /// One correction of the check.
     Fix,
     /// Every correction of the check («Correggi tutto»).
@@ -215,6 +224,7 @@ impl Command {
             Self::SetContours { .. } => CommandKind::Contours,
             Self::SetKnockouts { .. } => CommandKind::Holes,
             Self::SetSettings { .. } => CommandKind::Settings,
+            Self::SetProduction { .. } => CommandKind::Production,
             Self::SetBlockPoints { .. } => CommandKind::Fix,
             Self::SetText { .. } => CommandKind::Text,
             Self::ReplaceObjects { .. } | Self::SetNextId(_) => CommandKind::Edit,
@@ -249,6 +259,7 @@ impl Command {
                 points.len().saturating_mul(size_of::<BlockPoint>())
             }
             Self::SetText { spec, .. } => spec.text.len().saturating_add(font_bytes(&spec.font)),
+            Self::SetProduction { production } => production.text_bytes(),
             Self::SetSettings { .. } | Self::SetNextId(_) => 0,
             Self::Batch(commands) => commands
                 .iter()
@@ -562,6 +573,11 @@ impl Command {
                 crate::validate::settings(settings)?;
                 let old = std::mem::replace(&mut doc.settings, *settings);
                 Ok(Self::SetSettings { settings: old })
+            }
+            Self::SetProduction { production } => {
+                crate::validate::production(production)?;
+                let old = std::mem::replace(&mut doc.production, production.clone());
+                Ok(Self::SetProduction { production: old })
             }
             Self::SetBlockPoints { id, points } => {
                 let positions = indices(doc, &[*id])?;

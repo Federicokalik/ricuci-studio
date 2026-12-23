@@ -515,7 +515,10 @@ fn written_ids(command: &Command, out: &mut Vec<ObjectId>) {
             out.extend(objects.iter().map(|o| o.id));
         }
         Command::Reorder { order } => out.extend(order),
-        Command::SetHoop { .. } | Command::SetSettings { .. } | Command::SetNextId(_) => {}
+        Command::SetHoop { .. }
+        | Command::SetSettings { .. }
+        | Command::SetProduction { .. }
+        | Command::SetNextId(_) => {}
     }
 }
 

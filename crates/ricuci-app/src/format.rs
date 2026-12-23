@@ -149,3 +149,74 @@ mod tests {
         assert_eq!(percent(64.0 * 100.0), "6400");
     }
 }
+
+/// The local calendar day and time, for what the interface shows (dates and
+/// times are stored in UTC; AGENTS.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalNow {
+    /// Year.
+    pub year: i32,
+    /// Month, 1–12.
+    pub month: u32,
+    /// Day of the month, 1–31.
+    pub day: u32,
+    /// Hour, 0–23.
+    pub hour: u32,
+    /// Minute, 0–59.
+    pub minute: u32,
+}
+
+impl LocalNow {
+    /// The day as the interface writes it, `GG/MM/AAAA`.
+    #[must_use]
+    pub fn day_text(self) -> String {
+        format!("{:02}/{:02}/{:04}", self.day, self.month, self.year)
+    }
+}
+
+/// Now, in the local time zone: the browser's `Date`, or the system time
+/// zone on the desktop (with its daylight saving time), without starting any
+/// process.
+#[must_use]
+pub fn local_now() -> LocalNow {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new_0();
+        LocalNow {
+            year: i32::try_from(date.get_full_year()).unwrap_or(1970),
+            month: date.get_month().saturating_add(1),
+            day: date.get_date(),
+            hour: date.get_hours(),
+            minute: date.get_minutes(),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now = jiff::ZonedDateTime::now();
+        let part = |value: i8| u32::try_from(value).unwrap_or(0);
+        LocalNow {
+            year: i32::from(now.year()),
+            month: part(now.month()),
+            day: part(now.day()),
+            hour: part(now.hour()),
+            minute: part(now.minute()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+
+    #[test]
+    fn local_now_is_a_real_day_and_time() {
+        let now = local_now();
+        assert!((2024..=2200).contains(&now.year));
+        assert!((1..=12).contains(&now.month));
+        assert!((1..=31).contains(&now.day));
+        assert!(now.hour < 24 && now.minute < 60);
+        let text = now.day_text();
+        assert_eq!(text.len(), 10);
+        assert_eq!(&text[2..3], "/");
+    }
+}

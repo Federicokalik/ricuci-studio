@@ -5,6 +5,7 @@
 
 use crate::machine::DesignInfo;
 use crate::object::{Object, ObjectBody, ObjectId};
+use crate::production::Production;
 
 /// Most objects in a document.
 pub const MAX_OBJECTS: usize = 10_000;
@@ -132,6 +133,8 @@ pub struct Document {
     pub info: DesignInfo,
     /// Settings.
     pub settings: DocSettings,
+    /// Fabric and work sheet fields (ADR 0023, point 6).
+    pub production: Production,
     /// The id of the next new object. Only [`crate::Command`]s change it.
     pub next_id: u64,
 }

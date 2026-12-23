@@ -70,6 +70,8 @@ impl StartOptions {
     ///   follows it when that argument does not start with `--`;
     /// - `--glass` measures with the floating glass panels;
     /// - `--density` measures with the density map on;
+    /// - `--fabric <key>` measures with that fabric under the synthetic
+    ///   design (`cotton`, `linen`, `denim`, `fleece`, `felt`, `terry`);
     /// - the first free argument is the file to open.
     #[must_use]
     ///
@@ -85,6 +87,7 @@ impl StartOptions {
         let mut options = Self::default();
         let mut glass = false;
         let mut density = false;
+        let mut fabric = None;
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
@@ -93,6 +96,16 @@ impl StartOptions {
                 Some("--dev") => options.dev = true,
                 Some("--glass") => glass = true,
                 Some("--density") => density = true,
+                Some("--fabric") => {
+                    // The key always follows the flag; an unknown one is
+                    // ignored, never taken for the file to open.
+                    if let Some(next) = args.get(i + 1)
+                        && !is_flag(next)
+                    {
+                        fabric = next.to_str().and_then(ricuci_doc::Fabric::from_key);
+                        i += 1;
+                    }
+                }
                 Some("--bench") => {
                     options.bench = Some(BenchOptions::default());
                     if let Some(next) = args.get(i + 1)
@@ -114,6 +127,7 @@ impl StartOptions {
         if let Some(bench) = options.bench.as_mut() {
             bench.glass = glass;
             bench.density = density;
+            bench.fabric = fabric;
         }
         options
     }
@@ -129,6 +143,7 @@ impl StartOptions {
             bench: query.bench.then(|| BenchOptions {
                 glass: query.glass,
                 density: query.density,
+                fabric: query.fabric,
                 ..BenchOptions::default()
             }),
             open_path: None,
@@ -149,6 +164,8 @@ pub struct QueryOptions {
     pub density: bool,
     /// Use only the WebGL backend (`?gl`).
     pub gl: bool,
+    /// Measure with a fabric (`?fabric=denim`).
+    pub fabric: Option<ricuci_doc::Fabric>,
 }
 
 /// Parses a browser query string such as `?dev&bench&gl`.
@@ -163,7 +180,11 @@ pub fn parse_query(search: &str) -> QueryOptions {
             "glass" => query.glass = true,
             "density" => query.density = true,
             "gl" => query.gl = true,
-            _ => {}
+            other => {
+                if let Some(key) = other.strip_prefix("fabric=") {
+                    query.fabric = ricuci_doc::Fabric::from_key(key);
+                }
+            }
         }
     }
     query
@@ -283,6 +304,18 @@ pub struct RicuciApp {
     pub(crate) page: Page,
     /// The fonts of the libraries and of the computer (ADR 0021).
     pub fonts_online: FontsOnline,
+    /// The user's machines (ADR 0023, point 2), loaded on first use.
+    pub machines: crate::machines::MachineStore,
+    /// The production queue (ADR 0023, point 8), loaded on first use.
+    pub queue: crate::queue::QueueStore,
+    /// Sends to a USB key or a folder, off the interface thread.
+    pub sender: crate::send::Sender,
+    /// The division chosen on «Dividi su più telai» (ADR 0022): «Invia» and
+    /// the work sheet use its parts; `None` sends the design whole.
+    pub split: Option<ricuci_doc::split::SplitOptions>,
+    /// The folder the last folder dialog gave, for the page that asked
+    /// ([`Self::pick_folder`]); the page takes it.
+    pub picked_folder: Option<PathBuf>,
 }
 
 impl RicuciApp {
@@ -325,7 +358,8 @@ impl RicuciApp {
                 let design = bench_design::synthetic(bench.stitches);
                 ricuci_doc::Document::from_machine(&design, document::block_name)
                     .ok()
-                    .map(|doc| {
+                    .map(|mut doc| {
+                        doc.production.fabric = bench.fabric;
                         Editor::from_document(
                             doc,
                             tr_args("dev.synthetic_name", &[("count", &count)]),
@@ -373,6 +407,11 @@ impl RicuciApp {
             message: None,
             page: Page::Editor,
             fonts_online: FontsOnline::new(),
+            machines: crate::machines::MachineStore::default(),
+            queue: crate::queue::QueueStore::default(),
+            sender: crate::send::Sender::new(),
+            split: None,
+            picked_folder: None,
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = options.open_path {
@@ -627,6 +666,24 @@ impl RicuciApp {
         self.files.save_svg(ctx, file_name, bytes);
     }
 
+    /// Saves a PDF sheet with the dialog (desktop) or as a download
+    /// (browser): «Esporta PDF» of the P8 pages.
+    pub fn save_pdf(&self, ctx: &egui::Context, file_name: String, bytes: Vec<u8>) {
+        self.files.save_pdf(ctx, file_name, bytes);
+    }
+
+    /// Opens the folder dialog (desktop); the choice lands in
+    /// [`Self::picked_folder`].
+    pub fn pick_folder(&mut self, ctx: &egui::Context) {
+        self.files.pick_folder(ctx);
+    }
+
+    /// Shows `text` at the bottom of the window, as an error when `error`
+    /// (pages of the P8: sent files, PDF to print).
+    pub fn show_notice(&mut self, text: String, error: bool) {
+        self.message = Some(MessageState::new(text, error, Vec::new()));
+    }
+
     fn show_save_native_failed(&mut self, reason: &str) {
         let text = tr_args("message.save_native_failed", &[("reason", reason)]);
         self.message = Some(MessageState::new(text, true, Vec::new()));
@@ -789,6 +846,14 @@ impl RicuciApp {
             }
             Page::Lettering => pages::lettering::show(ui, self, &palette),
             Page::Applique => pages::applique::show(ui, self, &palette),
+            Page::MultiHoop => pages::multi_hoop::show(ui, self, &palette),
+            Page::Production => pages::production::show(ui, self, &palette),
+            Page::Send => pages::send::show(ui, self, &palette),
+            Page::Queue => pages::queue::show(ui, self, &palette),
+            Page::Print => pages::print::show(ui, self, &palette),
+        }
+        if let Some(page) = self.editor.take_page_request() {
+            self.page = page;
         }
         let entries = palette::entries(self);
         if let Some(action) = palette::show(&ctx, &mut self.palette, &entries) {
@@ -817,6 +882,7 @@ impl RicuciApp {
             free: self.free_area,
             density: self.density_map,
             show_issues,
+            fabric: self.editor.document().production.fabric,
         };
         let output = canvas::show(ui, &mut self.canvas, &mut self.editor, &scene);
         if self.editor.take_open_text().is_some() {
@@ -1112,6 +1178,7 @@ impl RicuciApp {
                         self.resolve_pending(pending, ctx);
                     }
                 }
+                FileEvent::FolderPicked(path) => self.picked_folder = Some(path),
                 FileEvent::Cancelled => {
                     self.open_expected = false;
                     self.save_then = None;
@@ -1131,7 +1198,7 @@ impl RicuciApp {
                         let reason = file_error_text(error);
                         self.show_save_native_failed(reason);
                     }
-                    FileFailure::SaveCut { error } => {
+                    FileFailure::SaveCut { error } | FileFailure::SavePdf { error } => {
                         self.show_save_native_failed(file_error_text(error));
                     }
                 },
@@ -1348,6 +1415,49 @@ impl RicuciApp {
             let is_light = ctx.theme() == egui::Theme::Light;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
+                // «Invia» and the chip of the current machine (P8, mockup
+                // `Main.dc.html`): both open «Invia alla macchina».
+                let send = ui
+                    .add_enabled(
+                        has_objects,
+                        egui::Button::new(RichText::new(tr("header.send")).color(Color32::WHITE))
+                            .fill(p.acc)
+                            .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .accessible_name(tr("header.send"));
+                let send = if has_objects {
+                    send.on_hover_text(tr("header.send_hint"))
+                } else {
+                    send.on_disabled_hover_text(tr("command.reason_empty_design"))
+                };
+                if send.clicked() {
+                    chosen_action = Some(Action::OpenSend);
+                }
+                if let Some(machine) = self.machines.current() {
+                    let hoop = machine
+                        .hoops
+                        .first()
+                        .map(|h| {
+                            format!(
+                                "  {}\u{d7}{}",
+                                format::length(h.width_mm),
+                                format::length(h.height_mm)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let brand = ricuci_formats::machines::preset(&machine.preset)
+                        .map_or("", |preset| preset.brand);
+                    let label = format!("{brand} \u{b7} {}{hoop}", machine.name);
+                    if ui
+                        .add_enabled(has_objects, theme::small_button(&label))
+                        .accessible_name(tr("header.machine"))
+                        .on_hover_text(tr("header.machine"))
+                        .clicked()
+                    {
+                        chosen_action = Some(Action::OpenSend);
+                    }
+                }
+                ui.add_space(6.0);
                 if icons::icon_button(
                     ui,
                     p,
@@ -1515,6 +1625,14 @@ impl RicuciApp {
                     .font(mono.clone())
                     .color(p.ink2),
             );
+            // The fabric of the simulation (P8, mockup `Main.dc.html`).
+            if let Some(fabric) = self.editor.document().production.fabric {
+                let text = tr_args(
+                    "status.fabric",
+                    &[("fabric", crate::panels::properties::fabric_name(fabric))],
+                );
+                ui.label(RichText::new(text).font(mono.clone()).color(p.ink2));
+            }
             if !self.editor.document().objects.is_empty() {
                 let stats = self.editor.mesh().stats;
                 let stitches = format::counted(stats.stitches, format::Counted::Stitches);
@@ -1648,6 +1766,12 @@ impl RicuciApp {
             }
             if consume_plain(i, Key::P) {
                 actions_to_run.push(Action::OpenApplique);
+            }
+            if consume_plain(i, Key::G) {
+                actions_to_run.push(Action::OpenMultiHoop);
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Enter) {
+                actions_to_run.push(Action::OpenSend);
             }
             for (key, view) in [
                 (Key::Num1, ViewMode::Realistic),
@@ -2003,6 +2127,19 @@ mod tests {
         let flag_after_bench = StartOptions::from_args(["--bench", "--dev"]);
         assert!(flag_after_bench.dev);
         assert_eq!(flag_after_bench.open_path, None);
+
+        let fabric = StartOptions::from_args(["--bench", "--fabric", "denim"]);
+        assert_eq!(
+            fabric.bench.and_then(|b| b.fabric),
+            Some(ricuci_doc::Fabric::Denim)
+        );
+        let unknown = StartOptions::from_args(["--bench", "--fabric", "silk", "a.pes"]);
+        assert_eq!(unknown.bench.and_then(|b| b.fabric), None);
+        assert_eq!(unknown.open_path, Some(PathBuf::from("a.pes")));
+        assert_eq!(
+            parse_query("?bench&fabric=felt").fabric,
+            Some(ricuci_doc::Fabric::Felt)
+        );
     }
 
     #[test]
@@ -2016,6 +2153,7 @@ mod tests {
                 glass: true,
                 density: true,
                 gl: true,
+                fabric: None,
             }
         );
         assert_eq!(
@@ -2026,6 +2164,7 @@ mod tests {
                 glass: false,
                 density: false,
                 gl: false,
+                fabric: None,
             }
         );
         assert_eq!(
@@ -2036,6 +2175,7 @@ mod tests {
                 glass: false,
                 density: false,
                 gl: true,
+                fabric: None,
             }
         );
     }

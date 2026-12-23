@@ -42,3 +42,6 @@ Un ADR proposto e rifiutato diventa `Rifiutato`, con il motivo.
 | [0019](0019-testo-ricamabile.md) | Testo ricamabile | Accettato |
 | [0020](0020-applique-guidato.md) | Appliqué guidato | Accettato |
 | [0021](0021-rete-e-librerie-di-font.md) | Rete e librerie di font | Accettato |
+| [0022](0022-divisione-su-piu-telai.md) | Divisione su più telai | Accettato |
+| [0023](0023-macchine-invio-coda.md) | Macchine, compatibilità, simulazione, invio e coda | Accettato |
+| [0024](0024-schede-e-stampa-pdf.md) | Schede e stampa 1:1 in PDF | Accettato |

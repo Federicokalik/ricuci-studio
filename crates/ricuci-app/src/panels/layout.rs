@@ -106,12 +106,12 @@ pub fn tool_bar_height(mode: Mode, tool: Tool, shape_kind: ShapeKind) -> f32 {
         }
         _ => {}
     }
-    // The links to the pages (P7): Testo, Appliqué.
+    // The links to the pages (P7, P8): Testo, Appliqué, Più telai.
     height + OPTION_GAP + PAGE_LINKS.len() as f32 * button_h + TOOL_GAP
 }
 
 /// The pages the tool bar links to, in order (mockup `Main.dc.html`).
-pub const PAGE_LINKS: [Page; 2] = [Page::Lettering, Page::Applique];
+pub const PAGE_LINKS: [Page; 3] = [Page::Lettering, Page::Applique, Page::MultiHoop];
 
 /// Visible name of a page link.
 #[must_use]
@@ -120,6 +120,11 @@ pub fn page_link_name(page: Page) -> &'static str {
         Page::Editor => tr("page.editor"),
         Page::Lettering => tr("link.text"),
         Page::Applique => tr("link.applique"),
+        Page::MultiHoop => tr("link.multi_hoop"),
+        Page::Production => tr("page.production"),
+        Page::Send => tr("page.send"),
+        Page::Queue => tr("page.queue"),
+        Page::Print => tr("page.print"),
     }
 }
 
@@ -130,6 +135,11 @@ pub fn page_link_tooltip(page: Page) -> String {
         Page::Editor => tr("page.editor").to_owned(),
         Page::Lettering => tr_args("link.text_tooltip", &[("key", "T")]),
         Page::Applique => tr_args("link.applique_tooltip", &[("key", "P")]),
+        Page::MultiHoop => tr_args("link.multi_hoop_tooltip", &[("key", "G")]),
+        Page::Production => tr("page.production").to_owned(),
+        Page::Send => tr("page.send").to_owned(),
+        Page::Queue => tr("page.queue").to_owned(),
+        Page::Print => tr("page.print").to_owned(),
     }
 }
 
@@ -137,6 +147,9 @@ fn page_icon(page: Page) -> &'static data::Icon {
     match page {
         Page::Editor | Page::Lettering => &data::LINK_TEXT,
         Page::Applique => &data::LINK_APPLIQUE,
+        Page::MultiHoop => &data::LINK_MULTI_HOOP,
+        // No bar link: the header, the check card and the palette open them.
+        Page::Production | Page::Send | Page::Queue | Page::Print => &data::LINK_TEXT,
     }
 }
 

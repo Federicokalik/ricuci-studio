@@ -47,6 +47,17 @@ const FONT_FILES: [(&str, &[u8]); 5] = [
     ),
 ];
 
+/// The fonts of the PDF sheets (ADR 0024, point 2): the regular cuts, whose
+/// widths the layouts of `ricuci-print` measure with.
+#[must_use]
+pub fn sheet_fonts() -> ricuci_print::SheetFonts<'static> {
+    ricuci_print::SheetFonts {
+        body: FONT_FILES[0].1,
+        title: ricuci_text::BuiltinFont::InstrumentSerif.bytes(),
+        mono: ricuci_text::BuiltinFont::IbmPlexMono.bytes(),
+    }
+}
+
 /// Font definitions with only the shipped fonts.
 ///
 /// Each family falls back to the other shipped fonts for missing glyphs.
@@ -103,4 +114,32 @@ pub fn sans_medium(size: f32) -> FontId {
 #[must_use]
 pub fn mono_medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MONO_MEDIUM.into()))
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use super::*;
+
+    #[test]
+    fn the_sheet_fonts_are_the_regular_cuts() {
+        let fonts = sheet_fonts();
+        assert_eq!(FONT_FILES[0].0, SANS_REGULAR_DATA);
+        assert_eq!(fonts.body, FONT_FILES[0].1);
+        assert_eq!(fonts.mono, FONT_FILES[3].1);
+        let sheet = ricuci_print::Sheet {
+            title: "Prova è".into(),
+            pages: vec![ricuci_print::SheetPage {
+                size_mm: [210.0, 297.0],
+                items: vec![ricuci_print::Item::Text {
+                    at: [20.0, 20.0],
+                    size_pt: 12.0,
+                    font: ricuci_print::FontRole::Body,
+                    rgb: 0,
+                    align: ricuci_print::Align::Left,
+                    text: "Scheda è à ×".into(),
+                }],
+            }],
+        };
+        assert!(ricuci_print::to_pdf(&sheet, &fonts).is_ok());
+    }
 }

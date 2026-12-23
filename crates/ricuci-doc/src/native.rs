@@ -127,6 +127,7 @@ use crate::object::{
     BlockKind, BlockPoint, Contour, ContourRole, FontRef, Node, NodeKind, Object, ObjectBody,
     ObjectId, Placement, Shape, StitchSpec, TextObject, TextSpec, TextStitch,
 };
+use crate::production::{Fabric, Production};
 use ricuci_stitch::{
     AppliqueBorder, AppliqueMethod, AppliqueParams, FillParams, RunningParams, SatinFillParams,
     SatinParams, Vec2,
@@ -155,6 +156,55 @@ struct DocumentFile {
     info: InfoFile,
     settings: SettingsFile,
     next_id: u64,
+    /// P8 (ADR 0023, point 6): absent when empty, so older files and the
+    /// files of designs without production data keep their bytes.
+    #[serde(default, skip_serializing_if = "ProductionFile::is_empty")]
+    production: ProductionFile,
+}
+/// Production data. A fabric key this version does not know reads as none.
+#[derive(Serialize, Deserialize, Default)]
+struct ProductionFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fabric: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    stabilizer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    needle: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    bobbin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    notes: String,
+}
+impl ProductionFile {
+    fn is_empty(&self) -> bool {
+        self.fabric.is_none()
+            && self.stabilizer.is_empty()
+            && self.needle.is_empty()
+            && self.bobbin.is_empty()
+            && self.notes.is_empty()
+    }
+}
+impl From<&Production> for ProductionFile {
+    fn from(p: &Production) -> Self {
+        Self {
+            fabric: p.fabric.map(|f| f.key().to_owned()),
+            stabilizer: p.stabilizer.clone(),
+            needle: p.needle.clone(),
+            bobbin: p.bobbin.clone(),
+            notes: p.notes.clone(),
+        }
+    }
+}
+impl From<ProductionFile> for Production {
+    fn from(p: ProductionFile) -> Self {
+        Self {
+            fabric: p.fabric.as_deref().and_then(Fabric::from_key),
+            stabilizer: p.stabilizer,
+            needle: p.needle,
+            bobbin: p.bobbin,
+            notes: p.notes,
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct ObjectFile {
@@ -615,6 +665,7 @@ impl From<&Document> for DocumentFile {
             info: d.info.clone().into(),
             settings: d.settings.into(),
             next_id: d.next_id,
+            production: (&d.production).into(),
         }
     }
 }
@@ -626,6 +677,7 @@ impl From<DocumentFile> for Document {
             info: d.info.into(),
             settings: d.settings.into(),
             next_id: d.next_id,
+            production: d.production.into(),
         }
     }
 }
