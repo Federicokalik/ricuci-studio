@@ -11,13 +11,19 @@
 //!   to a path; they live in the data folder (`versioni/<id>/`, desktop) or
 //!   in IndexedDB (browser), never beside the user's file;
 //! - after every new version [`ricuci_doc::versions::retain`] decides what
-//!   stays; named versions always stay;
+//!   stays; named versions always stay, up to [`versions::MAX_VERSIONS`] named
+//!   versions and [`versions::MAX_VERSION_BYTES`] of named snapshots per
+//!   document: past that [`VersionStoreError::NamedLimit`] asks to take a
+//!   name away first;
 //! - [`VersionStore::session`] keeps everything in memory: interface tests
 //!   and a system without a data folder;
 //! - untrusted input: the document id is checked before it becomes a path,
 //!   `index.json` has limits and what does not read stays in the file, a
 //!   broken index is put aside (`index.json.bad`, never overwritten), and one
 //!   missing or altered version only makes that version [`Corrupt`];
+//! - in the browser the index is read on first use and the snapshots are read
+//!   one at a time when needed (`load` answers [`VersionStoreError::Loading`]
+//!   until it arrives), kept in a cache of the last few;
 //! - two windows: an empty lock file in the folder of the document
 //!   (`versions.lock`, like `queue.lock`), short wait, and every write reads
 //!   the index again under the lock before writing the version file and then
@@ -63,6 +69,13 @@ pub enum VersionStoreError {
     BadName,
     /// The disk or the browser refused the write.
     Write,
+    /// The snapshot is being read from the browser storage: [`VersionStore::poll`]
+    /// will answer and [`VersionStore::load`] can be tried again.
+    Loading,
+    /// Too many named versions, or too many bytes of named versions, of one
+    /// document: at most [`versions::MAX_VERSIONS`] and
+    /// [`versions::MAX_VERSION_BYTES`]. Take a name away first.
+    NamedLimit,
 }
 
 /// Where the versions live.
@@ -100,7 +113,23 @@ struct Inner {
     revision: u64,
     #[cfg(target_arch = "wasm32")]
     requested: std::collections::HashSet<String>,
+    /// Browser: snapshots whose read is on the way.
+    #[cfg(target_arch = "wasm32")]
+    requested_snapshots: std::collections::HashSet<(String, u64)>,
+    /// Browser: snapshots that the storage did not give.
+    #[cfg(target_arch = "wasm32")]
+    missing_snapshots: std::collections::HashSet<(String, u64)>,
+    /// Browser: cache order, oldest first: (document, version).
+    #[cfg(target_arch = "wasm32")]
+    snapshot_order: Vec<(String, u64)>,
 }
+
+/// Most snapshots kept in memory in the browser.
+#[cfg(target_arch = "wasm32")]
+const SNAPSHOT_CACHE: usize = 4;
+/// Most bytes of the snapshots kept in memory in the browser.
+#[cfg(target_arch = "wasm32")]
+const SNAPSHOT_CACHE_BYTES: usize = 2 * index::MAX_SNAPSHOT_BYTES;
 
 /// The versions of every document, loaded per document on first use.
 #[derive(Debug, Default)]
@@ -123,6 +152,83 @@ fn name_ok(name: &str) -> bool {
 
 fn lock_inner(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `true` when naming `adding_bytes` as a new named version of a document
+/// would pass the cap of named versions, leaving out the entry `exclude`.
+fn named_limit_hit(entries: &[VersionInfo], exclude: Option<u64>, adding_bytes: u64) -> bool {
+    let mut count = 0usize;
+    let mut bytes = 0u128;
+    for entry in entries {
+        if entry.meta.name.is_some() && Some(entry.meta.seq) != exclude {
+            count += 1;
+            bytes += u128::from(entry.meta.bytes);
+        }
+    }
+    count + 1 > versions::MAX_VERSIONS
+        || bytes + u128::from(adding_bytes) > u128::from(versions::MAX_VERSION_BYTES)
+}
+
+/// Browser: puts a snapshot in the small cache, evicting the oldest ones.
+#[cfg(target_arch = "wasm32")]
+fn cache_snapshot(inner: &mut Inner, doc_id: &str, seq: u64, bytes: Arc<[u8]>) {
+    let Some(doc) = inner.docs.get_mut(doc_id) else {
+        return;
+    };
+    doc.snapshots.insert(seq, bytes);
+    let key = (doc_id.to_owned(), seq);
+    inner.missing_snapshots.remove(&key);
+    inner.requested_snapshots.remove(&key);
+    inner.snapshot_order.retain(|old| *old != key);
+    inner.snapshot_order.push(key);
+    loop {
+        let count = inner.snapshot_order.len();
+        let total: usize = inner
+            .snapshot_order
+            .iter()
+            .map(|(doc, seq)| {
+                inner
+                    .docs
+                    .get(doc)
+                    .and_then(|doc| doc.snapshots.get(seq))
+                    .map_or(0, |bytes| bytes.len())
+            })
+            .sum();
+        if count <= SNAPSHOT_CACHE && total <= SNAPSHOT_CACHE_BYTES {
+            break;
+        }
+        if count <= 1 {
+            break;
+        }
+        let old = inner.snapshot_order.remove(0);
+        if let Some(doc) = inner.docs.get_mut(&old.0) {
+            doc.snapshots.remove(&old.1);
+        }
+    }
+}
+
+/// Browser: forgets a snapshot of a dropped or reloaded version.
+#[cfg(target_arch = "wasm32")]
+fn forget_snapshot(inner: &mut Inner, doc_id: &str, seq: u64) {
+    if let Some(doc) = inner.docs.get_mut(doc_id) {
+        doc.snapshots.remove(&seq);
+    }
+    let key = (doc_id.to_owned(), seq);
+    inner.snapshot_order.retain(|old| *old != key);
+    inner.missing_snapshots.remove(&key);
+    inner.requested_snapshots.remove(&key);
+}
+
+/// Browser: forgets every cached snapshot of a document whose index was read
+/// again.
+#[cfg(target_arch = "wasm32")]
+fn forget_doc_snapshots(inner: &mut Inner, doc_id: &str) {
+    if let Some(doc) = inner.docs.get_mut(doc_id) {
+        doc.snapshots.clear();
+    }
+    inner.snapshot_order.retain(|(doc, _)| doc != doc_id);
+    inner.missing_snapshots.retain(|(doc, _)| doc != doc_id);
+    inner.requested_snapshots.retain(|(doc, _)| doc != doc_id);
 }
 
 /// Sequence number of a new version: past every entry read and past every
@@ -274,8 +380,9 @@ impl VersionStore {
             for event in events {
                 match event {
                     browser::Event::Loaded { doc_id, result } => match result {
-                        browser::LoadResult::Data { text, snapshots } => {
+                        browser::LoadResult::Data { text } => {
                             inner.requested.remove(&doc_id);
+                            forget_doc_snapshots(&mut inner, &doc_id);
                             match index::decode(&text) {
                                 Some(data) => {
                                     let doc = inner.docs.entry(doc_id).or_default();
@@ -283,10 +390,6 @@ impl VersionStore {
                                     doc.kept = data.kept;
                                     doc.read_failed = false;
                                     doc.loaded = true;
-                                    doc.snapshots = snapshots
-                                        .into_iter()
-                                        .map(|(seq, bytes)| (seq, Arc::from(bytes)))
-                                        .collect();
                                     inner.revision += 1;
                                 }
                                 None => {
@@ -297,6 +400,7 @@ impl VersionStore {
                         }
                         browser::LoadResult::Empty => {
                             inner.requested.remove(&doc_id);
+                            forget_doc_snapshots(&mut inner, &doc_id);
                             let doc = inner.docs.entry(doc_id).or_default();
                             doc.loaded = true;
                             doc.read_failed = false;
@@ -307,6 +411,24 @@ impl VersionStore {
                             inner.docs.remove(&doc_id);
                         }
                     },
+                    browser::Event::Snapshot { doc_id, seq, bytes } => {
+                        let key = (doc_id.clone(), seq);
+                        inner.requested_snapshots.remove(&key);
+                        let present = inner.docs.get(&doc_id).is_some_and(|doc| {
+                            doc.loaded && doc.entries.iter().any(|entry| entry.meta.seq == seq)
+                        });
+                        if present {
+                            match bytes {
+                                Some(bytes) => {
+                                    cache_snapshot(&mut inner, &doc_id, seq, Arc::from(bytes));
+                                }
+                                None => {
+                                    inner.missing_snapshots.insert(key);
+                                }
+                            }
+                            inner.revision += 1;
+                        }
+                    }
                 }
             }
         }
@@ -439,6 +561,9 @@ impl VersionStore {
                     ..Doc::default()
                 });
                 let seq = next_seq(doc).ok_or(VersionStoreError::Write)?;
+                if name.is_some() && named_limit_hit(&doc.entries, None, snapshot.len() as u64) {
+                    return Err(VersionStoreError::NamedLimit);
+                }
                 doc.entries.push(VersionInfo {
                     meta: VersionMeta {
                         seq,
@@ -467,6 +592,9 @@ impl VersionStore {
                 let mut doc = VersionStore::read_folder_doc(&folder)
                     .map_err(|()| VersionStoreError::Write)?;
                 let seq = next_seq(&doc).ok_or(VersionStoreError::Write)?;
+                if name.is_some() && named_limit_hit(&doc.entries, None, snapshot.len() as u64) {
+                    return Err(VersionStoreError::NamedLimit);
+                }
                 if !place::write_snapshot(&folder, seq, &snapshot) {
                     return Err(VersionStoreError::Write);
                 }
@@ -510,6 +638,9 @@ impl VersionStore {
                     return Err(VersionStoreError::Write);
                 }
                 let seq = next_seq(doc).ok_or(VersionStoreError::Write)?;
+                if name.is_some() && named_limit_hit(&doc.entries, None, snapshot.len() as u64) {
+                    return Err(VersionStoreError::NamedLimit);
+                }
                 let mut entries = doc.entries.clone();
                 entries.push(VersionInfo {
                     meta: VersionMeta {
@@ -528,12 +659,12 @@ impl VersionStore {
                 };
                 let bytes: Arc<[u8]> = Arc::from(snapshot);
                 if let Some(doc) = inner.docs.get_mut(doc_id) {
-                    for seq in &dropped {
-                        doc.snapshots.remove(seq);
-                    }
-                    doc.snapshots.insert(seq, Arc::clone(&bytes));
                     doc.entries = entries;
                 }
+                for seq in &dropped {
+                    forget_snapshot(&mut inner, doc_id, *seq);
+                }
+                cache_snapshot(&mut inner, doc_id, seq, Arc::clone(&bytes));
                 inner.revision += 1;
                 web.write(doc_id.to_owned(), text, Some((seq, bytes)), dropped);
                 Ok(seq)
@@ -592,47 +723,72 @@ impl VersionStore {
     }
 
     /// The `.ric` bytes of version `seq` of `doc_id`, checked against their
-    /// digest.
+    /// digest. In the browser a snapshot is read from the storage when it is
+    /// needed: until it arrives this returns [`VersionStoreError::Loading`]
+    /// and [`Self::poll`] asks a new frame when the cache changed.
     ///
     /// # Errors
     ///
-    /// [`VersionStoreError::NotFound`], [`VersionStoreError::Corrupt`] or
-    /// [`VersionStoreError::TooLarge`].
+    /// [`VersionStoreError::NotFound`], [`VersionStoreError::Corrupt`],
+    /// [`VersionStoreError::TooLarge`] or [`VersionStoreError::Loading`].
     pub fn load(&self, doc_id: &str, seq: u64) -> Result<Vec<u8>, VersionStoreError> {
         if !ricuci_doc::is_document_id(doc_id) {
             return Err(VersionStoreError::NotFound);
         }
         let mut inner = lock_inner(&self.inner);
         Self::ensure_loaded(&self.place, &mut inner, doc_id);
-        let doc = inner
-            .docs
-            .get(doc_id)
-            .filter(|doc| !doc.read_failed)
-            .ok_or(VersionStoreError::NotFound)?;
-        let info = doc
-            .entries
-            .iter()
-            .find(|entry| entry.meta.seq == seq)
-            .ok_or(VersionStoreError::NotFound)?;
-        let expected_digest = info.digest;
+        let (expected_digest, bytes_len) = {
+            let doc = inner
+                .docs
+                .get(doc_id)
+                .filter(|doc| !doc.read_failed)
+                .ok_or(VersionStoreError::NotFound)?;
+            let info = doc
+                .entries
+                .iter()
+                .find(|entry| entry.meta.seq == seq)
+                .ok_or(VersionStoreError::NotFound)?;
+            (info.digest, info.meta.bytes)
+        };
         let snapshot: Vec<u8> = match &self.place {
-            Place::Session => doc
-                .snapshots
-                .get(&seq)
+            Place::Session => inner
+                .docs
+                .get(doc_id)
+                .and_then(|doc| doc.snapshots.get(&seq))
                 .map(|bytes| bytes.to_vec())
                 .ok_or(VersionStoreError::Corrupt)?,
             #[cfg(not(target_arch = "wasm32"))]
             Place::Folder(root) => {
                 let folder = place::doc_folder(root, doc_id);
-                place::read_snapshot(&folder, seq, info.meta.bytes)
-                    .ok_or(VersionStoreError::Corrupt)?
+                place::read_snapshot(&folder, seq, bytes_len).ok_or(VersionStoreError::Corrupt)?
             }
             #[cfg(target_arch = "wasm32")]
-            Place::Browser(_) => doc
-                .snapshots
-                .get(&seq)
-                .map(|bytes| bytes.to_vec())
-                .ok_or(VersionStoreError::Corrupt)?,
+            Place::Browser(web) => {
+                let key = (doc_id.to_owned(), seq);
+                if inner.missing_snapshots.contains(&key) {
+                    return Err(VersionStoreError::Corrupt);
+                }
+                if let Some(bytes) = inner
+                    .docs
+                    .get(doc_id)
+                    .and_then(|doc| doc.snapshots.get(&seq))
+                    .cloned()
+                {
+                    if bytes.len() as u64 != bytes_len {
+                        return Err(VersionStoreError::Corrupt);
+                    }
+                    if let Some(pos) = inner.snapshot_order.iter().position(|k| *k == key) {
+                        let key = inner.snapshot_order.remove(pos);
+                        inner.snapshot_order.push(key);
+                    }
+                    bytes.to_vec()
+                } else {
+                    if inner.requested_snapshots.insert(key) {
+                        web.request_snapshot(doc_id.to_owned(), seq);
+                    }
+                    return Err(VersionStoreError::Loading);
+                }
+            }
         };
         drop(inner);
         let bytes = versions::restore(&snapshot).map_err(|e| match e {
@@ -649,9 +805,9 @@ impl VersionStore {
     ///
     /// # Errors
     ///
-    /// [`VersionStoreError::BadId`], [`VersionStoreError::NotFound`] or
-    /// [`VersionStoreError::BadName`], and [`VersionStoreError::Write`] when
-    /// the index cannot be saved.
+    /// [`VersionStoreError::BadId`], [`VersionStoreError::NotFound`],
+    /// [`VersionStoreError::BadName`] or [`VersionStoreError::NamedLimit`],
+    /// and [`VersionStoreError::Write`] when the index cannot be saved.
     pub fn rename(
         &mut self,
         doc_id: &str,
@@ -667,6 +823,18 @@ impl VersionStore {
         let mut inner = lock_inner(&self.inner);
         match &self.place {
             Place::Session => {
+                let doc = inner.docs.get(doc_id).ok_or(VersionStoreError::NotFound)?;
+                let entry = doc
+                    .entries
+                    .iter()
+                    .find(|e| e.meta.seq == seq)
+                    .ok_or(VersionStoreError::NotFound)?;
+                if name.is_some()
+                    && entry.meta.name.is_none()
+                    && named_limit_hit(&doc.entries, Some(seq), entry.meta.bytes)
+                {
+                    return Err(VersionStoreError::NamedLimit);
+                }
                 let entry = inner
                     .docs
                     .get_mut(doc_id)
@@ -685,6 +853,17 @@ impl VersionStore {
                 let _lock = place::lock(&folder).map_err(|_| VersionStoreError::Write)?;
                 let mut doc = VersionStore::read_folder_doc(&folder)
                     .map_err(|()| VersionStoreError::Write)?;
+                let entry = doc
+                    .entries
+                    .iter()
+                    .find(|e| e.meta.seq == seq)
+                    .ok_or(VersionStoreError::NotFound)?;
+                if name.is_some()
+                    && entry.meta.name.is_none()
+                    && named_limit_hit(&doc.entries, Some(seq), entry.meta.bytes)
+                {
+                    return Err(VersionStoreError::NamedLimit);
+                }
                 let entry = doc
                     .entries
                     .iter_mut()
@@ -710,6 +889,15 @@ impl VersionStore {
                 };
                 if doc.read_failed {
                     return Err(VersionStoreError::Write);
+                }
+                let Some(entry) = doc.entries.iter().find(|e| e.meta.seq == seq) else {
+                    return Err(VersionStoreError::NotFound);
+                };
+                if name.is_some()
+                    && entry.meta.name.is_none()
+                    && named_limit_hit(&doc.entries, Some(seq), entry.meta.bytes)
+                {
+                    return Err(VersionStoreError::NamedLimit);
                 }
                 let Some(entry) = doc.entries.iter_mut().find(|e| e.meta.seq == seq) else {
                     return Err(VersionStoreError::NotFound);
@@ -1018,5 +1206,133 @@ mod tests {
         std::fs::remove_file(root.join(ID).join(format!("{seq}.rvs"))).unwrap();
         assert_eq!(store.load(ID, seq), Err(VersionStoreError::Corrupt));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn named_versions_are_capped_at_200_per_document() {
+        let mut store = VersionStore::session();
+        for i in 0..200u64 {
+            store
+                .record(
+                    ID,
+                    b"x",
+                    Some(&format!("versione {i}")),
+                    false,
+                    Summary::default(),
+                    i as i64,
+                )
+                .unwrap();
+        }
+        let unnamed = store
+            .record(ID, b"y", None, false, Summary::default(), 500)
+            .unwrap();
+        assert_eq!(
+            store.record(ID, b"z", Some("troppo"), false, Summary::default(), 600),
+            Err(VersionStoreError::NamedLimit)
+        );
+        assert_eq!(
+            store.rename(ID, unnamed, Some("tardi")),
+            Err(VersionStoreError::NamedLimit)
+        );
+        // Taking a name away frees room for another named version.
+        store.rename(ID, 1, None).unwrap();
+        store.rename(ID, unnamed, Some("tardi")).unwrap();
+        assert_eq!(
+            store.record(ID, b"w", Some("ancora"), false, Summary::default(), 700),
+            Err(VersionStoreError::NamedLimit)
+        );
+        assert_eq!(
+            store
+                .list(ID)
+                .iter()
+                .filter(|v| v.meta.name.is_some())
+                .count(),
+            200
+        );
+    }
+
+    #[test]
+    fn named_versions_are_capped_by_bytes_on_the_desktop() {
+        let root = temp_folder("named-bytes");
+        let folder = root.join(ID);
+        std::fs::create_dir_all(&folder).unwrap();
+        let entries: Vec<VersionInfo> = (1..=8u64)
+            .map(|seq| VersionInfo {
+                meta: VersionMeta {
+                    seq,
+                    time: seq as i64,
+                    name: Some(format!("Grande {seq}")),
+                    auto: false,
+                    summary: Summary::default(),
+                    bytes: index::MAX_SNAPSHOT_BYTES as u64,
+                },
+                digest: [0; 32],
+            })
+            .collect();
+        std::fs::write(
+            folder.join("index.json"),
+            index::encode(&entries, &[]).unwrap(),
+        )
+        .unwrap();
+        let mut store = VersionStore::in_folder(&root);
+        assert_eq!(store.list(ID).len(), 8);
+        assert_eq!(
+            store.record(
+                ID,
+                b"nuova",
+                Some("Pesante"),
+                false,
+                Summary::default(),
+                100
+            ),
+            Err(VersionStoreError::NamedLimit)
+        );
+        let unnamed = store
+            .record(ID, b"auto", None, false, Summary::default(), 200)
+            .unwrap();
+        assert_eq!(
+            store.rename(ID, unnamed, Some("Tardi")),
+            Err(VersionStoreError::NamedLimit)
+        );
+        // Renaming a version that already has a name keeps its weight.
+        store.rename(ID, 1, Some("Grande rinominata")).unwrap();
+        // Taking one name away makes room for the small new named version.
+        store.rename(ID, 1, None).unwrap();
+        store.rename(ID, unnamed, Some("Tardi")).unwrap();
+        let named = store
+            .list(ID)
+            .into_iter()
+            .filter(|v| v.meta.name.is_some())
+            .count();
+        assert_eq!(named, 8);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn named_limit_counts_only_named_entries_and_the_new_one() {
+        let one = VersionInfo {
+            meta: VersionMeta {
+                seq: 1,
+                time: 0,
+                name: Some("Uno".into()),
+                auto: false,
+                summary: Summary::default(),
+                bytes: versions::MAX_VERSION_BYTES - 5,
+            },
+            digest: [0; 32],
+        };
+        let entries = [one];
+        assert!(!named_limit_hit(&entries, None, 5));
+        assert!(named_limit_hit(&entries, None, 6));
+        assert!(!named_limit_hit(&entries, None, 0));
+        // Without a name the entry does not count.
+        let mut unnamed = entries.clone();
+        unnamed[0].meta.name = None;
+        assert!(!named_limit_hit(&unnamed, None, 11));
+        assert!(named_limit_hit(
+            &unnamed,
+            None,
+            versions::MAX_VERSION_BYTES + 1
+        ));
     }
 }
