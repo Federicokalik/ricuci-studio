@@ -249,11 +249,22 @@ fn closest(header: &V11Header, slot: u8) -> usize {
 mod tests {
     use super::*;
 
+    fn samples_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/pe11")
+    }
+
+    /// The private samples are not in the public repository (ADR 0031): the
+    /// tests that read them skip, with a note.
+    fn samples_here() -> bool {
+        let here = samples_dir().is_dir();
+        if !here {
+            eprintln!("samples/pe11 is missing (private, ADR 0031): this check is skipped");
+        }
+        here
+    }
+
     fn sample(name: &str) -> Vec<u8> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../samples/pe11")
-            .join(name);
-        std::fs::read(path).unwrap()
+        std::fs::read(samples_dir().join(name)).unwrap()
     }
 
     fn catalogs(threads: &[Thread]) -> Vec<&str> {
@@ -265,6 +276,9 @@ mod tests {
 
     #[test]
     fn reads_the_design_texts() {
+        if !samples_here() {
+            return;
+        }
         let h = header(&sample("01-meta.pes")).unwrap();
         assert_eq!(h.info.name.as_deref(), Some("TEST"));
         assert_eq!(h.info.category.as_deref(), Some("CAT"));
@@ -277,6 +291,9 @@ mod tests {
 
     #[test]
     fn palette_threads_get_their_pec_slots() {
+        if !samples_here() {
+            return;
+        }
         let h = header(&sample("10-rect-fill.pes")).unwrap();
         let slots: Vec<usize> = h.palette.iter().map(|p| p.slot).collect();
         assert_eq!(slots, vec![13, 5, 14]);
@@ -292,6 +309,9 @@ mod tests {
 
     #[test]
     fn unclaimed_slots_take_the_closest_colour() {
+        if !samples_here() {
+            return;
+        }
         // Line objects sew on PEC slot 56 (Moss Green); no thread claims it.
         let h = header(&sample("19-rect-line-run.pes")).unwrap();
         let threads = assign(&h, &[56]).unwrap();
@@ -300,6 +320,9 @@ mod tests {
 
     #[test]
     fn brother_chart_and_applique_threads() {
+        if !samples_here() {
+            return;
+        }
         let text = header(&sample("34-text-on-path.pes")).unwrap();
         let threads = assign(&text, &[20, 13, 56]).unwrap();
         assert_eq!(catalogs(&threads), vec!["900", "0608", "5415"]);
@@ -317,6 +340,9 @@ mod tests {
 
     #[test]
     fn pattern_tables_hide_the_palette() {
+        if !samples_here() {
+            return;
+        }
         for name in ["43-prog-fill.pes", "44-motif-fill.pes"] {
             let h = header(&sample(name)).unwrap();
             assert!(h.palette.is_empty(), "{name}");
@@ -325,6 +351,9 @@ mod tests {
 
     #[test]
     fn other_files_and_truncations_are_errors_not_panics() {
+        if !samples_here() {
+            return;
+        }
         assert_eq!(header(b"#PES0100xxxx"), Err(ReadError::BadSignature));
         let data = sample("46-applique.pes");
         for len in 0..data.len().min(2048) {
