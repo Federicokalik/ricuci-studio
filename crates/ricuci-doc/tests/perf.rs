@@ -964,6 +964,7 @@ fn a_thousand_holed_ellipses() {
     });
     let skipped = output.skipped.len();
     eprintln!("1000 holed ellipses: {skipped} without stitches");
+    assert_eq!(skipped, 0);
     // The fills that do not fit are the last ones in the sewing order.
     let sewn = output.spans.len();
     assert_eq!(sewn + skipped, doc.objects.len());
@@ -1032,4 +1033,68 @@ fn adding_a_shape_over_twenty_fills() {
             under: (0..20).map(ObjectId).collect()
         }
     );
+}
+
+/// A closed contour of 5000 curved nodes at `radius(degrees)` mm from the
+/// origin, with smooth handles: an imported logo of a realistic size.
+fn curved_contour(id: u64, radius: impl Fn(f64) -> f64) -> Object {
+    let count = 5000;
+    let at = |i: i32| {
+        let degrees = 360.0 * f64::from(i) / f64::from(count);
+        let (sin, cos) = ricuci_geom::sin_cos_deg(degrees);
+        Vec2::new(cos, sin) * radius(degrees)
+    };
+    let nodes = (0..count)
+        .map(|i| {
+            // A third of the way to the next node, along the chord of the
+            // two neighbours.
+            let handle = (at(i + 1) - at(i - 1)) * (1.0 / 6.0);
+            Node::new(
+                at(i),
+                NodeKind::Curve {
+                    handle_in: -handle,
+                    handle_out: handle,
+                },
+            )
+        })
+        .collect();
+    shape_object(
+        id,
+        Shape {
+            nodes,
+            closed: true,
+        },
+        StitchSpec::Fill(FillParams::default()),
+        0x00aa_0000,
+    )
+}
+
+/// Contours of 5000 curved nodes, about 60 mm in radius: a round one and one
+/// with twelve lobes, sewn in zones. Then the round one with the other as a
+/// hole: its cover is shrunk.
+#[test]
+fn contours_of_five_thousand_curved_nodes_are_sewn() {
+    let _serial = serial();
+    let lobes = |size: f64| move |d: f64| size + size / 30.0 * ricuci_geom::sin_cos_deg(12.0 * d).0;
+    let mut holed = curved_contour(0, |_| 60.0);
+    if let ObjectBody::Shape { knockouts, .. } = &mut holed.body {
+        knockouts.push(ObjectId(1));
+    }
+    for (label, objects) in [
+        ("round", vec![curved_contour(0, |_| 60.0)]),
+        ("lobes", vec![curved_contour(0, lobes(60.0))]),
+        (
+            "round with a hole",
+            vec![holed, curved_contour(1, lobes(30.0))],
+        ),
+    ] {
+        let doc = doc_of(objects);
+        assert_eq!(validate::document(&doc), Ok(()));
+        let mut cache = StitchCache::new();
+        let output = timed(&format!("5000 curved nodes, {label}"), 1_500, || {
+            doc.to_machine(&mut cache)
+        });
+        assert!(output.skipped.is_empty(), "{label}: {:?}", output.skipped);
+        assert_eq!(output.spans.len(), doc.objects.len(), "{label}");
+    }
 }

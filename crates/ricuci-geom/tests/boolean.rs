@@ -1054,8 +1054,10 @@ fn heart_steps(work: &mut Work) -> (Area, Area, bool) {
 
 /// Units of `heart_steps`, fixed like the hash above: a change of the
 /// charges changes where a document runs out of budget, so it changes on
-/// purpose only.
-const HEART_UNITS: u64 = 5_580_993;
+/// purpose only. It was 5 580 993 before P9 (ADR 0030): a shrink snaps the
+/// shared sides of its bands once and leaves out the outer halves that cannot
+/// change it, so it costs less. The geometry is the same, bit for bit.
+const HEART_UNITS: u64 = 3_498_710;
 
 #[test]
 fn spent_units_depend_only_on_the_input() {
@@ -1084,4 +1086,24 @@ fn spent_units_depend_only_on_the_input() {
         (result, work.spent())
     };
     assert_eq!(units(&stars), units(&stars));
+}
+
+/// A contour of 20 000 vertices shrinks within the budget of one operation.
+#[test]
+fn shrink_of_twenty_thousand_vertices_fits_one_budget() {
+    let _timed = timed();
+    let vertices = if cfg!(debug_assertions) {
+        5_000
+    } else {
+        20_000
+    };
+    let area = area_of(&[circle(v(3.0, -2.0), 60.0, vertices)]);
+    let start = Instant::now();
+    let mut work = Work::new(Work::DEFAULT_UNITS);
+    let shrunk = offset_within(&area, -0.4, 2.0, &mut work).unwrap();
+    assert_fast("shrink of 20 000 vertices", start, 2_000.0);
+    eprintln!("shrink of {vertices} vertices: {} units", work.spent());
+    assert_canonical(&shrunk);
+    let expected = std::f64::consts::PI * 59.6 * 59.6;
+    assert!((shrunk.area() - expected).abs() < 1.0, "{}", shrunk.area());
 }

@@ -119,13 +119,20 @@ fn travel(
     Ok(())
 }
 
-/// Work of an inset of a convex polygon of `vertices` vertices, with the
-/// passes over its vertices around it: the inset checks every vertex
-/// against every edge.
+/// Work of an inset of a convex polygon of `vertices` vertices (the first
+/// one repeated at the end), with the passes over its vertices around it.
+/// The inset checks every vertex against every edge below 1024 vertices
+/// (`FAST_INSET_VERTICES` in `ricuci-geom`), and with a binary search from
+/// there on.
 fn polygon_work(vertices: usize) -> usize {
-    vertices
-        .saturating_mul(vertices)
-        .saturating_add(vertices.saturating_mul(8))
+    if vertices.saturating_sub(1) < 1024 {
+        vertices
+            .saturating_mul(vertices)
+            .saturating_add(vertices.saturating_mul(8))
+    } else {
+        let levels = usize::BITS as usize - vertices.leading_zeros() as usize;
+        vertices.saturating_mul(levels.saturating_add(12))
+    }
 }
 fn row_points(row: Row, pitch: f64, freq: f64, forward: bool, border: bool) -> Vec<Vec2> {
     let mut points = Vec::new();

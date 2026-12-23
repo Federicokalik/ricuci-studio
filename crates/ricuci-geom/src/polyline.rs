@@ -190,6 +190,55 @@ fn strip_close(p: &[Vec2]) -> &[Vec2] {
         p
     }
 }
+/// Vertices from which [`inset_polygon`] checks its result with a search in
+/// the fan of the polygon, O(v log v), instead of every vertex against every
+/// edge, O(v²). The vertices of the inset are the same; below the threshold
+/// so is the treatment of degenerate polygons, bit for bit (ADR 0030). The
+/// work that `ricuci-stitch` charges for an inset has the same threshold.
+const FAST_INSET_VERTICES: usize = 1024;
+
+/// Smallest cross product of a point on the inner side of an edge.
+const INSIDE_TOLERANCE: f64 = -1e-9;
+
+/// Every point of `points` is on the inner side of every edge of `p`.
+fn inside_by_edges(p: &[Vec2], orientation: f64, points: &[Vec2]) -> bool {
+    points.iter().all(|&q| {
+        (0..p.len()).all(|i| {
+            (p[(i + 1) % p.len()] - p[i]).cross(q - p[i]) * orientation >= INSIDE_TOLERANCE
+        })
+    })
+}
+
+/// As [`inside_by_edges`] for a convex `p`: a binary search finds the
+/// triangle of the fan from `p[0]` that a point falls in, and the edge
+/// across it decides. A polygon that turns more than once is refused.
+fn inside_by_fan(p: &[Vec2], orientation: f64, points: &[Vec2]) -> bool {
+    let upper = |v: Vec2| v.y > 0.0 || (v.y == 0.0 && v.x >= 0.0);
+    let edge = |i: usize| (p[(i + 1) % p.len()] - p[i % p.len()]) * orientation;
+    let turns = (0..p.len())
+        .filter(|&i| upper(edge(i)) && !upper(edge(i + 1)))
+        .count();
+    if turns != 1 {
+        return false;
+    }
+    points.iter().all(|&q| {
+        let side = |i: usize, j: usize| (p[j] - p[i]).cross(q - p[i]) * orientation;
+        if side(0, 1) < INSIDE_TOLERANCE || side(p.len() - 1, 0) < INSIDE_TOLERANCE {
+            return false;
+        }
+        let (mut low, mut high) = (1, p.len() - 1);
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if side(0, middle) >= 0.0 {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        side(low, high) >= INSIDE_TOLERANCE
+    })
+}
+
 /// Inset a convex polygon with miter joins, returning `None` if it collapses.
 #[must_use]
 pub fn inset_polygon(points: &[Vec2], distance: f64, miter_limit: f64) -> Option<Vec<Vec2>> {
@@ -220,12 +269,13 @@ pub fn inset_polygon(points: &[Vec2], distance: f64, miter_limit: f64) -> Option
     if signed_area(&out) * area <= 0.0 {
         return None;
     }
-    for q in &out {
-        for i in 0..p.len() {
-            if (p[(i + 1) % p.len()] - p[i]).cross(*q - p[i]) * orientation < -1e-9 {
-                return None;
-            }
-        }
+    let inside = if p.len() < FAST_INSET_VERTICES {
+        inside_by_edges(p, orientation, &out)
+    } else {
+        inside_by_fan(p, orientation, &out)
+    };
+    if !inside {
+        return None;
     }
     out.push(out[0]);
     Some(out)
@@ -357,5 +407,60 @@ mod tests {
             reduce_vertices(&mut b, 0.1);
             assert!(b[0].node);
         }
+    }
+
+    /// Above the threshold the fan accepts and refuses what the edges do.
+    #[test]
+    fn the_fan_search_agrees_with_every_edge() {
+        let ellipse = |a: f64, b: f64, reversed: bool| {
+            let mut points: Vec<Vec2> = (0..1500)
+                .map(|i| {
+                    let (sin, cos) = crate::sin_cos_deg(f64::from(i) * 0.24);
+                    Vec2::new(a * cos, b * sin)
+                })
+                .collect();
+            if reversed {
+                points.reverse();
+            }
+            points
+        };
+        let (mut kept, mut refused) = (0, 0);
+        for (a, b) in [(60.0, 60.0), (60.0, 20.0), (60.0, 5.0)] {
+            for reversed in [false, true] {
+                let p = ellipse(a, b, reversed);
+                let orientation = signed_area(&p).signum();
+                for distance in [0.1, 0.4, 1.0, 4.0, 10.0, 59.0] {
+                    // The inset vertices, before any check.
+                    let moved: Vec<Vec2> = (0..p.len())
+                        .map(|i| {
+                            let before = p[(i + p.len() - 1) % p.len()];
+                            let after = p[(i + 1) % p.len()];
+                            let normal = (after - before).normalized().unwrap().perp();
+                            p[i] + normal * (orientation * distance)
+                        })
+                        .collect();
+                    for q in &moved {
+                        let one = std::slice::from_ref(q);
+                        assert_eq!(
+                            inside_by_fan(&p, orientation, one),
+                            inside_by_edges(&p, orientation, one),
+                            "{a} × {b}, {distance}, {q:?}"
+                        );
+                    }
+                    let inside = inside_by_edges(&p, orientation, &moved);
+                    if inside {
+                        kept += 1;
+                    } else {
+                        refused += 1;
+                    }
+                }
+                assert!(inset_polygon(&p, 0.05, 3.0).is_some());
+                assert!(inset_polygon(&p, 125.0, 3.0).is_none());
+            }
+        }
+        assert!(kept > 0 && refused > 0, "{kept} kept, {refused} refused");
+        // Two turns around the same circle: not one convex polygon.
+        let twice: Vec<Vec2> = [ellipse(9.0, 9.0, false), ellipse(9.0, 9.0, false)].concat();
+        assert!(!inside_by_fan(&twice, 1.0, &[Vec2::ZERO]));
     }
 }
