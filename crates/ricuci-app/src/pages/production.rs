@@ -1620,9 +1620,11 @@ fn controls_contents(ui: &mut Ui, state: &mut State, palette: &Palette, info: &C
                     state.pieces,
                     parse_rate(&state.rate_text),
                 );
-                // The rest of the row; the result wraps rather than run under
-                // the work sheet column.
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                // The rest of the row, top-down so the result wraps rather than
+                // run under the work sheet column (a horizontal row does not
+                // wrap its labels).
+                let rest = Vec2::new(ui.available_width().max(0.0), 0.0);
+                ui.allocate_ui_with_layout(rest, Layout::top_down(egui::Align::Max), |ui| {
                     ui.add(
                         Label::new(
                             RichText::new(quote)
