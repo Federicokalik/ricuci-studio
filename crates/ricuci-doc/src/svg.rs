@@ -11,12 +11,17 @@
 //!   first, then the library), or stay as they are when it is empty;
 //! - units become millimetres (96 dpi for `px`), y up (ADR 0006), the design
 //!   centred on the origin;
-//! - texts and images are skipped with a [`SvgWarning`].
+//! - texts and images are skipped with a [`SvgWarning`];
+//! - markers, masks, filters and clip paths are ignored: they are removed
+//!   before `usvg` can expand them (module `clean`).
 //!
 //! Rules: no I/O (no file or network access for `href`s), limits on bytes,
 //! elements and vertices, the work budget (ADR 0018); deterministic.
 
+mod clean;
+
 use crate::object::Object;
+use std::collections::HashMap;
 use std::fmt;
 
 /// Largest SVG file, bytes.
@@ -118,24 +123,24 @@ pub fn import(bytes: &[u8], options: &SvgOptions) -> Result<SvgImport, SvgError>
     }
     let text = std::str::from_utf8(bytes).map_err(|e| SvgError::Parse(e.to_string()))?;
     let xml = usvg::roxmltree::Document::parse(text).map_err(|e| SvgError::Parse(e.to_string()))?;
-    check_references(&xml)?;
+    clean::check_references(&xml)?;
     let texts = xml.descendants().filter(|n| n.has_tag_name("text")).count();
     let images = xml
         .descendants()
         .filter(|n| n.has_tag_name("image"))
         .count();
-    let resolver = usvg::Resolvers {
-        image_href: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _, _| None),
-            resolve_string: Box::new(|_, _, _| None),
-        },
+    let cleaned = clean::Cleaned::new(text, &xml);
+    let tree = if cleaned.is_unchanged() {
+        convert(&xml)?
+    } else {
+        let colours = if cleaned.has_patterns() {
+            pattern_colours(&cleaned)?
+        } else {
+            Vec::new()
+        };
+        drop(xml);
+        parse(&cleaned.document(&colours))?
     };
-    let parser_options = usvg::Options {
-        max_depth: 64,
-        ..usvg::Options::default()
-    };
-    let tree = usvg::Tree::from_xmltree(&xml, &parser_options, &resolver)
-        .map_err(|e| SvgError::Parse(e.to_string()))?;
     let origin = tree.root().abs_bounding_box().map_or(Vec2::ZERO, |b| {
         Vec2::new(
             (f64::from(b.x()) + f64::from(b.width()) / 2.0) * MM_PER_PX,
@@ -167,48 +172,89 @@ use usvg::tiny_skia_path::{PathSegment, Point};
 const MM_PER_PX: f64 = 25.4 / 96.0;
 const IMPORT_WORK: usize = 10_000_000;
 
-// Bound use expansion before usvg constructs its normalized tree.
-fn check_references(xml: &usvg::roxmltree::Document<'_>) -> Result<(), SvgError> {
-    let mut ids = std::collections::HashMap::new();
-    let mut remaining = 200_000usize;
-    for node in xml.descendants().filter(|n| n.is_element()) {
-        remaining = remaining.checked_sub(1).ok_or(SvgError::TooMuchWork)?;
-        if let Some(id) = node.attribute("id") {
-            ids.entry(id).or_insert(node);
-        }
-    }
-    let mut pending = vec![(xml.root_element(), 0usize)];
-    while let Some((node, depth)) = pending.pop() {
-        remaining = remaining.checked_sub(1).ok_or(SvgError::TooMuchWork)?;
-        if depth > 64 {
-            return Err(SvgError::TooMuchWork);
-        }
-        pending.extend(
-            node.children()
-                .filter(|n| n.is_element())
-                .map(|n| (n, depth + 1)),
-        );
-        if node.has_tag_name("use") {
-            let href = node
-                .attributes()
-                .find(|a| a.name() == "href")
-                .map(|a| a.value());
-            if let Some(target) = href
-                .and_then(|h| h.strip_prefix('#'))
-                .and_then(|id| ids.get(id))
-            {
-                pending.push((*target, depth + 1));
+fn convert(xml: &usvg::roxmltree::Document<'_>) -> Result<usvg::Tree, SvgError> {
+    let resolver = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+    };
+    let options = usvg::Options {
+        max_depth: 64,
+        ..usvg::Options::default()
+    };
+    usvg::Tree::from_xmltree(xml, &options, &resolver).map_err(|e| SvgError::Parse(e.to_string()))
+}
+
+fn parse(text: &str) -> Result<usvg::Tree, SvgError> {
+    let xml = usvg::roxmltree::Document::parse(text).map_err(|e| SvgError::Parse(e.to_string()))?;
+    convert(&xml)
+}
+
+/// The colour of each pattern of `cleaned`, `0xRRGGBB`; `None` for a pattern
+/// that paints nothing.
+fn pattern_colours(cleaned: &clean::Cleaned<'_>) -> Result<Vec<Option<u32>>, SvgError> {
+    let tree = parse(&cleaned.probe())?;
+    let mut colours = Vec::new();
+    for node in Nodes::new(tree.root()) {
+        if let usvg::Node::Path(path) = node
+            && let Some(number) = cleaned.probe_number(path.id())
+        {
+            if colours.len() <= number {
+                colours.resize(number + 1, None);
+            }
+            if let Some(usvg::Paint::Pattern(p)) = path.fill().map(usvg::Fill::paint) {
+                let colour = first_pattern_color(p.root()).unwrap_or_else(usvg::Color::black);
+                colours[number] = Some(rgb(colour));
             }
         }
-        if pending.len() > remaining {
-            return Err(SvgError::TooMuchWork);
+    }
+    Ok(colours)
+}
+
+/// The nodes under a group in drawing order, each group before its content;
+/// no recursion, whatever the depth.
+struct Nodes<'a> {
+    stack: Vec<std::slice::Iter<'a, usvg::Node>>,
+}
+
+impl<'a> Nodes<'a> {
+    fn new(group: &'a usvg::Group) -> Self {
+        Self {
+            stack: vec![group.children().iter()],
         }
     }
-    Ok(())
+}
+
+impl<'a> Iterator for Nodes<'a> {
+    type Item = &'a usvg::Node;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.stack.last_mut()?.next() {
+                Some(node) => {
+                    if let usvg::Node::Group(group) = node {
+                        self.stack.push(group.children().iter());
+                    }
+                    return Some(node);
+                }
+                None => {
+                    self.stack.pop();
+                }
+            }
+        }
+    }
+}
+
+fn rgb(color: usvg::Color) -> u32 {
+    (u32::from(color.red) << 16) | (u32::from(color.green) << 8) | u32::from(color.blue)
 }
 
 struct Importer<'a> {
     options: &'a SvgOptions,
+    /// The palette in CIELAB, and the thread of each colour already seen.
+    palette: Vec<ricuci_threads::Lab>,
+    threads: HashMap<u32, u32>,
     objects: Vec<Object>,
     warnings: Vec<SvgWarning>,
     work: usize,
@@ -222,6 +268,12 @@ impl<'a> Importer<'a> {
     fn new(options: &'a SvgOptions, origin: Vec2) -> Self {
         Self {
             options,
+            palette: options
+                .palette
+                .iter()
+                .map(|c| ricuci_threads::lab(*c))
+                .collect(),
+            threads: HashMap::new(),
             objects: Vec::new(),
             warnings: Vec::new(),
             work: IMPORT_WORK,
@@ -236,13 +288,10 @@ impl<'a> Importer<'a> {
         Ok(())
     }
     fn walk(&mut self, group: &usvg::Group) -> Result<(), SvgError> {
-        for child in group.children() {
+        for node in Nodes::new(group) {
             self.charge(1)?;
-            match child {
-                usvg::Node::Group(g) => self.walk(g)?,
-                usvg::Node::Path(p) => self.path(p)?,
-                usvg::Node::Image(_) => {}
-                _ => {}
+            if let usvg::Node::Path(path) = node {
+                self.path(path)?;
             }
         }
         Ok(())
@@ -397,7 +446,7 @@ impl<'a> Importer<'a> {
                         };
                         owners.push(owner);
                     }
-                    let rgb = self.paint(fill.paint());
+                    let rgb = self.paint(fill.paint())?;
                     for (main, contours) in groups {
                         self.push(
                             path.id(),
@@ -423,7 +472,7 @@ impl<'a> Importer<'a> {
                     ..SatinParams::default()
                 })
             };
-            let rgb = self.paint(stroke.paint());
+            let rgb = self.paint(stroke.paint())?;
             for shape in shapes {
                 if self.outline(&shape)?.is_none() {
                     self.skipped += 1;
@@ -514,7 +563,7 @@ impl<'a> Importer<'a> {
             self.skipped += 1;
             return Ok(());
         }
-        let rgb = self.paint(fill.paint());
+        let rgb = self.paint(fill.paint())?;
         for piece in area.pieces {
             let shape = polygon_shape(piece.outer);
             let contours = piece
@@ -562,7 +611,7 @@ impl<'a> Importer<'a> {
         let points = shape.outline(tolerance);
         Ok(points.filter(|p| p.len() <= MAX_SHAPE_VERTICES))
     }
-    fn paint(&mut self, paint: &usvg::Paint) -> u32 {
+    fn paint(&mut self, paint: &usvg::Paint) -> Result<u32, SvgError> {
         let color = match paint {
             usvg::Paint::Color(c) => *c,
             usvg::Paint::LinearGradient(g) => {
@@ -582,11 +631,20 @@ impl<'a> Importer<'a> {
                 first_pattern_color(p.root()).unwrap_or_else(usvg::Color::black)
             }
         };
-        let rgb =
-            (u32::from(color.red) << 16) | (u32::from(color.green) << 8) | u32::from(color.blue);
-        ricuci_threads::nearest(rgb, &self.options.palette)
+        let rgb = rgb(color);
+        // Beyond the limit `push` drops the shape: no thread to look for.
+        if self.palette.is_empty() || self.objects.len() >= MAX_ELEMENTS {
+            return Ok(rgb);
+        }
+        if let Some(thread) = self.threads.get(&rgb) {
+            return Ok(*thread);
+        }
+        self.charge(self.palette.len())?;
+        let thread = ricuci_threads::nearest_lab(ricuci_threads::lab(rgb), &self.palette)
             .and_then(|(i, _)| self.options.palette.get(i).copied())
-            .unwrap_or(rgb)
+            .unwrap_or(rgb);
+        self.threads.insert(rgb, thread);
+        Ok(thread)
     }
     fn push(
         &mut self,
@@ -839,29 +897,22 @@ fn contains(points: &[Vec2], p: Vec2) -> bool {
 }
 
 fn first_pattern_color(group: &usvg::Group) -> Option<usvg::Color> {
-    for node in group.children() {
-        match node {
-            usvg::Node::Group(g) => {
-                if let Some(color) = first_pattern_color(g) {
-                    return Some(color);
-                }
+    let gradient = |stops: &[usvg::Stop]| stops.first().map(|s| s.color());
+    for node in Nodes::new(group) {
+        let usvg::Node::Path(path) = node else {
+            continue;
+        };
+        let paint = path
+            .fill()
+            .map(usvg::Fill::paint)
+            .or_else(|| path.stroke().map(usvg::Stroke::paint));
+        match paint {
+            Some(usvg::Paint::Color(c)) => return Some(*c),
+            // Another pattern: the next shape decides.
+            Some(usvg::Paint::LinearGradient(g)) if g.stops().len() >= clean::PLACEHOLDER_STOPS => {
             }
-            usvg::Node::Path(p) => {
-                let paint = p
-                    .fill()
-                    .map(usvg::Fill::paint)
-                    .or_else(|| p.stroke().map(usvg::Stroke::paint));
-                match paint {
-                    Some(usvg::Paint::Color(c)) => return Some(*c),
-                    Some(usvg::Paint::LinearGradient(g)) => {
-                        return g.stops().first().map(|s| s.color());
-                    }
-                    Some(usvg::Paint::RadialGradient(g)) => {
-                        return g.stops().first().map(|s| s.color());
-                    }
-                    _ => {}
-                }
-            }
+            Some(usvg::Paint::LinearGradient(g)) => return gradient(g.stops()),
+            Some(usvg::Paint::RadialGradient(g)) => return gradient(g.stops()),
             _ => {}
         }
     }
@@ -981,5 +1032,28 @@ mod subdivision_tests {
             );
             assert!((actual - expected).length_squared() < 1e-20);
         }
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+
+    #[test]
+    fn each_new_colour_costs_the_palette_once() {
+        let options = SvgOptions {
+            palette: vec![0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0],
+            ..SvgOptions::default()
+        };
+        let mut importer = Importer::new(&options, Vec2::ZERO);
+        importer.work = 10;
+        let colour = |red, blue| usvg::Paint::Color(usvg::Color::new_rgb(red, 0, blue));
+        for _ in 0..5 {
+            assert_eq!(importer.paint(&colour(250, 0)), Ok(0x00FF_0000));
+        }
+        assert_eq!(importer.work, 6);
+        assert_eq!(importer.paint(&colour(0, 250)), Ok(0x0000_00FF));
+        assert_eq!(importer.work, 2);
+        assert_eq!(importer.paint(&colour(1, 1)), Err(SvgError::TooMuchWork));
     }
 }
