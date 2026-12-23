@@ -75,7 +75,6 @@ fn inputs() -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
-#[ignore = "P9 U4"]
 fn a_hundred_files_are_written_with_a_report_of_a_hundred_rows() {
     let targets = [Target::Machine {
         name: "Brother Laboratorio".into(),
